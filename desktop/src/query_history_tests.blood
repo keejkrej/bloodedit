@@ -1,0 +1,65 @@
+namespace bloodedit
+
+test "field history restores the draft, isolates source queries and updates matches on recall" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.on_text("alpha beta gamma alpha")
+        for term in ["alpha", "beta", "alpha"] {
+            s.pick(.Find)
+            s.on_text(term)
+            s.cancel()
+        }
+        assert s.history.values.len() == 2
+        s.pick(.Replace)
+        s.on_text("be")
+        s.on_key(.Up, ui.Mods {})
+        assert s.prompt.buffer.text() == "alpha" && s.hits.len() == 2
+        s.on_key(.Up, ui.Mods {})
+        assert s.prompt.buffer.text() == "beta" && s.hits.len() == 1
+        s.on_key(.Down, ui.Mods {})
+        assert s.prompt.buffer.text() == "alpha"
+        s.on_key(.Down, ui.Mods {})
+        assert s.prompt.buffer.text() == "be"
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("gamma")
+        s.on_key(.Up, ui.Mods {})
+        assert s.replacement.buffer.text() == "gamma" && s.prompt.buffer.text() == "be"
+        s.cancel()
+        s.command(.ClearSearchHistory)
+        assert s.history.values.is_empty() && s.last_find.is_empty()
+    }
+}
+
+test "shortcut filters have profile history, list focus and separate clearing without writing source text" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-shortcut-search")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.pick(.Find)
+        s.on_text("unsaved source")
+        s.cancel()
+        s.pick(.Keybindings)
+        s.on_text("@keybinding:ctrl+s")
+        assert s.history.due != 0
+        s.now_ns = s.history.due
+        handle(mut s, .HistoryTimeout)
+        assert s.history.due == 0 && s.profile_dirty
+        s.command(.ClearKeys)
+        s.on_key(.Up, ui.Mods {})
+        assert s.prompt.buffer.text() == "@keybinding:ctrl+s" && !s.choices.is_empty()
+        s.on_key(.Tab, ui.Mods {})
+        assert s.keymap.row_focus
+        s.on_key(.Tab, ui.Mods {})
+        assert !s.keymap.row_focus
+        assert s.write_profile()
+        let saved = load_profile(home)
+        assert saved.shortcut_searches.len() == 1 && saved.shortcut_searches[0] == "@keybinding:ctrl+s"
+        let json = std.sys.Fs.read(join(home, "state.json"))?
+        assert !std.text.from_utf8_lossy(json.view_of()).contains("unsaved source")
+        s.command(.ClearShortcutHistory)
+        assert s.write_profile() && load_profile(home).shortcut_searches.is_empty()
+        assert s.history.values.len() == 1 && s.history.values[0].field == .Find
+    }
+}

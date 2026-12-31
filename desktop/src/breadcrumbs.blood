@@ -1,0 +1,245 @@
+namespace bloodedit
+
+// The file is level zero. Its parent is level one, regardless of how many
+// ancestors fit in the editor group or how many have been elided on the left.
+fn crumbs(file: str, root: str) -> Vec<str> {
+    let list: Vec<str> = []
+    if file.is_empty() { return move list }
+    list.push(file.clone())
+    let dir = parent(file)
+    for _ in 0..64u64 {
+        if same_path(dir, root) || dir == parent(dir) { break }
+        list.push(dir.clone())
+        if !in_folder(dir, root) { break }
+        dir = parent(dir)
+    }
+    move list
+}
+
+fn crumb_width(folder: str) -> f32 {
+    std.f32.min(165.0, editor.display_width(base(folder), 4).to_f32() * 6.6)
+}
+
+fn draw_crumbs(s: Workbench, tab: Tab, r: ui.Rect, mut p: Surface, focused: bool) {
+    let t = p.t
+    let y = r.y + TABS
+    let x = r.x + 16.0
+    if tab.markdown is .Some(m) && m.side { return }
+    let right = r.x + r.w - 8.0
+    let path = tab.source_path()
+    let name = if tab.merge.is_some() { base(path) } else { tab.name.clone() }
+    let paths = crumbs(path, s.tree.root_for(path))
+    let available = r.w - 52.0 - std.f32.min(155.0, tab_width(tab))
+    let visible: u64 = 0
+    let used = 0.0f32
+    let link = if focused { Action.Symbols } else { Action.SwitchGroup }
+    p.target(rect(r.x + 1.0, y, r.w - 2.0, CRUMBS), link)
+    if (tab.picture.is_some() || tab.is_svg()) && r.w > 220.0 {
+        let at = rect(right - 110.0, y, 114.0, CRUMBS)
+        let action: Action = if focused { .ReopenWith } else { .SwitchGroup }
+        if p.hover == action { p.box(at, t.hover, 4.0) }
+        p.text(rect(right - 110.0, y, 97.0, CRUMBS), if tab.picture.is_some() { "Image Preview" } else { "Text Editor" }, t.secondary, 11.0, ui.FACE_REGULAR, .Right)
+        p.icon(rect(right - 10.0, y, 14.0, CRUMBS), "chevron-down", t.secondary, 12.0)
+        p.target(at, action)
+        right -= 110.0
+    }
+    if tab.is_markdown() && r.w > 245.0 {
+        let preview = tab.markdown.is_some()
+        let w = if preview { 132.0f32 } else { 76.0f32 }
+        let action: Action = if focused { .Markdown } else { .SwitchGroup }
+        let at = rect(right - w, y, w + 4.0, CRUMBS)
+        if p.hover == action { p.box(at, t.hover, 4.0) }
+        p.text(rect(right - w, y, w - 12.0, CRUMBS), if preview { "Markdown Preview" } else { "Text Editor" },
+            t.secondary, 11.0, ui.FACE_REGULAR, .Right)
+        p.icon(rect(right - 10.0, y, 14.0, CRUMBS), "chevron-down", t.secondary, 12.0)
+        p.target(at, action)
+        right -= w
+    }
+    for i in 1..paths.len() {
+        let w = crumb_width(paths[i]) + 16.0
+        if w + used > available { break }
+        used += w
+        visible = i
+    }
+    if visible + 1 < paths.len() && r.w > 220.0 {
+        p.icon(rect(x, y, 16.0, CRUMBS), "ellipsis", t.secondary, 13.0)
+        p.icon(rect(x + 16.0, y, 16.0, CRUMBS), "chevron-right", t.secondary, 14.0)
+        p.target(rect(x, y, 32.0, CRUMBS), if focused { .Crumb(visible + 1) } else { .OtherCrumb(visible + 1) })
+        x += 32.0
+    }
+    for k in 0..visible {
+        let level = visible - k
+        let w = crumb_width(paths[level])
+        let target = if focused { Action.Crumb(level) } else { Action.OtherCrumb(level) }
+        p.text(rect(x, y, w + 1.0, CRUMBS), base(paths[level]), if p.hover == target { t.active } else { t.secondary })
+        p.icon(rect(x + w, y, 18.0, CRUMBS), "chevron-right", t.secondary, 14.0)
+        p.target(rect(x - 2.0, y, w + 15.0, CRUMBS), target)
+        x += w + 16.0
+    }
+    let file = if !tab.existed && tab.merge.is_none() { link } else if focused { Action.Crumb(0) } else { Action.OtherCrumb(0) }
+    p.file(x, y, CRUMBS, name, language_id(tab.language_file()))
+    let file_w = if tab.merge.is_some() { 0.0f32 } else { tab_width(tab) - 35.0 }
+    let w = std.f32.min(right - x, std.f32.max(file_w, 21.0 + editor.display_width(name, 4).to_f32() * 6.0))
+    let active = focused && s.mode == .Breadcrumbs && same_path(parent(path), s.pending)
+    p.text(rect(x + 20.0, y, w - 20.0, CRUMBS), name, if p.hover == file || active { t.active } else { t.secondary })
+    if active { p.box(rect(x + 20.0, y + CRUMBS - 4.0, w - 21.0, 1.0), t.text) }
+    p.target(rect(x - 2.0, y, w + 2.0, CRUMBS), file)
+    x += w
+    if tab.picture.is_some() || tab.markdown.is_some() || x + 36.0 > right { return }
+    p.icon(rect(x, y, 15.0, CRUMBS), "chevron-right", t.secondary, 14.0)
+    x += 15.0
+    let line = if focused { tab.model.position().line } else { tab.model.buffer.line_at(s.other.sel.caret) }
+    let trail = tab.symbol_trail(line)
+    let drawn = false
+    for part in trail {
+        if x + 47.0 > right { break }
+        if drawn {
+            p.icon(rect(x, y, 15.0, CRUMBS), "chevron-right", t.secondary, 14.0)
+            x += 16.0
+        }
+        let action = Action.SymbolTrail(part.pos.line, !focused)
+        let width = std.f32.min(right - x, 21.0 + editor.display_width(part.title, 4).to_f32() * 6.3)
+        p.icon(rect(x, y, 17.0, CRUMBS), symbol_icon(part.detail), symbol_color(t, part.detail), 14.0)
+        p.text(rect(x + 19.0, y, width - 18.0, CRUMBS), part.title, if p.hover == action { t.active } else { t.secondary })
+        p.target(rect(x, y, width, CRUMBS), action)
+        x += width
+        drawn = true
+    }
+    if drawn { return }
+    p.icon(rect(x, y, 16.0, CRUMBS), "ellipsis", t.secondary, 13.0)
+}
+
+fn Workbench.crumb_box(s: Workbench, l: Layout) -> ui.Rect {
+    let width = std.f32.min(300.0, std.f32.max(1.0, l.w - 20.0))
+    let left = std.f32.clamp(s.anchor_x, 8.0, std.f32.max(8.0, l.w - width - 8.0))
+    rect(left, l.area.y + TABS + CRUMBS + 10.0, width, 27.0)
+}
+
+fn Workbench.crumb_menu(mut s: Workbench, folder: str, selected: str) needs { std.sys.Fs } {
+    let tree = Explorer { root: folder.clone() }
+    tree.refresh()
+    if !tree.error.is_empty() { s.notice(tree.error); return }
+    s.breadcrumbs.clear()
+    if !s.tree.is_root(folder) && parent(folder) != folder && same_path(parent(folder), selected) {
+        s.breadcrumbs.push(Choice { title: "..", action: .Folder, path: parent(folder) })
+    }
+    let index = 0u64
+    for e in tree.rows {
+        if same_path(selected, e.path) { index = s.breadcrumbs.len() }
+        s.breadcrumbs.push(Choice { title: e.name.clone(), action: if e.dir { .Folder } else { .Open }, path: e.path.clone() })
+    }
+    s.pending = folder.clone()
+    s.pick(.Breadcrumbs)
+    s.select_choice(index)
+}
+
+fn Workbench.breadcrumb(mut s: Workbench, level: u64) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let path = s.tabs[s.active].source_path()
+    let paths = crumbs(path, s.tree.root_for(path))
+    if level >= paths.len() { return }
+    s.crumb_anchor(.Crumb(level))
+    s.crumb_menu(parent(paths[level]), paths[level])
+}
+
+test "breadcrumb popup selects siblings and retains the actual path across narrowing" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-breadcrumbs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let dir = join(root, "lib")
+        std.sys.Fs.create_dir(dir)?
+        let a = join(dir, "a.ts")
+        let b = join(dir, "b.ts")
+        std.sys.Fs.write(a, b"const a = 1")?
+        std.sys.Fs.write(b, b"const b = 2")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(a)
+        let l = s.dimensions()
+        let scene = render(s, l)
+        assert scene.hit(l.area.x + 18.0, l.content.y - 5.0) == .Crumb(1)
+        s.command(.Crumb(0))
+        assert s.mode == .Breadcrumbs && s.choices.len() == 2 && s.choices[s.selected].title == "a.ts"
+        let box = s.crumb_box(l)
+        assert box.x > l.area.x + 28.0 && render(s, l).hit(box.x + 34.0, box.y + 8.0) == .Command(0)
+        s.on_text("b.ts")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[s.active].model.buffer.text() == "const b = 2"
+        s.command(.Crumb(1))
+        assert s.choices[s.selected].title == "lib"
+        s.on_key(.Right, ui.Mods {})
+        assert s.choices.len() == 3 && s.choices[0].title == ".."
+        s.on_key(.Left, ui.Mods {})
+        assert s.choices.len() == 1
+        s.cancel()
+        s.command(.Crumb(0))
+        s.on_text("a.ts")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.split.is_some() && s.tabs[s.active].name == "a.ts"
+    }
+}
+
+fn Workbench.crumb_open(s: Workbench) -> bool {
+    s.mode == .Breadcrumbs || (s.mode == .Symbols && s.crumb_symbols)
+}
+
+// Use the same elision and font widths as the painted trail. Both keyboard
+// and mouse navigation should open directly under the selected component.
+fn Workbench.crumb_anchor(mut s: Workbench, target: Action) {
+    if !s.has_file() { return }
+    let area = s.dimensions().area
+    let p = Surface { t: theme(false), hover: .None }
+    draw_crumbs(s, s.tabs[s.active], area, mut p, true)
+    s.anchor_x = area.x + 16.0
+    for hit in p.targets {
+        if hit.action == target { s.anchor_x = hit.at.x; break }
+    }
+}
+
+fn draw_crumb_menu(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let r = s.crumb_box(l)
+    let filtering = s.prompt.buffer.len() > 0
+    let n = s.choices.len()
+    let count = std.num.min(s.max_choices(), n)
+    let header = if filtering { r.h + 4.0 } else { 0.0f32 }
+    let height = std.num.max(1u64, count).to_f32() * ROW + 2.0
+    let box = rect(r.x, r.y, r.w, header + height)
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    shadow(mut p, box)
+    p.box(box, t.popup, 3.0, t.border)
+    p.target(box, .Separator)
+    let arrow = std.f32.clamp(s.anchor_x + 19.0, r.x + 10.0, std.f32.max(r.x + 10.0, r.x + r.w - 10.0))
+    for j in 0..8u64 {
+        let w = j.to_f32()
+        p.box(rect(arrow - w, box.y - 7.0 + w, 2.0 * w + 1.0, 1.0), t.popup)
+    }
+    if filtering { draw_field(mut p, r, s.prompt, placeholder(s.mode), "", true, false, 0) }
+    let top = box.y + header + 1.0
+    if n == 0 { p.text(rect(r.x + 8.0, top, r.w - 16.0, ROW), "No matching results", t.secondary) }
+    for j in 0..count {
+        let i = s.first + j
+        if i >= n { break }
+        let choice = s.choices[i]
+        let active = s.selected == i
+        let row = rect(r.x + 1.0, top + j.to_f32() * ROW, r.w - 2.0, ROW)
+        if active || p.hover == .Command(i) {
+            p.box(row, if active { t.suggest } else { t.hover }, 2.0, if active { t.focus } else { 0 })
+        }
+        let x = r.x + 10.0
+        if s.mode == .Symbols {
+            x += std.num.min(choice.level, 8u64).to_f32() * 9.0
+            p.icon(rect(x, row.y, 17.0, ROW), symbol_icon(choice.detail), symbol_color(t, choice.detail), 14.0)
+        } else if choice.action == .Folder {
+            p.icon(rect(x, row.y, 17.0, ROW), "chevron-right", t.text, 14.0)
+        } else { p.file(x, row.y, ROW, choice.title) }
+        p.text(rect(x + 21.0, row.y, r.x + r.w - x - 30.0, ROW), choice.title, if active { t.active } else { t.text })
+        p.target(row, .Command(i))
+    }
+    if n > count {
+        let h = height * count.to_f32() / n.to_f32()
+        let y = top + (height - h) * s.first.to_f32() / (n - count).to_f32()
+        p.box(rect(r.x + r.w - 7.0, y, 6.0, h), t.secondary, 3.0, 0, 0.6)
+    }
+}

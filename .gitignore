@@ -1,0 +1,8 @@
+/.ref/
+/.blood/
+/out/
+/target/
+node_modules/
+*.pdb
+*.ilk
+.DS_Store

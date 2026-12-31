@@ -1,0 +1,155 @@
+namespace editor
+
+// Adapted from Code OSS indentRangeProvider.ts and foldingRanges.ts (MIT).
+// Scan bottom-up, so the first line at a lesser or equal indentation already
+// knows which blanks below the current block belong to it.
+pub struct FoldRules {
+    pub offside: bool = false
+    pub start: str = ""
+    pub end: str = ""
+}
+
+struct FoldParent {
+    indent: u64
+    above: u64
+    line: u64
+}
+
+struct Candidate {
+    fold: Fold
+    indent: u64
+}
+
+pub struct FoldScanner {
+    priv stack: Vec<FoldParent> = []
+    priv markers: Vec<u64> = []
+    priv found: Vec<Candidate> = []
+    priv offside: bool = false
+    priv opening: Option<Query> = .None
+    priv closing: Option<Query> = .None
+    priv next: u64 = 0
+    priv width: u64 = 4
+}
+
+pub fn FoldScanner.new(b: Buffer, width: u64, rules: FoldRules) -> FoldScanner {
+    let count = b.lines()
+    let scan = FoldScanner { next: count, width: std.num.max(1u64, width), offside: rules.offside }
+    // A marker uses indent zero, the sentinel uses one, and an ordinary
+    // indentation is stored with two added.
+    scan.stack.push(FoldParent { indent: 1, line: count + 1, above: count + 1 })
+    if !rules.start.is_empty() && !rules.end.is_empty() {
+        let options = FindOptions { regexp: true, sensitive: true }
+        scan.opening = Query.compile(rules.start, options)
+        scan.closing = Query.compile(rules.end, options)
+        if scan.opening.is_none() || scan.closing.is_none() { scan.opening = .None; scan.closing = .None }
+    }
+    move scan
+}
+
+priv fn marker(pattern: Option<Query>, text: str) -> bool {
+    if text.len() > LONG_LINE { return false }
+    if pattern is .Some(q) { return regex.find_at(q.matcher, text, 0).is_some() }
+    false
+}
+
+priv fn FoldScanner.add(mut scan: FoldScanner, last: u64, indent: u64, kind: FoldKind) {
+    if last <= scan.next { return }
+    scan.found.push(Candidate { fold: Fold { first: scan.next, last, kind }, indent: indent - 2 })
+}
+
+priv fn FoldScanner.visit(mut scan: FoldScanner, text: str) {
+    let top = scan.stack.len() - 1
+    let line = scan.next
+    let size = indentation(text)
+    if size == text.len() {
+        if scan.offside { scan.stack[top].above = line }
+        return
+    }
+    let indent = 2u64
+    for i in 0..size {
+        if text.byte(i) == 9 { indent += scan.width - (indent - 2) % scan.width }
+        else { indent += 1 }
+    }
+    if marker(scan.opening, text) {
+        if (try scan.markers.pop()).ok() is .Some(k) {
+            let last = scan.stack[k].line
+            scan.stack.truncate(k + 1)
+            scan.stack[k] = FoldParent { indent, line, above: line }
+            scan.add(last, indent, .Region)
+            return
+        }
+    } else if marker(scan.closing, text) {
+        scan.markers.push(top + 1)
+        scan.stack.push(FoldParent { indent: 0, line, above: line })
+        return
+    }
+    if scan.stack[top].indent > indent {
+        while top > 0 && scan.stack[top].indent > indent { top -= 1 }
+        scan.stack.truncate(top + 1)
+        let last = scan.stack[top].above - 1
+        scan.add(last, indent, if text[size..].starts_with("/*") { .Comment } else { .Code })
+    }
+    if scan.stack[top].indent == indent { scan.stack[top].above = line }
+    else { scan.stack.push(FoldParent { indent, line, above: line }) }
+}
+
+pub fn FoldScanner.advance(mut scan: FoldScanner, b: Buffer, lines: u64 = 1024, bytes: u64 = 65536) -> bool {
+    let total = 0u64
+    for _ in 0..lines {
+        if scan.next == 0 { break }
+        let text = b.line(scan.next)
+        scan.visit(text)
+        total += text.len() + 1
+        scan.next -= 1
+        if total >= bytes { break }
+    }
+    scan.next == 0
+}
+
+pub fn FoldScanner.finish(mut scan: FoldScanner, limit: u64 = 5000) -> Vec<Fold> {
+    let ranges: Vec<Fold> = []
+    if limit == 0 || scan.next != 0 { return move ranges }
+    let max_indent = 18446744073709551615u64
+    let free = limit
+    if scan.found.len() > limit {
+        let counts: [u64; 1000] = [0; 1000]
+        for c in scan.found { if c.indent < counts.len { counts[c.indent] += 1 } }
+        for indent in 0..counts.len {
+            if counts[indent] > free { max_indent = indent; break }
+            free -= counts[indent]
+        }
+    }
+    while (try scan.found.pop()).ok() is .Some(c) {
+        if c.indent > max_indent { continue }
+        if c.indent == max_indent {
+            if free == 0 { continue }
+            free -= 1
+        }
+        ranges.push(c.fold)
+        if ranges.len() >= limit { break }
+    }
+    fold_levels(mut ranges)
+    move ranges
+}
+
+pub fn Buffer.fold_ranges(b: Buffer, tab_size: u64, rules: FoldRules, limit: u64 = 5000) -> Vec<Fold> {
+    let scan = FoldScanner.new(b, tab_size, rules)
+    let _ = scan.advance(b, b.lines(), b.len() + b.lines())
+    scan.finish(limit)
+}
+
+pub fn fold_levels(mut regions: Vec<Fold>) {
+    let stack: Vec<u64> = []
+    let keep = 0u64
+    for k in 0..regions.len() {
+        let range = regions[k]
+        if range.first == 0 || range.last <= range.first || keep != 0 && regions[keep - 1].first >= range.first { continue }
+        while !stack.is_empty() && stack[stack.len() - 1] < range.first { let _ = stack.pop() ?? 0 }
+        if !stack.is_empty() && stack[stack.len() - 1] < range.last { continue }
+        regions[keep] = range
+        regions[keep].level = stack.len() + 1
+        stack.push(range.last)
+        keep += 1
+    }
+    regions.truncate(keep)
+}

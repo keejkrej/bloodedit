@@ -1,0 +1,191 @@
+namespace bloodedit
+
+fn debug_value(mut p: Surface, at: ui.Rect, name: str, value: str, scope: bool) {
+    let t = p.t
+    if scope {
+        p.text(at, name, t.text, 12.0, ui.FACE_SEMIBOLD)
+        return
+    }
+    let label = if value.is_empty() { name.clone() } else { "$name = " }
+    let width = std.f32.min(at.w, editor.display_width(label, 4).to_f32() * 7.15)
+    p.text(rect(at.x, at.y, width, at.h), label, if t.light { 0x7d2a69 } else { 0xc586c0 }, 13.0, CODE)
+    let number = !value.is_empty() && (std.text.is_ascii_digit(value.byte(0)) || value.byte(0) == 45)
+    let color = if value.starts_with("\"") { if t.light { 0xa31515u32 } else { 0xce9178u32 } }
+        else if number { if t.light { 0x098658u32 } else { 0xb5cea8u32 } }
+        else if value == "true" || value == "false" || value == "null" { t.link } else { t.secondary }
+    p.text(rect(at.x + width, at.y, at.w - width, at.h), value, color, 13.0, CODE)
+}
+
+fn draw_variables(s: Workbench, side: ui.Rect, panes: DebugPanes, mut p: Surface) {
+    let d = s.debug
+    let y = panes.variables
+    debug_heading(mut p, side, y, "Variables", !d.hide_run, 0)
+    if d.hide_run { return }
+    y += 28.0
+    let capacity = std.f32.max(1.0, (panes.watch - y) / ROW).to_u64()
+    let begin = std.num.min(d.top, d.variables.len().saturating_sub(capacity))
+    for j in begin..d.variables.len() {
+        if y + ROW > panes.watch { break }
+        let v = d.variables[j]
+        let at = rect(side.x + 5.0, y, side.w - 11.0, ROW)
+        let left = side.x + 35.0 + 8.0 * v.depth.to_f32()
+        if s.hover == .Variable(j) { p.box(at, p.t.hover, 4.0) }
+        if v.ref_id > 0 {
+            p.icon(rect(left - 19.0, y, 16.0, ROW), if v.expanded { "chevron-down" } else { "chevron-right" }, p.t.secondary, 14.0)
+            p.target(at, .Variable(j))
+        }
+        debug_value(mut p, rect(left, y, side.x + side.w - left - 12.0, ROW), v.name, v.value, v.depth == 0)
+        y += ROW
+    }
+}
+
+fn draw_watches(s: Workbench, side: ui.Rect, panes: DebugPanes, mut p: Surface) {
+    let d = s.debug
+    let y = panes.watch
+    let right = side.x + side.w
+    debug_heading(mut p, side, y, "Watch", !d.hide_watch, 3)
+    if d.active && (s.hover == .DebugSection(3) || s.hover == .WatchAdd || s.hover == .WatchRefresh || s.hover == .WatchClear) {
+        p.button(rect(right - 79.0, y + 3.0, 22.0, 22.0), "add", .WatchAdd)
+        p.button(rect(right - 56.0, y + 3.0, 22.0, 22.0), "refresh", .WatchRefresh)
+        p.button(rect(right - 33.0, y + 3.0, 22.0, 22.0), "close-all", .WatchClear)
+    }
+    if d.hide_watch { return }
+    y += 28.0
+    let capacity = std.f32.max(1.0, (panes.stack - y) / ROW).to_u64()
+    let begin = std.num.min(d.watch_top, d.watches.len().saturating_sub(capacity))
+    for i in begin..d.watches.len() {
+        if y + ROW > panes.stack { break }
+        let at = rect(side.x + 5.0, y, side.w - 11.0, ROW)
+        let hover = s.hover == .WatchEdit(i) || s.hover == .WatchRemove(i)
+        if hover { p.box(at, p.t.hover, 4.0) }
+        let width = side.w - (if hover { 64.0f32 } else { 46.0f32 })
+        debug_value(mut p, rect(side.x + 35.0, y, width, ROW), d.watches[i].text, d.watches[i].value, false)
+        p.target(at, .WatchEdit(i))
+        if hover { p.button(rect(right - 32.0, y, 22.0, ROW), "close", .WatchRemove(i)) }
+        y += ROW
+    }
+}
+
+fn debug_tag(mut p: Surface, right: f32, y: f32, title: str, size: f32) {
+    let at = rect(right - size, y + 2.0, size, 18.0)
+    p.box(at, if p.t.light { 0xc2e0f0 } else { 0x245b73 }, 9.0)
+    p.text(at, title, p.t.active, 10.0, ui.FACE_REGULAR, .Center)
+}
+
+fn draw_stack(s: Workbench, side: ui.Rect, panes: DebugPanes, mut p: Surface) {
+    let d = s.debug
+    let t = p.t
+    let y = panes.stack
+    let x = side.x
+    let w = side.w
+    debug_heading(mut p, side, y, "Call Stack", !d.hide_frames, 1)
+    if !d.active || d.hide_frames || y + 50.0 > panes.scripts { return }
+    y += 28.0
+    let thread = rect(x + 5.0, y, w - 11.0, ROW)
+    p.box(thread, t.hover, 4.0)
+    p.icon(rect(x + 16.0, y, 16.0, ROW), if d.hide_thread { "chevron-right" } else { "chevron-down" }, t.secondary, 14.0)
+    p.icon(rect(x + 35.0, y, 16.0, ROW), "debug", t.secondary)
+    let label = if d.plan is .Some(plan) { base(plan.run.exe) } else { "Main" }
+    let badge = std.f32.min(w * 0.44, d.status.len().to_f32() * 5.7 + 11.0)
+    p.text(rect(x + 53.0, y, w - badge - 76.0, ROW), label, t.text, 12.0, ui.FACE_SEMIBOLD)
+    let flag = rect(x + w - badge - 18.0, y + 2.0, badge, 18.0)
+    p.box(flag, if t.light { 0xdbdee1 } else { 0x4c4e50 }, 3.0)
+    p.text(flag, d.status, t.text, 11.0, ui.FACE_REGULAR, .Center)
+    p.target(thread, .DebugSection(5))
+    if d.hide_thread { return }
+    y += ROW
+    let capacity = std.f32.max(1.0, (panes.scripts - y) / ROW).to_u64()
+    let begin = std.num.min(d.frames_top, d.frames.len().saturating_sub(capacity))
+    for j in begin..d.frames.len() {
+        if y + ROW > panes.scripts { break }
+        let frame = d.frames[j]
+        let row = rect(x + 5.0, y, w - 11.0, ROW)
+        if s.hover == .Frame(j) { p.box(row, t.hover, 4.0) }
+        p.box(rect(x + 21.0, y, 1.0, ROW), t.border)
+        let number = "${frame.line}:${frame.column}"
+        let size = number.len().to_f32() * 5.0 + 10.0
+        let right = x + w - 18.0
+        let filename = if frame.file.is_empty() { "" } else { s.tree.relative(frame.file) }
+        let path = if filename.len() > 19 { base(frame.file) } else { move filename }
+        let detail = std.f32.min(w * 0.37, path.len().to_f32() * 5.9)
+        let color = if j == d.frame { t.active } else { t.text }
+        p.text(rect(x + 43.0, y, w - size - detail - 74.0, ROW), frame.name, color, 13.0, CODE)
+        p.text(rect(right - size - detail - 6.0, y, detail, ROW), path, t.secondary, 12.0, ui.FACE_REGULAR, .Right)
+        debug_tag(mut p, right, y, number, size)
+        p.target(row, .Frame(j))
+        y += ROW
+    }
+}
+
+fn draw_scripts(s: Workbench, side: ui.Rect, panes: DebugPanes, mut p: Surface) {
+    let y = panes.scripts
+    debug_heading(mut p, side, y, "Loaded Scripts", s.debug.show_scripts, 4)
+    if !s.debug.show_scripts { return }
+    y += 28.0
+    let capacity = std.f32.max(1.0, (panes.breaks - y) / ROW).to_u64()
+    let begin = std.num.min(s.debug.sources_top, s.debug.sources.len().saturating_sub(capacity))
+    for j in begin..s.debug.sources.len() {
+        if y + ROW > panes.breaks { return }
+        let row = rect(side.x + 5.0, y, side.w - 11.0, ROW)
+        if s.hover == .DebugScript(j) { p.box(row, p.t.hover, 4.0) }
+        let path = s.debug.sources[j]
+        p.file(side.x + 20.0, y, ROW, base(path))
+        p.text(rect(side.x + 43.0, y, side.w - 56.0, ROW), s.tree.relative(path), p.t.text, 12.0)
+        p.target(row, .DebugScript(j))
+        y += ROW
+    }
+}
+
+fn debug_check(mut p: Surface, at: ui.Rect, checked: bool, action: Action) {
+    let t = p.t
+    p.box(at, t.current, 3.0, if p.hover == action { t.focus } else { t.guide })
+    if checked { p.icon(at, "check", t.text, 16.0) }
+    p.target(at, action)
+}
+
+fn draw_breakpoints(s: Workbench, side: ui.Rect, panes: DebugPanes, mut p: Surface) {
+    let d = s.debug
+    let t = p.t
+    let x = side.x
+    let right = x + side.w
+    let y = panes.breaks
+    debug_heading(mut p, side, y, "Breakpoints", !d.hide_breaks, 2)
+    if !s.breaks.is_empty() && (s.hover == .DebugSection(2) || s.hover == .ClearBreaks) {
+        p.button(rect(right - 33.0, y + 3.0, 22.0, 22.0), "close-all", .ClearBreaks)
+    }
+    if d.hide_breaks { return }
+    y += 28.0
+    let fixed = if d.exception_controls() { 2u64 } else { 0u64 }
+    let count = s.breaks.len() + fixed
+    let capacity = std.f32.max(1.0, (panes.bottom - y) / ROW).to_u64()
+    let begin = std.num.min(d.breaks_top, count.saturating_sub(capacity))
+    for j in begin..count {
+        if y + ROW > panes.bottom { return }
+        let row = rect(x + 5.0, y, side.w - 11.0, ROW)
+        let check = rect(x + 35.0, y + 2.0, 18.0, 18.0)
+        let label = rect(x + 57.0, y, side.w - 72.0, ROW)
+        if j < fixed {
+            let action = Action.DebugException(j == 0)
+            if s.hover == action { p.box(row, t.hover, 4.0) }
+            debug_check(mut p, check, if j == 0 { d.caught } else { d.uncaught }, action)
+            p.text(label, if j == 0 { "Caught Exceptions" } else { "Uncaught Exceptions" }, t.text)
+            p.target(row, action)
+        } else {
+            let i = j - fixed
+            let bp = s.breaks[i]
+            let active = d.paused && d.frame < d.frames.len() && d.frames[d.frame].line == bp.line && same_path(d.frames[d.frame].file, bp.path)
+            if active || s.hover == .JumpBreak(i) || s.hover == .ToggleBreak(i) { p.box(row, t.hover, 4.0) }
+            p.target(row, .JumpBreak(i))
+            p.icon(rect(x + 18.0, y, 16.0, ROW), if !d.active || bp.verified { "circle-filled" } else { "circle-outline" },
+                if bp.disabled { t.secondary } else { 0xe51400 }, 12.0)
+            debug_check(mut p, check, !bp.disabled, .ToggleBreak(i))
+            let name = base(bp.path)
+            let width = std.f32.min(label.w - 37.0, editor.display_width(name, 4).to_f32() * 6.1 + 6.0)
+            p.text(rect(label.x, y, width, ROW), name, t.text)
+            let dir = parent(bp.path)
+            if !s.tree.is_root(dir) { p.text(rect(label.x + width, y, label.w - width - 35.0, ROW), base(dir), t.secondary, 12.0) }
+            debug_tag(mut p, right - 16.0, y, "${bp.line}", std.f32.max(19.0, "${bp.line}".len().to_f32() * 6.0 + 8.0))
+        }
+        y += ROW
+    }
+}

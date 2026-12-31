@@ -1,0 +1,150 @@
+namespace bloodedit
+
+@derive(Copy, Eq, Show)
+enum ConflictCommand { Current, Incoming, Both, Selection, AllCurrent, AllIncoming, AllBoth, Next, Previous, Compare }
+
+fn conflict_id(cmd: ConflictCommand) -> str {
+    match cmd {
+        .Current => "merge-conflict.accept.current"
+        .Incoming => "merge-conflict.accept.incoming"
+        .Both => "merge-conflict.accept.both"
+        .Selection => "merge-conflict.accept.selection"
+        .AllCurrent => "merge-conflict.accept.all-current"
+        .AllIncoming => "merge-conflict.accept.all-incoming"
+        .AllBoth => "merge-conflict.accept.all-both"
+        .Next => "merge-conflict.next"
+        .Previous => "merge-conflict.previous"
+        .Compare => "merge-conflict.compare"
+    }
+}
+
+fn Tab.has_conflicts(tab: Tab) -> bool {
+    tab.conflicts.version == tab.model.version && !tab.conflicts.conflicts.is_empty()
+}
+
+fn Tab.has_lenses(tab: Tab, l: Layout) -> bool { tab.merge.is_some() || l.lens_h > 0.0 && (l.merge_lens && tab.has_conflicts() || tab.has_code_lenses()) }
+
+fn Tab.lens_height(tab: Tab, l: Layout, line: u64) -> f32 {
+    if tab.merge.is_some() { return tab.result_lens(l, line) }
+    if !tab.has_lenses(l) { return 0.0 }
+    if tab.has_code_lenses() && tab.lenses.has_line(line) { return l.lens_h }
+    if !l.merge_lens || !tab.has_conflicts() { return 0.0 }
+    let i = tab.conflicts.at(line) ?? return 0.0
+    if tab.conflicts.conflicts[i].first == line { l.lens_h } else { 0.0 }
+}
+
+struct ConflictSides {
+    current: str = ""
+    incoming: str = ""
+    offsets: Vec<u64> = []
+}
+
+fn Tab.conflict_sides(tab: Tab) -> ConflictSides {
+    let b = tab.model.buffer
+    let at = 0u64
+    let sides = ConflictSides {}
+    for c in tab.conflicts.conflicts {
+        let between = b.slice(at, b.start(c.first))
+        sides.current.push(between)
+        sides.incoming.push(between)
+        sides.offsets.push(sides.incoming.len())
+        sides.current.push(c.current(b))
+        sides.incoming.push(c.incoming(b))
+        at = c.end(b)
+    }
+    let suffix = b.slice(at, b.len())
+    sides.current.push(suffix)
+    sides.incoming.push(suffix)
+    move sides
+}
+
+fn Workbench.conflict_compare(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let i = s.active
+    let sides = s.tabs[i].conflict_sides()
+    let name = s.tabs[i].name.clone()
+    let path = s.tabs[i].path.clone()
+    let label = "${name}: Current Changes ↔ Incoming Changes"
+    s.compare(label, sides.current, sides.incoming, "Current Changes", "Incoming Changes", path, name)
+    if s.active == i || s.tabs[s.active].name != label { return }
+    let at = s.active
+    let l = s.dimensions()
+    let .Some(d) = std.mem.replace(mut s.tabs[at].comparison, .None) else { return }
+    if index < sides.offsets.len() {
+        let line = d.new.line_at(sides.offsets[index])
+        d.focus = .Some(DiffSelection { right: true, range: editor.Selection.at(sides.offsets[index]) })
+        for j in 0..d.changes.len() {
+            let change = d.rows[d.changes[j]]
+            if change.new >= line { d.selected = j; break }
+        }
+        d.reveal_change(l.rows)
+    }
+    s.tabs[at].comparison = .Some(move d)
+}
+
+fn Workbench.conflict_action(mut s: Workbench, command: ConflictCommand, selected: Option<u64>) needs { std.sys.Fs } {
+    if !s.has_file() || s.tabs[s.active].readonly { return }
+    let i = s.active
+    if !s.tabs[i].has_conflicts() { s.notice("No merge conflicts found in this file."); return }
+    let line = s.tabs[i].model.position().line
+    let list = s.tabs[i].conflicts.conflicts
+    if command == .Next || command == .Previous {
+        let n = list.len()
+        let previous = command == .Previous
+        let target = if previous { n - 1 } else { 0u64 }
+        for j in 0..n {
+            let k = if previous { n - 1 - j } else { j }
+            if (previous && list[k].last < line) || (!previous && list[k].first > line) { target = k; break }
+        }
+        let start = list[target].first
+        s.tabs[i].model.goto(editor.Position { line: start, column: 1 })
+        s.focus_tree = false
+        s.reveal()
+        return
+    }
+    let all = command == .AllBoth || command == .AllCurrent || command == .AllIncoming
+    let n = if all { 0u64 } else if selected is .Some(k) { k } else {
+        s.tabs[i].conflicts.at(line) ?? { s.notice("Place the cursor inside a merge conflict."); return }
+    }
+    if n >= list.len() { return }
+    if command == .Compare { s.conflict_compare(n); return }
+    let accept: editor.Resolution = match command {
+        .Current | .AllCurrent => .Current
+        .Incoming | .AllIncoming => .Incoming
+        .Selection => match list[n].side(line) {
+            .Current | .Header => .Current
+            .Incoming | .Footer => .Incoming
+            _ => { s.notice("Select a line in either the current or incoming change."); return }
+        }
+        _ => .Both
+    }
+    let set = std.mem.replace(mut s.tabs[i].conflicts, editor.ConflictSet {})
+    let changed = s.tabs[i].model.resolve_conflict(set, accept, if all { .None } else { .Some(n) })
+    if changed { s.focus_tree = false; s.changed() } else { s.tabs[i].conflicts = move set }
+}
+
+// Stage All always leaves the unmerged group alone. Explicitly staging an
+// individual file is allowed once its saved contents are free of markers.
+fn Workbench.resolved_file(s: Workbench, index: u64) -> bool needs { std.sys.Fs } {
+    if index >= s.repo.changes.len() { return false }
+    let path = clean(join(s.repo.root, s.repo.changes[index].rel))
+    if !in_folder(path, s.repo.root) || s.repo.index_stamp != file_stamp(s.repo.index) { return false }
+    for tab in s.tabs {
+        if same_path(tab.path, path) && (tab.model.dirty() || tab.external || tab.stamp != file_stamp(path)) { return false }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_COMPARE) ?? return false
+    let disk = editor.Model.open(data.view_of(), .LF) ?? return false
+    let set = disk.conflicts()
+    !set.malformed && set.conflicts.is_empty()
+}
+
+fn Workbench.conflict_label(s: Workbench, path: str) -> str {
+    if !path.is_empty() {
+        for tab in s.tabs {
+            if same_path(tab.path, path) && !tab.issues.is_empty() {
+                let count = tab.issues.len()
+                return if count < 10 { "$count, !" } else { "9+, !" }
+            }
+        }
+    }
+    "!"
+}

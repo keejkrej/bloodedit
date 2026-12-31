@@ -1,0 +1,175 @@
+namespace editor
+
+/// Decisions are part of the undo history, even when accepting or ignoring
+/// a side leaves the text unchanged. Both preserves the chosen order.
+@derive(Copy, Eq, Show)
+pub enum Answer { Open, Current, Incoming, CurrentThenIncoming, IncomingThenCurrent, IgnoredCurrent, IgnoredIncoming, Ignored, Manual }
+
+@derive(Copy, Eq, Show)
+pub struct ResultRegion {
+    pub start: u64
+    pub end: u64
+    pub answer: Answer = .Open
+}
+
+pub struct MergeBlock {
+    pub current: str
+    pub incoming: str
+    pub base: str
+}
+
+pub fn Answer.pending(a: Answer) -> bool {
+    a == .Open || a == .IgnoredCurrent || a == .IgnoredIncoming
+}
+
+pub fn Answer.ignored(a: Answer, incoming: bool) -> bool {
+    a == .Ignored || (incoming && a == .IgnoredIncoming) || (!incoming && a == .IgnoredCurrent)
+}
+
+pub fn Answer.ignore(a: Answer, incoming: bool) -> Answer {
+    if !a.pending() || a.ignored(incoming) { return a }
+    if a.ignored(!incoming) { .Ignored }
+    else if incoming { .IgnoredIncoming } else { .IgnoredCurrent }
+}
+
+pub fn Answer.has(a: Answer, incoming: bool) -> bool {
+    if incoming { a == .Incoming || a == .IncomingThenCurrent || a == .CurrentThenIncoming }
+    else { a == .Current || a == .IncomingThenCurrent || a == .CurrentThenIncoming }
+}
+
+pub fn Answer.toggle(a: Answer, incoming: bool) -> Answer {
+    if a.has(incoming) {
+        if a.has(!incoming) { if incoming { .Current } else { .Incoming } }
+        else { .Open }
+    } else if a.has(!incoming) {
+        if incoming { .CurrentThenIncoming } else { .IncomingThenCurrent }
+    } else if incoming { .Incoming } else { .Current }
+}
+
+pub fn MergeBlock.value(block: MergeBlock, answer: Answer) -> str {
+    match answer {
+        .Open | .IgnoredCurrent | .IgnoredIncoming | .Ignored => block.base.clone()
+        .Current => block.current.clone()
+        .Incoming => block.incoming.clone()
+        .CurrentThenIncoming => "${block.current}${block.incoming}"
+        .IncomingThenCurrent => "${block.incoming}${block.current}"
+        .Manual => ""
+    }
+}
+
+fn Model.track_regions(mut m: Model, lo: u64, hi: u64, added: u64) {
+    let edge = 0u64
+    for i in 0..m.regions.len() {
+        let r = m.regions[i]
+        if hi <= r.start && lo < r.start {
+            r.start = r.start - (hi - lo) + added
+            r.end = r.end - (hi - lo) + added
+        } else if lo < r.end || lo == r.start {
+            r.answer = .Manual
+            if r.start > lo { r.start = lo + added }
+            r.end = lo + added + r.end.saturating_sub(hi)
+        }
+        // A deletion can collapse several regions at the same byte.
+        r.start = std.num.max(edge, r.start)
+        r.end = std.num.max(r.start, r.end)
+        edge = r.end
+        m.regions[i] = r
+    }
+}
+
+pub fn Model.remaining(m: Model) -> u64 {
+    let n = 0u64
+    for r in m.regions { if r.answer.pending() { n += 1 } }
+    n
+}
+
+/// Change one result or resolve all outstanding regions in one undo step.
+/// A bulk action never overwrites a region that was edited by hand.
+pub fn Model.answer(mut m: Model, blocks: [MergeBlock], answer: Answer, only: Option<u64>) -> bool {
+    if blocks.len != m.regions.len() || answer == .Manual { return false }
+    let changes: Vec<Edit> = []
+    let next = m.regions.clone()
+    let inserted = 0u64
+    let removed = 0u64
+    let first = 0u64
+    let altered = false
+    for i in 0..blocks.len {
+        let r = m.regions[i]
+        next[i].start = r.start - removed + inserted
+        next[i].end = r.end - removed + inserted
+        if only is .Some(target) && target != i { continue }
+        if only.is_none() && !r.answer.pending() { continue }
+        if r.answer == answer || (r.answer == .Manual && answer != .Open) { continue }
+        let text = blocks[i].value(answer)
+        if !altered { first = next[i].start }
+        altered = true
+        next[i].answer = answer
+        next[i].end = next[i].start + text.len()
+        removed += r.end - r.start
+        inserted += text.len()
+        if m.buffer.slice(r.start, r.end) != text {
+            // Coalesce adjacent edits, including empty ranges at the same
+            // byte. The chosen order must not depend on sort stability.
+            if !changes.is_empty() && changes[changes.len() - 1].hi == r.start {
+                let j = changes.len() - 1
+                changes[j].hi = r.end
+                changes[j].text.push(text)
+            } else { changes.push(Edit { lo: r.start, hi: r.end, text: move text }) }
+        }
+    }
+    if !altered || !m.commit_resolution(move changes, move next) { return false }
+    m.finish_edit(Selection.at(first))
+    true
+}
+
+test "ignoring one input keeps the remaining conflict open through undo and redo" {
+    let m = Model.new("keep me\n")
+    let blocks: Vec<MergeBlock> = [MergeBlock { current: "ours\n", incoming: "theirs\n", base: "keep me\n" }]
+    m.regions = [ResultRegion { start: 0, end: 8 }]
+    assert m.answer(blocks, m.regions[0].answer.ignore(true), .Some(0))
+    assert m.remaining() == 1 && m.regions[0].answer.ignored(true)
+    assert !m.regions[0].answer.ignored(false)
+    assert m.answer(blocks, m.regions[0].answer.ignore(false), .Some(0))
+    assert m.remaining() == 0 && m.buffer.text() == "keep me\n"
+    assert m.undo() && m.remaining() == 1 && m.regions[0].answer == .IgnoredIncoming
+    assert m.redo() && m.remaining() == 0
+    assert m.undo() && m.answer(blocks, .Current, .None)
+    assert m.remaining() == 0 && m.buffer.text() == "ours\n"
+}
+
+test "three way decisions and manual result edits undo and redo with their tracked positions" {
+    let m = Model.new("header\nbase\ntail\n")
+    let blocks: Vec<MergeBlock> = [
+        MergeBlock { current: "ours\n", incoming: "theirs\n", base: "base\n" },
+        MergeBlock { current: "a\n", incoming: "b\n", base: "" }
+    ]
+    m.regions = [ResultRegion { start: 7, end: 12 }, ResultRegion { start: 17, end: 17 }]
+    assert m.answer(blocks, .Incoming, .Some(0))
+    assert m.remaining() == 1 && m.regions[1].start == 19
+    assert m.answer(blocks, m.regions[0].answer.toggle(false), .Some(0))
+    assert m.buffer.text() == "header\ntheirs\nours\ntail\n"
+    assert m.regions[0].answer == .IncomingThenCurrent
+    assert m.answer(blocks, .Ignored, .Some(1)) && m.remaining() == 0
+    assert m.undo() && m.remaining() == 1
+    assert m.undo() && m.regions[0].answer == .Incoming && m.regions[1].start == 19
+    assert m.redo() && m.regions[1].start == 24
+    assert m.replace(0, 0, "🔹")
+    assert m.regions[0].start == 11 && m.regions[0].answer == .IncomingThenCurrent
+    assert m.replace(12, 14, "!!!")
+    assert m.regions[0].answer == .Manual && m.regions[1].start == 29
+    assert m.answer(blocks, .Current, .None)
+    assert m.regions[0].answer == .Manual && m.buffer.text().ends_with("tail\na\n")
+    assert m.undo() && m.undo() && m.regions[0].answer == .IncomingThenCurrent
+}
+
+test "answering adjacent empty merge regions preserves their source order and undo" {
+    let m = Model.new("tail")
+    let blocks: Vec<MergeBlock> = [
+        MergeBlock { current: "a", incoming: "x", base: "" },
+        MergeBlock { current: "b", incoming: "y", base: "" }
+    ]
+    m.regions = [ResultRegion { start: 0, end: 0 }, ResultRegion { start: 0, end: 0 }]
+    assert m.answer(blocks, .Current, .None)
+    assert m.buffer.text() == "abtail" && m.regions[1].start == 1 && m.remaining() == 0
+    assert m.undo() && m.remaining() == 2 && m.buffer.text() == "tail"
+}

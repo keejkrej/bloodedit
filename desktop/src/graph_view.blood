@@ -1,0 +1,136 @@
+namespace bloodedit
+
+fn lane_color(t: Theme, i: u64) -> u32 {
+    if i == 0 { return if t.light { 0x1265a9u32 } else { 0x54a6ffu32 } }
+    let palette: [u32; 5] = [0xe06c9d, 0x46aa80, 0xbd86f0, 0xe7a571, 0x43b5d8]
+    palette[(i - 1) % 5]
+}
+
+fn lane_x(row: ui.Rect, lane: u64) -> f32 { row.x + 16.0 + 14.0 * std.num.min(lane, GRAPH_LANES - 1).to_f32() }
+
+fn draw_lanes(item: GraphCommit, at: ui.Rect, head: bool, mut p: Surface) -> f32 {
+    let cx = lane_x(at, item.lane)
+    let cy = at.y + 11.0
+    let x = cx
+    let color = lane_color(p.t, item.lane)
+    for n in item.incoming {
+        let start = lane_x(at, n)
+        x = std.f32.max(start, x)
+        p.box(rect(start - 0.75, at.y, 1.5, 11.0), lane_color(p.t, n))
+    }
+    for n in item.outgoing {
+        let start = lane_x(at, n)
+        x = std.f32.max(start, x)
+        let ink = lane_color(p.t, n)
+        p.box(rect(start - 0.75, cy, 1.5, 11.0), ink)
+    }
+    for n in item.parents {
+        if n == item.lane { continue }
+        let end = lane_x(at, n)
+        let left = std.f32.min(cx, end)
+        let right = std.f32.max(cx, end)
+        p.box(rect(left, cy - 0.75, right - left, 1.5), lane_color(p.t, n))
+    }
+    if head {
+        p.box(rect(cx - 6.0, cy - 6.0, 12.0, 12.0), color, 6.0)
+        p.box(rect(cx - 4.0, cy - 4.0, 8.0, 8.0), p.t.chrome, 4.0)
+    } else {
+        p.box(rect(cx - 4.0, cy - 4.0, 8.0, 8.0), color, 4.0)
+    }
+    x + 11.0
+}
+
+fn draw_graph_commit(s: Workbench, at: ui.Rect, i: u64, mut p: Surface) {
+    let t = p.t
+    let g = s.repo.view.graph
+    let item = g.items[i]
+    let head = i == 0
+    let row = rect(at.x + 6.0, at.y, at.w - 12.0, ROW)
+    let over = s.hover == .GraphCommit(i) || s.hover == .GraphCopy(i)
+    let selected = g.opened == .Some(i)
+    if selected || over { p.box(row, if selected { t.selected } else { t.hover }, 4.0, if selected { t.focus } else { 0 }) }
+    p.target(row, .GraphCommit(i))
+    let start = draw_lanes(item, at, head, mut p)
+    let right = at.x + at.w - 10.0
+    if over || selected {
+        p.button(rect(right - 23.0, at.y, 22.0, ROW), "copy", .GraphCopy(i), 14.0)
+        right -= 27.0
+    } else if head && !g.label.is_empty() && at.w >= 202.0 {
+        let width = std.f32.min(at.w * 0.41, 24.0 + editor.display_width(g.label, 4).to_f32() * 6.0)
+        let badge = rect(right - width, at.y + 2.0, width, 18.0)
+        p.box(badge, lane_color(t, 0), 9.0)
+        let ink = if t.light { 0xffffffu32 } else { 0x121314u32 }
+        p.icon(rect(badge.x + 2.0, at.y, 15.0, ROW), "target", ink, 14.0)
+        p.text(rect(badge.x + 18.0, at.y, width - 20.0, ROW), g.label, ink, 11.0)
+        right -= width + 5.0
+    }
+    let width = if item.width > 0.0 { item.width } else { editor.display_width(item.subject, 4).to_f32() * 6.3 }
+    let subject = std.f32.min(right - start, width + 5.0)
+    p.text(rect(start, at.y, subject, ROW), item.subject, t.text, 13.0, if head { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    p.text(rect(start + subject, at.y, right - start - subject, ROW), item.author, t.secondary, 12.0)
+}
+
+fn draw_graph_file(s: Workbench, at: ui.Rect, i: u64, mut p: Surface) {
+    let t = p.t
+    let g = s.repo.view.graph
+    let .Some(n) = g.opened else { return }
+    let file = g.files[i]
+    let row = rect(at.x + 6.0, at.y, at.w - 12.0, ROW)
+    if s.hover == .GraphFile(i) { p.box(row, t.hover, 4.0) }
+    p.target(row, .GraphFile(i))
+    let x = at.x + 27.0
+    for lane in g.items[n].outgoing {
+        let cx = lane_x(at, lane)
+        x = std.f32.max(x, cx + 11.0)
+        p.box(rect(cx - 0.75, at.y, 1.5, ROW), lane_color(t, lane))
+    }
+    let label = base(file.path)
+    let width = std.f32.min(at.x + at.w - 53.0 - x, 6.4 * editor.display_width(label, 4).to_f32() + 6.0)
+    p.file(x, at.y, ROW, label)
+    p.text(rect(x + 21.0, at.y, width, ROW), label, t.text)
+    if file.path.len() > label.len() {
+        p.text(rect(x + 21.0 + width, at.y, at.x + at.w - x - width - 53.0, ROW), parent(file.path), t.secondary, 11.0)
+    }
+    let code = match file.kind { .Added => "A", .Deleted => "D", _ => "M" }
+    p.text(rect(at.x + at.w - 31.0, at.y, 18.0, ROW), code, source_color(t, code), 11.0, ui.FACE_SEMIBOLD, .Center)
+}
+
+fn draw_graph(s: Workbench, area: ui.Rect, y: f32, mut p: Surface) {
+    let t = p.t
+    let right = area.x + area.w
+    let bottom = area.y + area.h
+    let g = s.repo.view.graph
+    let header = rect(area.x, y, area.w, 28.0)
+    source_heading(mut p, header, "Graph", .GraphFold, s.repo.view.folded)
+    if s.repo.view.changes {
+        let hot = s.drag == .GraphResize || s.hover == .GraphResize
+        p.box(rect(area.x + 10.0, y, area.w - 20.0, if hot { 2.0 } else { 1.0 }), if hot { t.focus } else { t.border })
+        if !s.repo.view.folded && !s.repo.view.collapsed { p.target(rect(area.x + 9.0, y - 3.0, area.w - 18.0, 7.0), .GraphResize) }
+    }
+    if area.w > 257.0 {
+        let auto = rect(right - 150.0, y + 3.0, 68.0, 22.0)
+        if s.hover == .GraphBranch { p.box(auto, t.hover, 4.0) }
+        p.icon(rect(auto.x, auto.y, 17.0, ROW), "git-branch", t.secondary, 14.0)
+        p.text(rect(auto.x + 17.0, auto.y, 50.0, ROW), if s.repo.view.follow.is_empty() { "Auto" } else { g.label.clone() }, t.secondary, 11.0)
+        p.target(auto, .GraphBranch)
+    }
+    if area.w > 194.0 { p.button(rect(right - 79.0, y + 3.0, 22.0, 22.0), "target", .GraphHome) }
+    p.button(rect(right - 55.0, y + 3.0, 22.0, 22.0), "refresh", .RefreshSource)
+    p.button(rect(right - 31.0, y + 3.0, 22.0, 22.0), "ellipsis", .Menu(26))
+    if s.repo.view.folded { return }
+    let cap = source_capacity(bottom - y - 28.0)
+    let first = std.num.min(g.top, g.count().saturating_sub(cap))
+    if g.items.is_empty() && y + 52.0 < bottom {
+        let message = if !g.error.is_empty() { g.error.clone() } else { "No commits yet." }
+        p.text(rect(area.x + 16.0, y + 28.0, area.w - 28.0, ROW), message, t.secondary)
+    }
+    for n in first..std.num.min(g.count(), first + cap) {
+        let at = rect(area.x, y + 28.0 + (n - first).to_f32() * ROW, area.w, ROW)
+        if at.y + ROW > bottom { break }
+        match g.row(n) {
+            .GraphCommit(i) => draw_graph_commit(s, at, i, mut p)
+            .GraphFile(i) => draw_graph_file(s, at, i, mut p)
+            _ => {}
+        }
+    }
+}

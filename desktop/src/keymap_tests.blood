@@ -1,0 +1,276 @@
+namespace bloodedit
+
+priv fn accepts_context(s: Workbench, condition: str) -> bool {
+    let .Some(expr) = WhenExpression.parse(condition) else { return false }
+    expr.evaluate(s) ?? false
+}
+
+test "Ctrl+K Ctrl+S records, persists and resets a two-key user binding" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-shortcuts")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone() }
+        s.new_file()
+        let ctrl = ui.Mods { cmd: true }
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 115 }, ctrl)
+        assert s.mode == .Keybindings && !s.chord
+        s.on_text("editor.action.toggleMinimap")
+        assert s.choices.len() == 1 && s.choices[0].action == .ToggleMinimap
+        s.on_key(.Enter, ui.Mods {})
+        assert s.keymap.recording
+        s.on_key(.Char { ch: 113 }, ctrl)
+        s.on_key(.Char { ch: 109 }, ctrl)
+        assert s.keymap.pending == "ctrl+q ctrl+m"
+        s.on_key(.Enter, ui.Mods {})
+        assert !s.keymap.recording && s.choices[0].shortcut == "Ctrl+Q Ctrl+M"
+        assert s.write_profile()
+        let restored = Workbench { home: home.clone() }
+        restored.load_preferences(load_profile(home).preferences)
+        restored.load_keys()
+        restored.new_file()
+        restored.on_key(.Char { ch: 113 }, ctrl)
+        assert restored.chord
+        restored.on_key(.Char { ch: 109 }, ctrl)
+        assert !restored.minimap && !restored.chord
+        restored.command(.Keybindings)
+        restored.command(.FilterKeys)
+        assert restored.choices.len() == 1 && restored.choices[0].group == "User"
+        restored.command(.ResetKey(0))
+        assert restored.choices.is_empty() && restored.keymap.rules.is_empty()
+    }
+}
+
+test "VS Code user rules respect negative commands and supported when clauses" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-keybindings")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let source = """
+            [
+                // Use TypeScript keys only inside the editor.
+                {"key":"ctrl+g","command":"-workbench.action.gotoLine"},
+                {"key":"ctrl+g","command":"editor.action.toggleWordWrap","when":"editorTextFocus && !editorReadonly && editorLangId == typescript"},
+                {"key":"ctrl+g","command":"editor.action.toggleMinimap","when":"unsupportedContext"},
+                {"key":"ctrl+alt+shift+u","command":"editor.action.toggleMinimap"},
+            ]
+            """
+        let file = join(home, "keybindings.json")
+        std.sys.Fs.write(file, std.bytes.of_str(source))?
+        let s = Workbench { home: home.clone() }
+        s.load_keys()
+        s.new_file()
+        let ctrl = ui.Mods { cmd: true }
+        s.on_key(.Char { ch: 103 }, ctrl)
+        assert s.mode == .Normal && !s.wrap && s.minimap
+        s.tabs[0].lang = "ts"
+        s.on_key(.Char { ch: 103 }, ctrl)
+        assert s.mode == .Normal && s.wrap && s.minimap
+        s.on_key(.Char { ch: 117 }, ui.Mods { cmd: true, opt: true, shift: true })
+        assert !s.minimap
+        s.assign_key(Choice { title: "Toggle Minimap", path: "editor.action.toggleMinimap" }, "ctrl+b", "", false)
+        s.on_key(.Char { ch: 98 }, ctrl)
+        assert s.minimap && s.side_visible
+        assert s.write_profile()
+        let read = std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?
+        assert read.to_str()? == source
+        assert normalize_keys("Alt+Shift+DownArrow") == "shift+alt+down"
+        assert display_keys("ctrl+k ctrl+shift+s") == "Ctrl+K Ctrl+Shift+S"
+    }
+}
+
+test "Shortcut search records chords without remapping them and combines VS Code filters" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.command(.Keybindings)
+        let rows = s.max_choices()
+        s.command(.MaxSettings)
+        assert s.max_choices() > rows
+        s.command(.CaptureKeys)
+        let ctrl = ui.Mods { cmd: true }
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 115 }, ctrl)
+        assert s.prompt.buffer.text() == "\"ctrl+k ctrl+s\""
+        assert s.choices.len() == 1 && s.choices[0].action == .Keybindings
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.keymap.capturing && !s.keymap.recording && s.mode == .Keybindings
+        assert s.prefs.bindings.is_empty() && s.tabs.len() == 1
+        s.pick(.Keybindings, "@source:default @keybinding: \"Ctrl+K Ctrl+S\"")
+        assert s.choices.len() == 1 && s.choices[0].action == .Keybindings
+        s.assign_key(Choice { title: "Toggle Minimap", path: "editor.action.toggleMinimap" }, "ctrl+alt+m", "", false)
+        s.command(.ClearKeys)
+        s.command(.SortKeys)
+        assert s.choices.len() > 5 && s.choices[0].action == .ToggleMinimap
+        s.pick(.Keybindings, "@source:User @command:editor.action.toggleMinimap @keybinding:Alt+Ctrl+M")
+        assert s.choices.len() == 1 && s.choices[0].action == .ToggleMinimap
+        s.pick(.Keybindings, "@source:system @command:editor.action.toggleMinimap")
+        assert s.choices.is_empty()
+        s.pick(.Keybindings, "@when:editorTextFocus")
+        assert !s.choices.is_empty()
+        for c in s.choices { assert c.detail.contains("editorTextFocus") }
+    }
+}
+
+test "shortcut conditions support precedence, regex paths and numeric contexts, with unsupported keys inert" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].path = "demo/Project.test.ts"
+        s.tabs[0].name = "Project.test.ts"
+        s.tabs[0].lang = "ts"
+        assert accepts_context(s, "editorTextFocus && !editorReadonly && (editorLangId == 'typescript' || editorLangId == javascript)")
+        assert accepts_context(s, "resourceFilename =~ /project\\.test\\.ts$/i && resourceExtname == .ts")
+        assert accepts_context(s, "resourcePath =~ /demo\\/Project/ && resourceScheme === file && resourceLangId !== 'plaintext'")
+        assert !accepts_context(s, "editorLangId != typescript || false && true")
+        assert accepts_context(s, "true || false && false")
+        assert !accepts_context(s, "(true || false) && false")
+        assert accepts_context(s, "!(editorReadonly || terminalFocus) && editorGroupCount >= 1 && terminalCount < 1")
+        assert !accepts_context(s, "terminalCount > 0 || !unknownContext")
+        assert !accepts_context(s, "editorFocus && !unknownContext")
+        for bad in ["&&", "editorFocus &&", "editorFocus !", "x < 7k", "editorLangId==", "(true", "a =~ /[x/", "a == 'oops", "true || || false"] {
+            assert WhenExpression.parse(bad).is_none()
+        }
+        let long = "(".repeat(80)
+        long.push("editorFocus")
+        long.push(")".repeat(80))
+        assert !accepts_context(s, long)
+        s.split_editor()
+        assert accepts_context(s, "editorGroupCount > 1 && multipleEditorGroups")
+    }
+}
+
+test "shortcut table edits When, adds an alternate, shows conflicts outside a filter and round trips the profile" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-alternate")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.command(.Keybindings)
+        s.on_text("@command:editor.action.commentLine")
+        assert s.choices.len() == 1 && s.choices[0].detail == "editorTextFocus && !editorReadonly"
+        s.on_key(.Enter, ui.Mods {})
+        s.on_key(.Char { ch: 102 }, ui.Mods { cmd: true, shift: true })
+        assert s.keymap.recording && s.keymap.conflicts > 0
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Keybindings && !s.keymap.recording && s.keymap.row_focus
+        let ctrl = ui.Mods { cmd: true }
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 101 }, ctrl)
+        assert s.keymap.condition && s.keymap.condition_text.selected() == s.choices[0].detail
+        s.on_text("unknownContext ||")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.keymap.condition && s.status.contains("Invalid") && s.prefs.bindings.is_empty()
+        s.on_key(.Char { ch: 97 }, ctrl)
+        let expression = "editorTextFocus && editorLangId == typescript"
+        s.on_text(expression)
+        s.on_key(.Enter, ui.Mods {})
+        assert !s.keymap.condition && s.choices.len() == 1 && s.choices[0].group == "User"
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 97 }, ctrl)
+        assert s.keymap.adding
+        s.on_key(.Char { ch: 57 }, ui.Mods { cmd: true, shift: true })
+        s.on_key(.Enter, ui.Mods {})
+        assert s.choices.len() == 2 && s.choices[0].shortcut == "Ctrl+Shift+9"
+        assert s.choices[1].shortcut == "Ctrl+/" && s.choices[0].detail == expression
+        s.on_key(.Char { ch: 99 }, ctrl)
+        let clip = std.json.Value.parse(s.test_clipboard)?
+        assert string_field(clip, "key") == "ctrl+shift+9" && string_field(clip, "when") == expression
+        assert s.write_profile()
+        s.cancel()
+        assert s.binding("ctrl+/", .Comment) == .Some(.Comment)
+        assert s.binding("ctrl+shift+9", .None) == .Some(.Comment)
+        let second = Workbench { home: home.clone() }
+        second.load_preferences(load_profile(home).preferences)
+        second.load_keys()
+        second.new_file()
+        second.tabs[0].lang = "js"
+        assert second.binding("ctrl+/", .Comment) == .Some(.None)
+        assert second.binding("ctrl+shift+9", .None).is_none()
+        second.tabs[0].lang = "ts"
+        assert second.binding("ctrl+shift+9", .None) == .Some(.Comment)
+        second.pick(.Keybindings, "@command:editor.action.commentLine")
+        second.keymap.row_focus = true
+        second.on_key(.Delete, ui.Mods {})
+        assert second.choices.len() == 1 && second.choices[0].shortcut == "Ctrl+/"
+        second.command(.ResetKey(0))
+        assert second.choices.len() == 1 && second.choices[0].group == "System" && second.keymap.rules.is_empty()
+    }
+}
+
+test "shortcut overrides of JSON entries target a single external rule and reset without rewriting it" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-clause-file")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let data = """
+            [
+              { "key":"ctrl+u", "command":"editor.action.commentLine", "when":"editorLangId == typescript" },
+              { "key":"ctrl+m", "command":"editor.action.commentLine", "when":"editorLangId == javascript" }
+            ]
+            """
+        let file = join(home, "keybindings.json")
+        std.sys.Fs.write(file, std.bytes.of_str(data))?
+        let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+        s.load_keys()
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.pick(.Keybindings, "@command:editor.action.commentLine")
+        assert s.choices.len() == 3 && s.choices[1].shortcut == "Ctrl+U"
+        s.binding_context(1, 200.0, 100.0)
+        s.binding_action(.When)
+        s.on_text("editorLangId == json")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.choices.len() == 3 && s.choices[0].detail.contains("json")
+        s.cancel()
+        assert s.binding("ctrl+u", .None).is_none()
+        s.tabs[0].lang = "json"
+        assert s.binding("ctrl+u", .None) == .Some(.Comment)
+        s.tabs[0].lang = "js"
+        assert s.binding("ctrl+m", .None) == .Some(.Comment)
+        s.pick(.Keybindings, "@command:editor.action.commentLine")
+        s.command(.ResetKey(0))
+        s.cancel()
+        s.tabs[0].lang = "ts"
+        assert s.binding("ctrl+u", .None) == .Some(.Comment)
+        s.pick(.Keybindings, "@command:editor.action.commentLine")
+        let target = s.choices[1].clone()
+        s.remove_key(target, false)
+        assert s.choices.len() == 3 && s.binding("ctrl+u", .None).is_none()
+        let removed = false
+        for row in s.choices {
+            if row.before != 0 && row.shortcut.is_empty() { removed = true }
+        }
+        assert removed
+        let rows = s.choices.clone()
+        for row in rows {
+            if row.before != 0 && row.shortcut.is_empty() { s.remove_key(row, true); break }
+        }
+        s.cancel()
+        assert s.binding("ctrl+u", .None) == .Some(.Comment)
+        assert std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.to_str()? == data
+    }
+}
+
+test "shortcut precedence compares the first key of a chord with single commands" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench {}
+        s.new_file()
+        let known = commands(false)
+        let ctrl = ui.Mods { cmd: true }
+        s.keymap.register(known, "editor.action.toggleMinimap", "ctrl+q", "", false)
+        s.keymap.register(known, "editor.action.commentLine", "ctrl+q ctrl+e", "editorTextFocus", false)
+        s.on_key(.Char { ch: 113 }, ctrl)
+        assert s.chord && s.minimap
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.chord
+        s.keymap.register(known, "editor.action.toggleMinimap", "ctrl+q", "editorTextFocus", false)
+        s.on_key(.Char { ch: 113 }, ctrl)
+        assert !s.chord && !s.minimap
+        s.pick(.Keybindings, "@command:editor.action.commentLine")
+        s.keymap.row_focus = true
+        s.on_key(.Char { ch: 107 }, ctrl)
+        assert s.keymap.table_chord
+        s.on_text("a")
+        assert !s.keymap.table_chord && s.prompt.buffer.text() == "@command:editor.action.commentLine"
+    }
+}

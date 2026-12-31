@@ -1,0 +1,101 @@
+namespace editor
+
+// Adapted from Code OSS guidesTextModelPart.ts (Microsoft, MIT). A blank
+// line may continue a block that starts above it or ends just below it.
+// Cache that entire run for the duration of a viewport calculation.
+@derive(Copy, Eq, Show)
+pub struct ActiveGuide {
+    pub first: u64 = 0
+    pub last: u64 = 0
+    pub level: u64 = 0
+}
+
+pub struct GuideCache {
+    pub width: u64 = 4
+    pub offside: bool = false
+    priv lo: u64 = 0
+    priv hi: u64 = 0
+    priv blanks: u64 = 0
+}
+
+pub fn GuideCache.new(width: u64, offside: bool) -> GuideCache {
+    GuideCache { width: std.num.max(1u64, width), offside }
+}
+
+priv fn Buffer.leading_cells(b: Buffer, line: u64, step: u64) -> Option<u64> {
+    let start = b.start(line)
+    let stop = b.end(line)
+    if start == stop { return .None }
+    // Limit prefix work for minified files and pathological whitespace.
+    let finish = std.num.min(start + 4096, stop)
+    while !b.boundary(finish) { finish -= 1 }
+    let text = b.slice(start, finish)
+    let cells = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 32 { cells += 1 }
+        else if c == 9 { cells += step - cells % step }
+        else { return .Some(cells) }
+    }
+    if finish == stop { .None } else { .Some(cells) }
+}
+
+pub fn GuideCache.level(mut g: GuideCache, b: Buffer, line: u64) -> u64 {
+    if line == 0 || line > b.lines() { return 0 }
+    if g.lo <= line && line <= g.hi { return g.blanks }
+    let step = std.num.max(1u64, g.width)
+    if b.leading_cells(line, step) is .Some(own) { return (own + step - 1) / step }
+    g.lo = line
+    g.hi = line
+    g.blanks = 0
+    let above = for _ in 0..4096 {
+        if g.lo <= 1 { return 0 }
+        if b.leading_cells(g.lo - 1, step) is .Some(cells) { break cells }
+        g.lo -= 1
+    } else { return 0 }
+    let below = for _ in 0..4096 {
+        if g.hi >= b.lines() { return 0 }
+        if b.leading_cells(g.hi + 1, step) is .Some(cells) { break cells }
+        g.hi += 1
+    } else { return 0 }
+    g.blanks = if above < below { 1 + above / step }
+        else if above == below || g.offside { (below + step - 1) / step }
+        else { 1 + below / step }
+    g.blanks
+}
+
+pub fn GuideCache.active(mut g: GuideCache, b: Buffer, line: u64, first: u64, last: u64) -> ActiveGuide {
+    if line == 0 || line > b.lines() { return ActiveGuide {} }
+    let own = g.level(b, line)
+    let start = line
+    let end = line
+    let level = own
+    // At a delimiter, prefer the block that opens here, then a block
+    // that just closed. Otherwise keep the innermost containing scope.
+    if g.level(b, line + 1) == own + 1 {
+        start += 1
+        end = start
+        level += 1
+    } else if g.level(b, line - 1) == own + 1 {
+        end -= 1
+        start = end
+        level += 1
+    }
+    if level != 0 {
+        while start > 1 && (start == line || start > first) && start + 50000 > line && g.level(b, start - 1) >= level { start -= 1 }
+        while end < b.lines() && (end == line || end < last) && end < line + 50000 && g.level(b, end + 1) >= level { end += 1 }
+    }
+    ActiveGuide { first: start, last: end, level }
+}
+
+test "active guides include interior blanks and switch at an opening or closing delimiter" {
+    let b = Buffer.new("fn {\n  loop {\n    word\n\n  }\n}\n")
+    let g = GuideCache { width: 2 }
+    assert(g.level(b, 4) == 2)
+    assert(g.active(b, 2, 1, 7) == ActiveGuide { first: 3, last: 4, level: 2 })
+    assert(g.active(b, 5, 1, 7) == ActiveGuide { first: 3, last: 4, level: 2 })
+    assert(g.active(b, 6, 1, 7) == ActiveGuide { first: 2, last: 5, level: 1 })
+    let python = GuideCache { width: 2, offside: true }
+    assert(python.level(b, 4) == 1)
+    assert(python.level(b, 7) == 0)
+}

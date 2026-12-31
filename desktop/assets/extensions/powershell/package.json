@@ -1,0 +1,37 @@
+{
+  "name": "powershell",
+  "displayName": "PowerShell Language Basics",
+  "description": "Provides snippets, syntax highlighting, bracket matching and folding in PowerShell files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "powershell",
+        "scopeName": "source.powershell",
+        "path": "./syntaxes/powershell.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "powershell",
+        "aliases": [
+          "PowerShell",
+          "powershell",
+          "ps",
+          "ps1",
+          "pwsh"
+        ],
+        "extensions": [
+          ".ps1",
+          ".psm1",
+          ".psd1",
+          ".pssc",
+          ".psrc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

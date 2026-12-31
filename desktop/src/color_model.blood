@@ -1,0 +1,130 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum ColorNotation { Hex, Rgb, Hsl }
+
+@derive(Copy)
+struct Pigment {
+    hue: f32 = 0.0
+    saturation: f32 = 0.0
+    value: f32 = 0.0
+    alpha: f32 = 1.0
+}
+
+fn color_channel(v: f32) -> u32 {
+    std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u32()
+}
+
+fn Pigment.from_rgba(code: u32) -> Pigment {
+    let r = (code >> 24u32).to_f32() / 255.0
+    let g = ((code >> 16u32) & 255).to_f32() / 255.0
+    let b = ((code >> 8u32) & 255).to_f32() / 255.0
+    let value = std.f32.max(r, std.f32.max(g, b))
+    let diff = value - std.f32.min(r, std.f32.min(g, b))
+    let saturation = if value > 0.0 { diff / value } else { 0.0f32 }
+    let h = if diff == 0.0 { 0.0f32 } else if value == r { (g - b) / diff }
+        else if value == g { 2.0 + (b - r) / diff } else { 4.0 + (r - g) / diff }
+    let hue = if h < 0.0 { (h + 6.0) / 6.0 } else { h / 6.0 }
+    Pigment { hue, saturation, value, alpha: (code & 255).to_f32() / 255.0 }
+}
+
+fn Pigment.rgb(c: Pigment) -> u32 {
+    let h = std.f32.clamp(c.hue, 0.0, 1.0) * 6.0
+    let k = h.to_u32()
+    let x = h - k.to_f32()
+    let v = c.value
+    let p = v * (1.0 - c.saturation)
+    let q = v * (1.0 - c.saturation * x)
+    let t = v * (1.0 - c.saturation * (1.0 - x))
+    let (r, g, b) = match k {
+        1 => (q, v, p), 2 => (p, v, t), 3 => (p, q, v), 4 => (t, p, v), 5 => (v, p, q), _ => (v, t, p)
+    }
+    (color_channel(r) << 16u32) | (color_channel(g) << 8u32) | color_channel(b)
+}
+
+fn Pigment.rgba(c: Pigment) -> u32 { (c.rgb() << 8u32) | color_channel(c.alpha) }
+
+fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 { .Some((b - 48).to_u32()) }
+    else if b >= 65 && b <= 70 { .Some((b - 55).to_u32()) }
+    else if b >= 97 && b <= 102 { .Some((b - 87).to_u32()) }
+    else { .None }
+}
+
+fn parse_hex_color(text: str) -> Option<u32> {
+    if !text.starts_with("#") { return .None }
+    let short = text.len() == 4 || text.len() == 5
+    if !short && text.len() != 7 && text.len() != 9 { return .None }
+    let code = 0u32
+    for i in 1..text.len() {
+        let digit = hex_nibble(text.byte(i)) ?? return .None
+        code = (code << 4u32) | digit
+        if short { code = (code << 4u32) | digit }
+    }
+    if text.len() == 4 || text.len() == 7 { code = (code << 8u32) | 255 }
+    .Some(code)
+}
+
+fn color_number(term: str, high: f32, percent: bool = false) -> Option<f32> {
+    let raw = term.trim()
+    let pct = raw.ends_with("%")
+    if percent && !pct { return .None }
+    let last = if pct { raw.len() - 1 } else { raw.len() }
+    let value = std.num.parse_f32(raw[..last]) ?? return .None
+    let scale = if pct { 100.0f32 } else { high }
+    if !std.f32.is_finite(value) || value < 0.0 || value > scale { return .None }
+    .Some(value / scale)
+}
+
+fn parse_css_body(text: str, hsl: bool) -> Option<u32> {
+    let fields = text.split(",")
+    if fields.len() != 3 && fields.len() != 4 { return .None }
+    let a = if fields.len() == 4 { color_number(fields[3], 1.0) ?? return .None } else { 1.0f32 }
+    if hsl {
+        let hue = color_number(fields[0], 360.0) ?? return .None
+        let s = color_number(fields[1], 100.0, true) ?? return .None
+        let light = color_number(fields[2], 100.0, true) ?? return .None
+        let value = light + s * std.f32.min(light, 1.0 - light)
+        let saturation = if value == 0.0 { 0.0f32 } else { 2.0 * (1.0 - light / value) }
+        return .Some(Pigment { hue, saturation, value, alpha: a }.rgba())
+    }
+    let r = color_number(fields[0], 255.0) ?? return .None
+    let g = color_number(fields[1], 255.0) ?? return .None
+    let b = color_number(fields[2], 255.0) ?? return .None
+    .Some((color_channel(r) << 24u32) | (color_channel(g) << 16u32) | (color_channel(b) << 8u32) | color_channel(a))
+}
+
+fn alpha_text(alpha: f32) -> str {
+    let v = std.f32.round(alpha * 1000.0).to_u64()
+    if v == 0 { return "0" }
+    if v >= 1000 { return "1" }
+    if v % 100 == 0 { return "0.${v / 100}" }
+    if v % 10 == 0 { return "0.${v / 100}${v / 10 % 10}" }
+    "0.${v / 100}${v / 10 % 10}${v % 10}"
+}
+
+fn Pigment.label(c: Pigment, format: ColorNotation) -> str {
+    let code = c.rgba()
+    let alpha = (code & 255) != 255
+    if format == .Hex {
+        let digits = "0123456789abcdef"
+        let out = "#"
+        let count = if alpha { 8u64 } else { 6u64 }
+        for i in 0..count {
+            let at = ((code >> (28u32 - i.to_u32() * 4)) & 15).to_u64()
+            out.push(digits[at..at + 1])
+        }
+        return move out
+    }
+    let prefix = if format == .Hsl { "hsl" } else { "rgb" }
+    let data = "${code >> 24u32}, ${(code >> 16u32) & 255}, ${(code >> 8u32) & 255}"
+    if format == .Hsl {
+        let light = c.value * (1.0 - c.saturation * 0.5)
+        let sat = if light == 0.0 || light == 1.0 { 0.0f32 } else { (c.value - light) / std.f32.min(light, 1.0 - light) }
+        let h = std.f32.round(c.hue * 360.0).to_u64()
+        let s = std.f32.round(std.f32.clamp(sat, 0.0, 1.0) * 100.0).to_u64()
+        let l = std.f32.round(light * 100.0).to_u64()
+        data = "$h, $s%, $l%"
+    }
+    if alpha { "${prefix}a($data, ${alpha_text(c.alpha)})" } else { "${prefix}($data)" }
+}

@@ -1,0 +1,58 @@
+namespace inspector
+
+test "accept only Node's loopback inspector banner with an ephemeral port and UUID" {
+    let banner = "Debugger listening on ws://"
+    let path = "/b63a27b5-538f-4f66-abc4-fea5f61eabda"
+    let .Some(addr) = endpoint("${banner}127.0.0.1:55372$path") else { assert false; return }
+    assert addr.port == 55372 && addr.target == path
+    let invalid: Vec<str> = ["localhost:3000", "127.0.0.1:0", "127.0.0.1:12@host", "127.0.0.1:65536", "127.0.0.2:1", "[::1]:80"]
+    for host in invalid { assert !endpoint("$banner$host$path").is_some() }
+    assert !endpoint("${banner}127.0.0.1:55372$path?redirect").is_some()
+    assert !endpoint("${banner}127.0.0.1:55372/../../").is_some()
+}
+
+test "partial lines span a split Unicode scalar and drain on process exit" {
+    let data = std.bytes.Bytes.new()
+    data.push_str_range("alpha\r\n🌱", 0, 9)
+    let rows = split_lines(mut data, false)
+    assert rows.len() == 1 && rows[0] == "alpha" && data.len() == 2
+    data.push_str_range("🌱!", 2, 3)
+    let tail = split_lines(mut data, true)
+    assert tail.len() == 1 && tail[0] == "🌱!" && data.len() == 0
+}
+
+test "Node Inspector socket carries framed commands, Unicode pipes and process exit" {
+    provide { std.sys.Host } {
+        let .Some(node) = std.sys.Env.var("BLOODEDIT_TEST_NODE") else { std.r#test.skip("Set BLOODEDIT_TEST_NODE to the Node.js executable"); return }
+        let nonce = std.sys.Random.bytes(12)?
+        let root = "${std.sys.temp_dir()}/inspector-${std.enc.hex_str(nonce)}"
+        std.sys.Fs.create_dir(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = "$root/sample Ω.js"
+        std.sys.Fs.write(file, std.bytes.of_str("console.log(process.argv[2]); process.stderr.write('fin'); process.exitCode = 7;"))?
+        let .Some(session) = Session.start(node, root, file, ["note 🔧"]) else { assert false; return }
+        defer session.abort()
+        let output: Vec<str> = []
+        let opened = false
+        let received = false
+        let code: u8 = 255
+        for _ in 0..900u64 {
+            for event in session.tick(5000000) {
+                match event {
+                    .Opened => {
+                        opened = true
+                        session.send("{\"id\":1,\"method\":\"Runtime.runIfWaitingForDebugger\"}")
+                    }
+                    .Packet(text) => if text.contains("\"id\":1") { received = true }
+                    .Output(line) => output.push(line.clone())
+                    .Error(message) => { std.sys.Stdio.eprintln(message); assert false; return }
+                    .Exit(status) => if status is .Code { code: n } { code = n }
+                }
+            }
+            if code != 255 { break }
+        }
+        if code != 7 { for row in output { std.sys.Stdio.eprintln(row) } }
+        assert opened && received
+        assert code == 7 && output.contains("note 🔧") && output.contains("fin")
+    }
+}

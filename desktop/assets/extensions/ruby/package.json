@@ -1,0 +1,63 @@
+{
+  "name": "ruby",
+  "displayName": "Ruby Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Ruby files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "ruby",
+        "scopeName": "source.ruby",
+        "path": "./syntaxes/ruby.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "ruby",
+        "aliases": [
+          "Ruby",
+          "rb"
+        ],
+        "extensions": [
+          ".rb",
+          ".rbx",
+          ".rjs",
+          ".gemspec",
+          ".rake",
+          ".ru",
+          ".erb",
+          ".podspec",
+          ".rbi"
+        ],
+        "filenames": [
+          "rakefile",
+          "gemfile",
+          "guardfile",
+          "podfile",
+          "capfile",
+          "cheffile",
+          "hobofile",
+          "vagrantfile",
+          "appraisals",
+          "rantfile",
+          "berksfile",
+          "berksfile.lock",
+          "thorfile",
+          "puppetfile",
+          "dangerfile",
+          "brewfile",
+          "fastfile",
+          "appfile",
+          "deliverfile",
+          "matchfile",
+          "scanfile",
+          "snapfile",
+          "gymfile"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

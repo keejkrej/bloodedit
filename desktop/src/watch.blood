@@ -1,0 +1,146 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+struct FileMark {
+    modified: i64
+    changed: i64
+    length: u64
+    inode: u64
+}
+
+struct DirectoryMark {
+    path: str
+    stamp: Option<FileMark>
+}
+
+fn FileMark.of(st: std.sys.Stat) -> FileMark {
+    FileMark { modified: st.modified.ns, changed: st.changed.ns, length: st.len, inode: st.inode }
+}
+
+fn file_stamp(path: str) -> Option<FileMark> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    if st.kind != .Dir && st.kind != .File { return .None }
+    .Some(FileMark.of(st))
+}
+
+fn Workbench.replace_disk(mut s: Workbench, index: u64, move fresh: Tab) {
+    let old = s.tabs[index]
+    let pos = old.model.position()
+    fresh.model.version = old.model.version + 1
+    fresh.model.tab_size = old.model.tab_size
+    fresh.model.spaces = old.model.spaces
+    fresh.options = old.options
+    fresh.font_override = old.font_override.clone()
+    fresh.wrap_override = old.wrap_override
+    fresh.model.goto(pos)
+    if old.picture.is_none() { fresh.vector_source() }
+    if fresh.picture.is_none() && old.picture.is_none() { fresh.lang = old.lang.clone(); fresh.detected = old.detected.clone() }
+    if fresh.picture is .Some(next) && old.picture is .Some(last) {
+        fresh.picture = .Some(Picture { width: next.width, height: next.height, alpha: next.alpha, vector: next.vector, source_revision: fresh.model.version, zoom: last.zoom, cx: last.cx, cy: last.cy })
+    }
+    fresh.top = std.num.min(old.top, fresh.model.buffer.lines())
+    fresh.left = old.left
+    fresh.pinned = old.pinned
+    fresh.preview = old.preview
+    fresh.views = old.views
+    if old.views.shared {
+        let view = old.view_for(!old.views.right)
+        let selection = old.model.buffer.position(view.sel.caret)
+        fresh.views.spare.sel = editor.Selection.at(fresh.model.buffer.offset(selection))
+        fresh.views.spare.top = std.num.min(view.top, fresh.model.buffer.lines())
+        fresh.model.tracked = .Some(fresh.views.spare.sel)
+    }
+    fresh.used_left = old.used_left
+    fresh.used_right = old.used_right
+    fresh.document_id = old.document_id
+    fresh.markdown = std.mem.replace(mut s.tabs[index].markdown, .None)
+    fresh.diagnose()
+    s.tabs[index] = move fresh
+    s.edit_search(index)
+    if s.split == .Some(index) { s.refresh_other() }
+    if index == s.active {
+        s.assist = Assist {}
+        s.sync_symbols()
+        s.reveal()
+    }
+}
+
+fn Workbench.check_file(mut s: Workbench, i: u64) -> bool needs { std.sys.Fs } {
+    if i >= s.tabs.len() || !s.tabs[i].existed || (s.tabs[i].readonly && s.tabs[i].picture.is_none()) { return false }
+    let path = s.tabs[i].path.clone()
+    let stamp = file_stamp(path)
+    if stamp == s.tabs[i].stamp { return false }
+    s.tabs[i].stamp = stamp
+    if stamp.is_none() {
+        s.tabs[i].external = true
+        s.tabs[i].preview = false
+        s.notice("${base(path)} was removed or is no longer accessible.")
+        return true
+    }
+    let fresh = Tab.load_editor(path) ?? {
+        s.tabs[i].external = true
+        s.notice("Cannot reload ${base(path)}. The open copy has been kept.")
+        return true
+    }
+    if fresh.original.view_of() == s.tabs[i].original.view_of() {
+        let changed = s.tabs[i].external
+        s.tabs[i].external = false
+        return changed
+    }
+    if s.tabs[i].model.dirty() {
+        s.tabs[i].external = true
+        s.notice("${base(path)} changed on disk. Save to compare both versions.")
+    } else {
+        s.replace_disk(i, move fresh)
+        if s.workspace_settings(path) { s.reload_settings(path) }
+    }
+    true
+}
+
+// Poll a small rotating set of files and expanded directories on each pass.
+// The byte comparison in Tab.save remains authoritative even between polls.
+fn Workbench.poll_files(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    s.poll = false
+    if s.render || s.mode != .Normal || s.drag != .None { return false }
+    let project = s.resource_root()
+    let changed = s.repo.changed(project)
+    if s.poll_user_settings() { changed = true }
+    let n = s.tabs.len()
+    if s.has_file() && s.check_file(s.active) { changed = true }
+    for _ in 0..std.num.min(n, 3u64) {
+        let i = s.poll_tab % n
+        s.poll_tab = i + 1
+        if i != s.active && s.check_file(i) { changed = true }
+    }
+    if s.poll_workspace_settings() { changed = true }
+    let count = s.tree.marks.len()
+    for _ in 0..std.num.min(count, 5u64) {
+        let i = s.poll_dir % count
+        s.poll_dir = i + 1
+        if s.tree.marks[i].stamp != file_stamp(s.tree.marks[i].path) {
+            s.tree.refresh()
+            s.refresh_index()
+            changed = true
+            break
+        }
+    }
+    if changed {
+        s.track_active()
+        if s.side == .Search && s.side_visible { s.begin_search() }
+        if s.repo.ready && s.side == .Source { s.repo.pending = .Status }
+    }
+    changed
+}
+
+fn Workbench.compare_disk(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() || s.mode != .Conflict { return }
+    let path = s.conflict_dest.clone()
+    let current = s.active
+    let copy = Tab.load(path) ?? { s.notice("Disk version is unavailable."); return }
+    s.cancel()
+    s.document("${copy.name} (on disk)", copy.model.buffer.text(), ext(copy.name))
+    let disk = s.active
+    s.activate(current)
+    s.create_group(disk, true)
+    s.reveal()
+}

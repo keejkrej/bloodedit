@@ -1,0 +1,268 @@
+namespace bloodedit
+
+@derive(Copy)
+struct MergePosition {
+    current: u64
+    current_count: u64
+    incoming: u64
+    incoming_count: u64
+    base: u64
+    base_count: u64
+}
+
+struct MergeSession {
+    path: str
+    document: u64
+    version: u64
+    stamp: Option<FileMark>
+    inputs: MergeInputs
+    base: editor.Buffer
+    current: editor.Buffer
+    incoming: editor.Buffer
+    blocks: Vec<editor.MergeBlock> = []
+    positions: Vec<MergePosition> = []
+    active: u64 = 0
+    top: u64 = 1
+    input_offset: f32 = 0.0
+    reveal_top: u64 = 0
+    reveal_extra: f32 = 0.0
+    left: u64 = 0
+    ratio: f32 = 0.38
+    show_base: bool = false
+}
+
+fn Tab.merge_result(tab: Tab, move inputs: MergeInputs) -> Option<Tab> {
+    if !tab.has_conflicts() || tab.conflicts.malformed || tab.conflicts.conflicts.len() > 512 ||
+        tab.model.buffer.lines() > 100000 || tab.model.buffer.len() > MAX_COMPARE { return .None }
+    let sides = tab.conflict_sides()
+    let base_buffer = editor.Buffer.new(inputs.base)
+    if base_buffer.lines() > 100000 { return .None }
+    // Project the conflict sides from the live file. This keeps edits from
+    // earlier resolutions and any automatic non-conflicting merges intact.
+    let a = MergeMapping.new(inputs.base, sides.current)
+    let b = MergeMapping.new(inputs.base, sides.incoming)
+    if inputs.current != sides.current { inputs.current_label = "Current changes in working file" }
+    if inputs.incoming != sides.incoming { inputs.incoming_label = "Incoming changes in working file" }
+    inputs.current = ""
+    inputs.incoming = ""
+    inputs.base = ""
+    let merge = MergeSession {
+        path: tab.path.clone(), document: tab.document_id, version: tab.model.version, stamp: tab.stamp,
+        base: move base_buffer, current: editor.Buffer.new(sides.current), incoming: editor.Buffer.new(sides.incoming),
+        inputs: move inputs
+    }
+    let result = ""
+    let at = 0u64
+    let current_removed = 0u64
+    let incoming_removed = 0u64
+    let regions: Vec<editor.ResultRegion> = []
+    for c in tab.conflicts.conflicts {
+        let start = tab.model.buffer.start(c.first)
+        result.push(tab.model.buffer.slice(at, start))
+        let current = c.first - current_removed
+        let incoming = c.first - incoming_removed
+        let end = if c.ancestors.is_empty() { c.divider } else { c.ancestors[0] }
+        let current_count = end - c.first - 1
+        let incoming_count = c.last - c.divider - 1
+        let size = c.last - c.first + 1
+        current_removed += size - current_count
+        incoming_removed += size - incoming_count
+        let (a_start, a_end) = a.span(current, current_count)
+        let (b_start, b_end) = b.span(incoming, incoming_count)
+        // Surrounding equal lines on either side can disambiguate a repeated
+        // line in the ancestor. Use the overlap of the two projections.
+        let first = std.num.max(a_start, b_start)
+        let last = std.num.min(a_end, b_end)
+        if last < first { first = a_start; last = a_end }
+        let base_text = c.base(tab.model.buffer) ?? merge.base.slice(merge.base.start(first), merge.base.start(last))
+        let lo = result.len()
+        result.push(base_text)
+        if result.len() > MAX_FILE { return .None }
+        regions.push(editor.ResultRegion { start: lo, end: result.len() })
+        merge.blocks.push(editor.MergeBlock {
+            current: c.current(tab.model.buffer), incoming: c.incoming(tab.model.buffer), base: move base_text
+        })
+        merge.positions.push(MergePosition { current, current_count, incoming, incoming_count, base: first, base_count: last - first })
+        at = c.end(tab.model.buffer)
+    }
+    result.push(tab.model.buffer.slice(at, tab.model.buffer.len()))
+    if result.len() > MAX_FILE { return .None }
+    let model = editor.Model.new(result)
+    model.eol = tab.model.eol
+    model.encoding = tab.model.encoding
+    model.tab_size = tab.model.tab_size
+    model.spaces = tab.model.spaces
+    model.regions = move regions
+    model.mark_saved()
+    .Some(Tab { name: "Merging: ${tab.name}", path: "", model: move model,
+        merge: .Some(move merge), lang: tab.lang.clone(), detected: tab.detected.clone() })
+}
+
+fn Tab.source_path(tab: Tab) -> str {
+    if tab.merge is .Some(m) { return m.path.clone() }
+    tab.path.clone()
+}
+
+fn Workbench.in_merge(s: Workbench) -> bool { s.has_file() && s.tabs[s.active].merge.is_some() }
+
+fn Workbench.open_merge(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() || s.in_merge() { return }
+    let i = s.active
+    let id = s.doc_key(i)
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].merge is .Some(m) && m.document == id { s.activate(j); return }
+    }
+    if s.tabs[i].readonly || !s.tabs[i].has_conflicts() || s.tabs[i].external {
+        s.notice("Open a file containing unresolved merge conflicts.")
+        return
+    }
+    let .Some(inputs) = read_merge_inputs(s.repo.root, s.tabs[i].path) else {
+        s.notice("The merge editor needs both current and incoming text versions in the Git index.")
+        return
+    }
+    let .Some(result) = s.tabs[i].merge_result(move inputs) else {
+        s.notice("Check the conflict markers or resolve the file inline. The merge editor supports 512 conflicts and 4 MiB inputs.")
+        return
+    }
+    s.join_groups()
+    s.tabs[i].preview = false
+    s.tabs[i].merge_open = true
+    s.tabs[i].diagnose()
+    s.tabs.push(move result)
+    let n = s.tabs.len() - 1
+    s.activate(n)
+    s.focus_merge(0)
+}
+
+// Code OSS viewLines.ts (MIT), VerticalRevealType.NearTop. Account for
+// the sticky header allowance and leave space to see the rest of the block.
+fn merge_gap(height: f32, line: f32, count: u64, sticky: u64) -> f32 {
+    let context = std.f32.min(height * 0.5, line * sticky.to_f32())
+    let preferred = context + std.f32.max(line * 5.0, height * 0.2)
+    let room = height - (count + 1).to_f32() * line - std.f32.max(0.0, context - line)
+    if room < context { context } else { std.f32.min(preferred, room) }
+}
+
+fn Workbench.focus_merge(mut s: Workbench, index: u64, navigate: bool = false) {
+    if !s.in_merge() { return }
+    let i = s.active
+    if index >= s.tabs[i].model.regions.len() { return }
+    let l = s.dimensions()
+    let .Some(merge) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    merge.active = index
+    let current = merge.positions[index]
+    let anchor = s.tabs[i].model.regions[index].start
+    let rows = std.num.min(5u64, std.num.max(1u64, (l.merge_h / l.line_h * 0.42).to_u64()))
+    merge.top = std.num.max(1u64, current.incoming.saturating_sub(rows))
+    merge.left = 0
+    s.tabs[i].top = std.num.max(1u64, s.tabs[i].model.buffer.line_at(anchor).saturating_sub(rows))
+    s.tabs[i].sub = 0
+    s.tabs[i].left = 0
+    merge.input_offset = 0.0
+    merge.reveal_extra = 0.0
+    let caret = anchor
+    if navigate {
+        let b = s.tabs[i].model.buffer
+        let line = b.line_at(anchor)
+        let piece = s.tabs[i].model.regions[index]
+        let count = b.line_at(piece.end.saturating_sub(1)).saturating_sub(line) + 1
+        let sticky = if s.active_options().editor.sticky { s.active_options().editor.sticky_count } else { 0u64 }
+        let desired = merge_gap(l.content.h, l.line_h, count, sticky)
+        let first = line
+        let gap = s.tabs[i].result_lens(l, line)
+        while first > 1 {
+            let previous = l.line_h + s.tabs[i].result_lens(l, first - 1)
+            if gap + previous > desired { break }
+            gap += previous
+            first -= 1
+        }
+        merge.reveal_top = first
+        merge.reveal_extra = if first == 1 { 0.0f32 } else { std.f32.round(desired - gap) }
+        s.tabs[i].top = first
+        let row = b.line(line)
+        caret = std.num.max(anchor, b.start(line) + editor.indentation(row))
+
+        // Keep the conflict and trailing context visible in the shorter
+        // input panes, including code lenses before the active region.
+        let height = l.merge_h - 31.0
+        let input_gap = std.f32.min(desired, std.f32.max(l.line_h, height - (current.incoming_count.to_f32() + 2.5) * l.line_h))
+        let top = current.incoming
+        let actual = merge_lens_height(l)
+        let n = index
+        while top > 1 && actual < input_gap {
+            top -= 1
+            actual += l.line_h
+            while n > 0 && merge.positions[n - 1].incoming == top {
+                actual += merge_lens_height(l)
+                n -= 1
+            }
+        }
+        merge.top = top
+        merge.input_offset = std.f32.max(0.0, std.f32.round(actual - input_gap))
+    }
+    s.tabs[i].model.select(editor.Selection.at(caret))
+    s.tabs[i].merge = .Some(move merge)
+    s.focus_tree = false
+}
+
+fn Workbench.next_conflict(mut s: Workbench, forward: bool, unresolved: bool) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let .Some(merge) = s.tabs[i].merge else { return }
+    let count = merge.blocks.len()
+    for step in 1..=count {
+        let index = if forward { (merge.active + step) % count } else { (merge.active + count - step) % count }
+        if !unresolved || s.tabs[i].model.regions[index].answer.pending() { s.focus_merge(index, true); return }
+    }
+}
+
+fn Workbench.choose_merge(mut s: Workbench, index: u64, answer: editor.Answer, all: bool = false) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let .Some(merge) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    let target: Option<u64> = if all { .None } else { .Some(index) }
+    let changed = s.tabs[i].model.answer(merge.blocks, answer, target)
+    if !all && index < merge.blocks.len() { merge.active = index }
+    s.tabs[i].merge = .Some(move merge)
+    if changed { s.changed(); s.focus_tree = false }
+}
+
+fn Workbench.resize_merge(mut s: Workbench, l: Layout, y: f32) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let .Some(m) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    let start = l.area.y + TABS + CRUMBS
+    m.ratio = std.f32.clamp((y - start) / std.f32.max(1.0, l.area.y + l.area.h - start - 1.0), 0.1, 0.87)
+    s.tabs[i].merge = .Some(move m)
+}
+
+fn Workbench.set_base(mut s: Workbench, show: bool) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let .Some(m) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    m.show_base = show
+    s.tabs[i].merge = .Some(move m)
+}
+
+fn Workbench.align_merge(mut s: Workbench) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let .Some(m) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    m.input_offset = 0.0
+    m.reveal_extra = 0.0
+    let piece = s.tabs[i].model.regions[m.active]
+    let line = s.tabs[i].model.buffer.line_at(piece.start)
+    let ours = m.positions[m.active].incoming
+    let top = s.tabs[i].top
+    m.top = if ours >= line { top + ours - line } else { std.num.max(1u64, top.saturating_sub(line - ours)) }
+    s.tabs[i].merge = .Some(move m)
+}
+
+fn Workbench.scroll_merge(mut s: Workbench, amount: f32, horizontal: f32, l: Layout) {
+    let i = s.active
+    if amount != 0.0 { s.scroll_editor(amount, false) }
+    if horizontal == 0.0 { return }
+    let .Some(m) = std.mem.replace(mut s.tabs[i].merge, .None) else { return }
+    m.left = shift_index(m.left, std.f32.round(horizontal / l.cell), 16384)
+    s.tabs[i].merge = .Some(move m)
+}

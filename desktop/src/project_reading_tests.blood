@@ -1,0 +1,86 @@
+namespace bloodedit
+
+// Press F12 before the initial handshake completes. The dependency is on
+// disk but has never been opened. A file-local fallback cannot pass this.
+fn read_dependency(id: str, file_name: str, main: str, provider: str, source: str, line: u64, definition: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, FileMoves, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+    let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-jump")?
+    defer { std.sys.Fs.remove_tree(root) ?? () }
+    let file = join(root, file_name)
+    let target = join(root, provider)
+    std.sys.Fs.write(file, std.bytes.of_str(main))?
+    std.sys.Fs.write(target, std.bytes.of_str(source))?
+    if id == "blood" { std.sys.Fs.write(join(root, "package.blood"), b"Package { name: \"sample\", src: \".\" }\n")? }
+    if id == "rust" {
+        std.sys.Fs.write(join(root, "Cargo.toml"), b"[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n")?
+    }
+    if id == "javascript" || id == "typescript" {
+        let config = if id == "javascript" { "jsconfig.json" } else { "tsconfig.json" }
+        std.sys.Fs.write(join(root, config), b"{\"compilerOptions\":{\"target\":\"ES2022\",\"allowJs\":true},\"include\":[\"*\"]}")?
+    }
+    let s = Workbench { home: profile.clone(), width: 1280.0, height: 800.0, trust: WorkspaceTrust { enabled: true } }
+    s.folder(root)
+    s.trust.allowed.push(root.clone())
+    assert s.open_file(file)
+    let before = s.tabs[0].model.buffer.line(line)
+    let offset = before.find("answer") ?? 0
+    let at = editor.Position { line, column: editor.utf16_len(before[0..offset]) + 3 }
+    s.tabs[0].model.goto(at)
+    let active: Option<std.sys.PipeChild> = .None
+    defer end_child(move active)
+    let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+    defer close_language_pipes(move parked)
+    assert s.language_frame(mut active, mut parked)
+    assert s.ls.automatic && s.ls.language == id
+    s.command(.GoDefinition)
+    for _ in 0..900u64 {
+        let _ = s.pump_language(mut active, 80000000)
+        if !s.ls.running || (s.ls.ready && s.ls.current == .None && s.ls.pending == .None) { break }
+    }
+    assert s.tabs.len() == 2 && s.active == 1
+    assert same_path(s.tabs[s.active].path, target)
+    assert s.tabs[s.active].model.position().line == definition
+    s.command(.Back)
+    assert s.active == 0 && s.tabs[0].model.position() == at
+    s.command(.Forward)
+    assert s.active == 1 && s.tabs[1].model.position().line == definition
+    assert !s.tabs[0].model.dirty() && !s.tabs[1].model.dirty()
+    assert std.sys.Fs.read(file)? == std.bytes.of_str(main) && std.sys.Fs.read(target)? == std.bytes.of_str(source)
+}
+
+test "first F12 reaches a dependency in Blood" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_dependency("blood", "main.blood", "namespace sample\n\npub fn result() -> u64 { answer() }\n",
+            "types.blood", "namespace sample\n\npub fn answer() -> u64 { 42 }\n", 3, 3)?
+    }
+}
+
+test "first F12 reaches a dependency in TypeScript" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_dependency("typescript", "main.ts", "import { answer } from './types';\nexport const result = answer();\n",
+            "types.ts", "export function answer(): number { return 42; }\n", 2, 1)?
+    }
+}
+
+test "first F12 reaches a dependency in JavaScript" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_dependency("javascript", "main.js", "import { answer } from './types.js';\nexport const result = answer();\n",
+            "types.js", "export function answer() { return 42; }\n", 2, 1)?
+    }
+}
+
+test "first F12 reaches a dependency in Python" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_dependency("python", "main.py", "from source import answer\n\nresult = answer()\n",
+            "source.py", "def answer() -> int:\n    return 42\n", 3, 1)?
+    }
+}
+
+@timeout(ms: 90000)
+test "first F12 reaches a dependency in Rust" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_dependency("rust", "lib.rs", "mod source;\npub fn result() -> u64 { source::answer() }\n",
+            "source.rs", "pub fn answer() -> u64 { 42 }\n", 2, 1)?
+    }
+}

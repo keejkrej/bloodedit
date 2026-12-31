@@ -1,0 +1,50 @@
+namespace bloodedit
+
+@derive(Copy)
+struct NameRow {
+    index: u64 = 0
+    depth: u64 = 0
+    dir: bool = false
+}
+
+fn Workbench.explorer_bottom(s: Workbench, l: Layout) -> f32 {
+    let outline = if s.aux.showing(.Outline) { 0.0f32 } else { 28.0 + s.section_height(l.sidebar, true) }
+    let timeline = if s.aux.showing(.Timeline) { 0.0f32 } else { 28.0 + s.section_height(l.sidebar, false) }
+    l.sidebar.y + l.sidebar.h - 1.0 - outline - timeline
+}
+
+fn Workbench.name_row(s: Workbench) -> NameRow {
+    if !is_name(s.mode) { return NameRow {} }
+    for i in 0..s.tree.rows.len() {
+        let row = s.tree.rows[i]
+        if row.path != s.pending { continue }
+        if s.mode == .Rename { return NameRow { index: i, depth: row.depth, dir: row.dir } }
+        return NameRow { index: i + 1, depth: row.depth + 1, dir: s.mode == .NewFolder }
+    }
+    NameRow { dir: s.mode == .NewFolder }
+}
+
+fn Workbench.name_field(s: Workbench, l: Layout) -> ui.Rect {
+    let row = s.name_row()
+    let x = l.sidebar.x + ACTIVITY + 35.0 + row.depth.to_f32() * 8.0
+    let y = l.sidebar.y + 61.0 + (row.index - std.num.min(row.index, s.tree.top)).to_f32() * ROW
+    let left = std.f32.min(x, l.sidebar.x + l.sidebar.w - 88.0)
+    rect(left, y, l.sidebar.x + l.sidebar.w - left - 11.0, ROW)
+}
+
+fn draw_name_field(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let at = s.name_field(l)
+    let row = s.name_row()
+    p.next()
+    let name = s.prompt.buffer.text()
+    if row.dir { p.icon(rect(at.x - 20.0, at.y, 18.0, ROW), "chevron-right", t.text, 15.0) }
+    else { p.file(at.x - 20.0, at.y, ROW, name) }
+    draw_field(mut p, at, s.prompt, "", "", true, !s.status.is_empty(), 0)
+    if !s.status.is_empty() {
+        let w = std.f32.min(std.f32.max(at.w, 280.0), l.w - at.x - 4.0)
+        let note = rect(at.x, at.y + at.h, w, 28.0)
+        p.box(note, t.popup, 3.0, t.error)
+        p.text(rect(note.x + 6.0, note.y, note.w - 12.0, note.h), s.status, t.active, 12.0)
+    }
+}

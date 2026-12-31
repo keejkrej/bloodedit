@@ -1,0 +1,103 @@
+namespace bloodedit
+
+fn reference_capacity(area: ui.Rect) -> u64 {
+    std.num.max(1u64, (std.f32.max(1.0, area.h - 63.0) / ROW).to_u64())
+}
+
+fn Workbench.reference_row(mut s: Workbench, index: u64, aside: bool) needs { std.sys.Fs } {
+    if index >= s.refs.list.rows.len() { return }
+    s.refs.list.cursor = index
+    let row = s.refs.list.rows[index]
+    let entry = s.refs.list.results[row.index].clone()
+    if row.kind == .File {
+        s.refs.list.toggle_group(entry.path)
+        s.refs.focus = true
+    } else {
+        s.refs.focus = false
+        if aside { s.open_to_side(entry.path) }
+        s.jump(entry)
+    }
+    s.refs.list.highlight = true
+}
+
+fn Workbench.reference_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    if s.mode != .Normal || s.side != .References || !s.side_visible { return false }
+    if key == (ui.KeyIn.F { n: 4 }) && !mods.opt && !mods.cmd {
+        let n = s.refs.list.results.len()
+        if n == 0 { return true }
+        let current = s.refs.list.cursor
+        let hit = if current < s.refs.list.rows.len() { s.refs.list.rows[current].index } else { 0u64 }
+        let next = if !s.refs.list.highlight { if mods.shift { n - 1 } else { 0u64 } } else if mods.shift { (hit + n - 1) % n } else { (hit + 1) % n }
+        let file = s.refs.list.results[next].path.clone()
+        if s.refs.list.hidden.remove(file) { s.refs.list.rebuild_rows() }
+        for i in 0..s.refs.list.rows.len() {
+            if s.refs.list.rows[i].index == next && s.refs.list.rows[i].kind == .Match {
+                s.reference_row(i, false)
+                break
+            }
+        }
+    } else {
+        if !s.refs.focus || s.refs.list.rows.is_empty() { return false }
+        let n = s.refs.list.rows.len()
+        let i = s.refs.list.cursor
+        if key == .Up { s.refs.list.cursor = i.saturating_sub(1) }
+        else if key == .Down { s.refs.list.cursor = std.num.min(n - 1, i + 1) }
+        else if key == .Enter { s.reference_row(i, mods.cmd) }
+        else if key == .Left || key == .Right {
+            let item = s.refs.list.rows[i]
+            if item.kind == .File {
+                let hidden = s.refs.list.hidden.contains(s.refs.list.results[item.index].path)
+                if hidden == (key == .Right) { s.reference_row(i, false) }
+                else if !hidden && i + 1 < n { s.refs.list.cursor += 1 }
+            } else if key == .Left {
+                while s.refs.list.cursor > 0 && s.refs.list.rows[s.refs.list.cursor].kind == .Match { s.refs.list.cursor -= 1 }
+            }
+        } else if key == .Escape { s.refs.focus = false }
+        else { return false }
+    }
+    let rows = reference_capacity(s.dimensions().sidebar)
+    if s.refs.list.cursor < s.refs.list.top { s.refs.list.top = s.refs.list.cursor }
+    if s.refs.list.cursor >= s.refs.list.top + rows { s.refs.list.top = s.refs.list.cursor + 1 - rows }
+    true
+}
+
+fn draw_references(s: Workbench, area: ui.Rect, mut p: Surface) {
+    let list = s.refs.list
+    let t = p.t
+    let x = area.x
+    let edge = x + area.w
+    let y = area.y
+    p.text(rect(x + 13.0, y, area.w - 88.0, 34.0), "References", t.text, 13.0, ui.FACE_SEMIBOLD)
+    p.button(rect(edge - 79.0, y + 6.0, 23.0, ROW), "refresh", .RefreshReferences)
+    p.button(rect(edge - 54.0, y + 6.0, 23.0, ROW), "clear-all", .ClearReferences)
+    p.button(rect(edge - 28.0, y + 6.0, 23.0, ROW), "collapse-all", .CollapseReferences)
+    let status = if s.refs.active { "Finding file references…" } else if list.results.is_empty() { "No results found" }
+        else { search_title(list.results.len(), list.matched) }
+    p.text(rect(x + 20.0, y + 35.0, area.w - 31.0, ROW), status, t.text)
+    let stop = std.num.min(list.rows.len(), list.top + reference_capacity(area))
+    for j in list.top..stop {
+        let row = list.rows[j]
+        let top = y + 59.0 + ROW * (j - list.top).to_f32()
+        let item = list.results[row.index]
+        let at = rect(x + 5.0, top, area.w - 11.0, ROW)
+        if list.highlight && j == list.cursor { p.box(at, t.selected, 4.0, if s.refs.focus { t.focus } else { 0 }) }
+        else if s.hover == .ReferenceRow(j) { p.box(at, t.hover, 4.0) }
+        p.target(at, .ReferenceRow(j))
+        if row.kind == .File {
+            let label = base(item.path)
+            p.icon(rect(x + 15.0, top, 18.0, ROW), if list.hidden.contains(item.path) { "chevron-right" } else { "chevron-down" }, t.text)
+            p.file(x + 39.0, top, ROW, label)
+            let text_w = if item.file_width > 0.0 { item.file_width } else { editor.display_width(label, 4).to_f32() * 6.0 }
+            let width = std.f32.min(area.w - 69.0, text_w + 2.0)
+            p.text(rect(x + 58.0, top, width, ROW), label, t.text)
+            if item.detail.len() > label.len() {
+                p.text(rect(x + 63.0 + width, top, area.w - 74.0 - width, ROW), parent(item.detail), t.secondary, 11.0)
+            }
+        } else {
+            let start = x + 36.0 + item.match_left
+            let width = std.f32.min(item.match_width, edge - start - 9.0)
+            if width > 0.0 { p.box(rect(start, top + 3.0, width, 16.0), if t.light { 0xb9dbef } else { 0x1d3d4b }, 2.0) }
+            p.text(rect(x + 36.0, top, area.w - 49.0, ROW), item.title, t.text)
+        }
+    }
+}

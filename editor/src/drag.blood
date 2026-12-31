@@ -1,0 +1,52 @@
+// Selection movement semantics adapted from Microsoft VS Code's
+// vs/editor/contrib/dnd/browser/dragAndDropCommand.ts (MIT).
+namespace editor
+
+/// Drag the primary selection within the same document. Positions are byte
+/// offsets in the original snapshot. Select the inserted text after replay.
+pub fn Model.drop_selection(mut m: Model, target: u64, copy: bool) -> bool {
+    if m.selections.len() != 1 || !m.buffer.boundary(target) { return false }
+    let sel = m.primary()
+    if !sel.can_drop(target, copy) { return false }
+    let length = sel.hi() - sel.lo()
+    let destination = if !copy && target > sel.hi() { target - length } else { target }
+    let changes: Vec<Edit> = []
+    changes.push(Edit { lo: target, hi: target, text: m.selected() })
+    if !copy { changes.push(Edit { lo: sel.lo(), hi: sel.hi(), text: "" }) }
+    m.end_snippet()
+    if !m.apply(move changes) { return false }
+    m.finish_edit(Selection { anchor: destination, caret: destination + length })
+    true
+}
+
+pub fn Selection.can_drop(s: Selection, at: u64, copy: bool) -> bool {
+    !s.empty() && (at < s.lo() || at > s.hi() || copy && (at == s.lo() || at == s.hi()))
+}
+
+test "selection drag preserves direction through undo and tracks multiline destination through redo" {
+    let m = Model.new("before🙂\nα\nβ and after")
+    let range = Selection { caret: 6, anchor: "before🙂\nα\nβ".len() }
+    m.select(range)
+    assert !m.drop_selection(7, true) && !m.drop_selection(range.hi(), false)
+    assert !m.can_undo() && m.primary() == range
+    let dest = m.buffer.len()
+    assert m.drop_selection(dest, false)
+    assert m.buffer.text() == "before and after🙂\nα\nβ" && m.selected() == "🙂\nα\nβ"
+    let moved = m.primary()
+    assert moved.anchor < moved.caret && m.undo() && m.primary() == range
+    assert m.redo() && m.primary() == moved
+    assert m.drop_selection(0, false)
+    assert m.buffer.text() == "🙂\nα\nβbefore and after"
+}
+
+test "selection drag can duplicate at either endpoint and never replaces an interior point" {
+    let m = Model.new("abcdef")
+    m.select(Selection { anchor: 1, caret: 4 })
+    assert !m.drop_selection(2, true) && !m.drop_selection(1, false)
+    assert m.drop_selection(1, true) && m.primary() == Selection { anchor: 1, caret: 4 }
+    assert m.buffer.text() == "abcdbcdef" && m.undo()
+    assert m.drop_selection(4, true) && m.primary() == Selection { anchor: 4, caret: 7 }
+    assert m.buffer.text() == "abcdbcdef" && m.undo()
+    assert m.add_cursor(Selection.at(6))
+    assert !m.drop_selection(0, true)
+}

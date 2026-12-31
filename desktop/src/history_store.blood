@@ -1,0 +1,192 @@
+namespace bloodedit
+
+// Keep immutable contents separate from the index. Publish the new index
+// before retiring any bytes so a failed save never drops an earlier entry.
+const HISTORY_BYTES: u64 = 4194304
+const HISTORY_ENTRIES: u64 = 500
+const HISTORY_BUDGET: u64 = 33554432
+
+struct HistoryOptions {
+    max_bytes: u64 = 262144
+    entries: u64 = 50
+    merge_seconds: u64 = 10
+    exclude: Vec<walk.Glob> = []
+}
+
+fn history_options(config: std.json.Value) -> HistoryOptions {
+    let o = HistoryOptions {}
+    if number_field(config, "workbench.localHistory.maxFileSize") is .Some(kb) {
+        o.max_bytes = std.num.clamp(kb, 1u64, HISTORY_BYTES / 1024) * 1024
+    }
+    if number_field(config, "workbench.localHistory.maxFileEntries") is .Some(n) {
+        o.entries = std.num.min(n, HISTORY_ENTRIES)
+    }
+    if number_field(config, "workbench.localHistory.mergeWindow") is .Some(seconds) {
+        o.merge_seconds = std.num.min(seconds, 86400u64)
+    }
+    let exclude = field(config, "workbench.localHistory.exclude")
+    if exclude.is_object() && object_properties(exclude.encode()) is .Some(list) {
+        for entry in list.fields {
+            if entry.key.is_empty() || !read_bool(exclude, entry.key, false) { continue }
+            let key = entry.key.replace("\\", "/")
+            o.exclude.push(if std.os.target() is .Windows { walk.Glob.parse_case_insensitive(key) } else { walk.Glob.parse(key) })
+        }
+    }
+    move o
+}
+
+@derive(std.Json)
+struct FileVersion {
+    id: u64
+    at: i64
+    date: str
+    label: str
+    automatic: bool
+    bytes: u64
+    checksum: u64
+}
+
+@derive(std.Json)
+struct VersionList {
+    path: str = ""
+    serial: u64 = 0
+    items: Vec<FileVersion> = []
+}
+
+fn history_key(path: str) -> str {
+    let hash = std.hash.wyhash(git_key(clean(path)), 0)
+    "file-$hash"
+}
+
+fn history_root(home: str) -> str { join(home, "History") }
+
+fn history_folder(home: str, path: str) -> str { join(history_root(home), history_key(path)) }
+
+fn history_blob(folder: str, id: u64) -> str { join(folder, "entry-$id.snapshot") }
+
+fn history_dir(home: str, dir: str, create: bool) -> bool needs { std.sys.Fs } {
+    if home.is_empty() || !workspace_dir(home, home) { return false }
+    let root = history_root(home)
+    if create && !(std.sys.Fs.exists(root) ?? true) { std.sys.Fs.create_dir_mode(root, 448) ?? return false }
+    if !workspace_dir(root, home) || !same_path(parent(dir), root) { return false }
+    if create && !(std.sys.Fs.exists(dir) ?? true) { std.sys.Fs.create_dir_mode(dir, 448) ?? return false }
+    workspace_dir(dir, root)
+}
+
+fn history_title(name: str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && name == single_line(name) && !name.contains("\x00")
+}
+
+fn read_versions(dir: str) -> Option<VersionList> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(join(dir, "entries.json"), 1048576) ?? return .None
+    let list = std.json.decode_bytes<VersionList>(raw.view_of()) ?? return .None
+    if !std.path.is_abs_in(std.path.host_flavor(), list.path) || !same_path(base(dir), history_key(list.path)) ||
+        list.path.len() > 32768 || list.items.len() > HISTORY_ENTRIES || list.serial >= 9007199254740991 { return .None }
+    let previous = list.serial + 1
+    let bytes: u64 = 0
+    for v in list.items {
+        if v.id == 0 || v.id >= previous || !history_title(v.label) || v.date.len() > 128 ||
+            v.at < 0 || v.bytes > HISTORY_BYTES || single_line(v.date) != v.date { return .None }
+        previous = v.id
+        bytes += v.bytes
+    }
+    if bytes > HISTORY_BUDGET { return .None }
+    .Some(move list)
+}
+
+fn versions_for(home: str, path: str) -> VersionList needs { std.sys.Fs } {
+    let dir = history_folder(home, path)
+    if !path.is_empty() && history_dir(home, dir, false) && read_versions(dir) is .Some(list) && same_path(list.path, path) {
+        return list.clone()
+    }
+    VersionList { path: path.clone() }
+}
+
+fn FileVersion.read(v: FileVersion, home: str, path: str) -> Option<editor.Model> needs { std.sys.Fs } {
+    let dir = history_folder(home, path)
+    if !history_dir(home, dir, false) { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(history_blob(dir, v.id), HISTORY_BYTES) ?? return .None
+    if raw.len() != v.bytes || std.hash.wyhash(raw.view_of(), 0) != v.checksum { return .None }
+    let model = editor.Model.open(raw.view_of(), default_eol()) ?? return .None
+    .Some(move model)
+}
+
+fn VersionList.find_id(list: VersionList, id: u64) -> Option<u64> {
+    for i in 0..list.items.len() { if list.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn VersionList.publish(list: VersionList, dir: str, retired: [u64]) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(std.json.encode(list))
+    if bytes.len() > 1048576 { return false }
+    std.sys.Fs.write(join(dir, "entries.json"), bytes) ?? return false
+    for id in retired { std.sys.Fs.remove(history_blob(dir, id)) ?? () }
+    true
+}
+
+fn store_version(home: str, path: str, data: [u8], meta: FileVersion, o: HistoryOptions) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || data.len > o.max_bytes || data.len > HISTORY_BYTES ||
+        o.entries == 0 || !history_title(meta.label) { return false }
+    let dir = history_folder(home, path)
+    if !history_dir(home, dir, true) { return false }
+    let manifest = join(dir, "entries.json")
+    let .Some(guard) = std.sys.Fs.try_lock_path(manifest) ?? return false else { return false }
+    defer guard.release()
+    let list = if std.sys.Fs.exists(manifest) ?? true { read_versions(dir) ?? return false } else { VersionList { path: path.clone() } }
+    if !same_path(list.path, path) { return false }
+    let retired: Vec<u64> = []
+    let checksum = std.hash.wyhash(data, 0)
+    if !list.items.is_empty() && meta.automatic && list.items[0].automatic {
+        let v = list.items[0]
+        if v.checksum == checksum && v.bytes == data.len &&
+            (try std.sys.Fs.read_regular_bounded_nofollow(history_blob(dir, v.id), HISTORY_BYTES)).ok() is .Some(prior) &&
+            prior.view_of() == data { return true }
+        if meta.at >= v.at && meta.at - v.at < o.merge_seconds.to_i64() {
+            retired.push(v.id)
+            list.items.drop_front(1)
+        }
+    }
+    let remaining = HISTORY_BUDGET - data.len
+    let keep = true
+    let count: u64 = 0
+    for v in list.items {
+        if v.bytes > remaining || count + 1 >= o.entries { keep = false }
+        if keep { remaining -= v.bytes; count += 1 }
+        else { retired.push(v.id) }
+    }
+    list.items.truncate(count)
+    // An interrupted earlier write can leave an unreferenced file behind.
+    for _ in 0..64u64 {
+        list.serial += 1
+        if !(std.sys.Fs.exists(history_blob(dir, list.serial)) ?? true) { break }
+    } else { return false }
+    let blob = history_blob(dir, list.serial)
+    std.sys.Fs.write_atomic(blob, data) ?? return false
+    let record = meta.clone()
+    record.id = list.serial
+    record.bytes = data.len
+    record.checksum = checksum
+    list.items.insert(0, move record) ?? return false
+    if list.publish(dir, retired.view_of()) { return true }
+    std.sys.Fs.remove(blob) ?? ()
+    false
+}
+
+fn edit_version(home: str, path: str, old: FileVersion, name: Option<str>) -> bool needs { std.sys.Fs } {
+    let dir = history_folder(home, path)
+    if !history_dir(home, dir, false) { return false }
+    let manifest = join(dir, "entries.json")
+    let .Some(guard) = std.sys.Fs.try_lock_path(manifest) ?? return false else { return false }
+    defer guard.release()
+    let list = read_versions(dir) ?? return false
+    let .Some(i) = list.find_id(old.id) else { return false }
+    if !same_path(list.path, path) || list.items[i].label != old.label || list.items[i].checksum != old.checksum { return false }
+    if name is .Some(next) {
+        if !history_title(next) { return false }
+        list.items[i].label = next.clone()
+        list.items[i].automatic = false
+        return list.publish(dir, [])
+    }
+    let _ = list.items.try_remove(i)
+    list.publish(dir, [old.id])
+}

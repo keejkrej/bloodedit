@@ -1,0 +1,221 @@
+namespace bloodedit
+
+// VS Code's IUserDataProfileTemplate serializes each resource separately.
+// Import only the declarative editor settings and supported bindings. In
+// particular, ignore tasks, commands with arguments, extensions, MCP and
+// global state. No file in the import can name a destination path.
+struct ProfileTemplate {
+    name: str
+    preferences: Preferences
+    keys: str
+    settings: str = ""
+}
+
+fn ProfileTemplate.write(template: ProfileTemplate, folder: str) -> bool needs { std.sys.Fs } {
+    let path = join(folder, "state.json")
+    let state = std.json.encode(Profile { preferences: template.preferences.clone() })
+    if !template.settings.is_empty() {
+        std.sys.Fs.write(join(folder, "settings.json"), std.bytes.of_str(template.settings)) ?? return false
+    }
+    if !template.keys.is_empty() && template.keys != "[]" {
+        std.sys.Fs.write(join(folder, "keybindings.json"), std.bytes.of_str(template.keys)) ?? return false
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(state)) ?? return false
+    true
+}
+
+fn Preferences.settings_json(p: Preferences) -> str {
+    let o = p.editor
+    let selected = if !p.color_theme.is_empty() { p.color_theme.clone() } else if p.light { "Light 2026" } else { "Dark 2026" }
+    let numbers = if !p.numbers { "off" } else if o.line_style == 2 { "relative" } else if o.line_style == 3 { "interval" } else { "on" }
+    let cursor = if o.cursor == 1 { "block" } else if o.cursor == 2 { "underline" } else { "line" }
+    let startup = if p.show_welcome { "welcomePage" } else { "none" }
+    let controls = if o.fold_controls == 1 { "always" } else if o.fold_controls == 2 { "never" } else { "mouseover" }
+    let strategy = if o.indent_only { "indentation" } else { "auto" }
+    let inlay = if o.inlay { "on" } else { "off" }
+    let occurrences = if o.occurrences { "singleFile" } else { "off" }
+    let blink = if o.blink { "blink" } else { "solid" }
+    let highlight = if o.highlight { "line" } else { "none" }
+    let modifier = if o.ctrl_cursors { "ctrlCmd" } else { "alt" }
+    let whitespace = if p.whitespace { "all" } else { "none" }
+    let wrap = if p.wrap { "on" } else { "off" }
+    let close = if p.auto_close { "languageDefined" } else { "never" }
+    let formatter = if o.formatter == 1 { "\"vscode.json-language-features\"" }
+        else if o.formatter == 2 { "\"bloodedit.language-server\"" } else { "null" }
+    let autosave = if p.auto_save { "afterDelay" } else { "off" }
+    """
+    {
+        "workbench.colorTheme": ${std.json.encode(selected)},
+        "workbench.editor.enablePreview": ${o.preview},
+        "workbench.startupEditor": "$startup",
+        "workbench.localHistory.enabled": ${p.local_history},
+        "editor.fontSize": ${p.font_size},
+        "editor.fontFamily": ${std.json.encode(p.font_family)},
+        "editor.lineHeight": ${p.line_height},
+        "editor.tabSize": ${p.tab_size},
+        "editor.insertSpaces": ${p.spaces},
+        "editor.detectIndentation": ${o.detect},
+        "editor.minimap.enabled": ${p.minimap},
+        "editor.lineNumbers": "$numbers",
+        "editor.cursorStyle": "$cursor",
+        "editor.cursorBlinking": "$blink",
+        "editor.renderLineHighlight": "$highlight",
+        "editor.guides.indentation": ${o.guides},
+        "editor.guides.highlightActiveIndentation": ${o.active_guides},
+        "editor.bracketPairColorization.enabled": ${o.brackets},
+        "editor.colorDecorators": ${o.swatches},
+        "editor.folding": ${o.folding},
+        "editor.foldingHighlight": ${o.fold_highlight},
+        "editor.foldingMaximumRegions": ${o.fold_limit},
+        "editor.showFoldingControls": "$controls",
+        "editor.foldingStrategy": "$strategy",
+        "editor.codeLens": ${o.code_lens},
+        "js/ts.referencesCodeLens.enabled": ${o.reference_lens},
+        "js/ts.referencesCodeLens.showOnAllFunctions": ${o.all_functions},
+        "js/ts.implementationsCodeLens.enabled": ${o.implementation_lens},
+        "merge-conflict.codeLens.enabled": ${o.merge_lens},
+        "merge-conflict.decorators.enabled": ${o.merge_colors},
+        "editor.semanticHighlighting.enabled": ${o.semantic},
+        "editor.occurrencesHighlight": "$occurrences",
+        "editor.inlayHints.enabled": "$inlay",
+        "editor.inlayHints.maximumLength": ${o.inlay_maximum},
+        "editor.renderWhitespace": "$whitespace",
+        "editor.wordWrap": "$wrap",
+        "editor.autoClosingBrackets": "$close",
+        "editor.multiCursorModifier": "$modifier",
+        "editor.columnSelection": ${o.column_select},
+        "editor.dragAndDrop": ${o.drag_drop},
+        "editor.inlineSuggest.enabled": ${o.inline_suggest},
+        "editor.quickSuggestions": ${o.suggest},
+        "editor.stickyScroll.enabled": ${o.sticky},
+        "editor.stickyScroll.maxLineCount": ${o.sticky_count},
+        "editor.stickyScroll.scrollWithEditor": ${o.sticky_scroll},
+        "editor.stickyScroll.defaultModel": "${o.sticky_mode()}",
+        "editor.formatOnSave": ${o.format_save},
+        "editor.defaultFormatter": $formatter,
+        "files.eol": ${std.json.encode(p.file_eol)},
+        "files.autoSave": "$autosave",
+        "files.insertFinalNewline": ${o.final_newline},
+        "files.trimFinalNewlines": ${o.trim_newlines},
+        "files.trimTrailingWhitespace": ${p.trim}
+    }
+    """
+}
+
+fn preferences_from_json(value: std.json.Value) -> Preferences needs { std.sys.Fs } {
+    let temp = Workbench {}
+    temp.apply_preferences(value)
+    let theme_name = string_field(value, "workbench.colorTheme")
+    let eol = string_field(value, "files.eol")
+    Preferences {
+        show_welcome: string_field(value, "workbench.startupEditor") != "none"
+        font_family: temp.font_family.clone(), line_height: temp.line_height
+        editor: temp.editor_options, font_size: temp.font.to_u64(), tab_size: temp.tab_size, spaces: temp.spaces
+        minimap: temp.minimap, numbers: temp.numbers, wrap: temp.wrap, whitespace: temp.whitespace
+        auto_close: temp.auto_close, light: temp.light, color_theme: move theme_name
+        auto_save: string_field(value, "files.autoSave") == "afterDelay"
+        file_eol: if eol == "\n" || eol == "\r\n" { eol.clone() } else { "auto" }
+        trim: read_bool(value, "files.trimTrailingWhitespace", false)
+    }
+}
+
+priv fn Keymap.export_keys(km: Keymap) -> str {
+    let text = "["
+    let known = commands(false)
+    for rule in km.rules {
+        if rule.masked { continue }
+        let id = command_id(rule.action)
+        if id.is_empty() { continue }
+        if rule.replace {
+            for item in known {
+                if item.action != rule.action || item.shortcut.is_empty() { continue }
+                let shortcut = normalize_keys(item.shortcut)
+                if shortcut.is_empty() || (shortcut == rule.sequence && rule.condition.is_empty()) { continue }
+                if text.len() > 1 { text.push(",") }
+                text.push("{\"command\":\"-$id\",\"key\":${std.json.encode(shortcut)}}")
+                break
+            }
+        }
+        if rule.sequence.is_empty() { continue }
+        if text.len() > 1 { text.push(",") }
+        let prefix = if rule.remove { "-" } else { "" }
+        text.push("{\"command\":\"$prefix$id\",\"key\":${std.json.encode(rule.sequence)}")
+        if !rule.condition.is_empty() { text.push(",\"when\":${std.json.encode(rule.condition)}") }
+        text.push("}")
+    }
+    text.push("]")
+    move text
+}
+
+fn Workbench.profile_json(s: Workbench) -> str {
+    let platform: u64 = if std.os.target() is .Windows { 3u64 } else if std.os.target() is .MacOs { 1u64 } else { 2u64 }
+    let scoped = profile_language_settings(s.prefs, s.resources.user)
+    let values = if scoped.is_empty() { s.prefs.settings_json() } else { move scoped }
+    let settings = "{\"settings\":${std.json.encode(values)}}"
+    let keys = "{\"platform\":$platform,\"keybindings\":${std.json.encode(s.keymap.export_keys())}}"
+    "{\"name\":${std.json.encode(s.profiles.name)},\"settings\":${std.json.encode(settings)},\"keybindings\":${std.json.encode(keys)}}"
+}
+
+priv fn resource(data: std.json.Value, field_name: str) -> Option<std.json.Value> {
+    let text = string_field(data, field_name)
+    if text.is_empty() { return .Some(.Null) }
+    let wrapper = std.json.Value.parse(text) ?? return .None
+    if !wrapper.is_object() || wrapper.get_view(field_name).is_none() { return .None }
+    let body = string_field(wrapper, field_name)
+    if body.is_empty() { return .Some(.Null) }
+    jsonc(body)
+}
+
+fn parse_template(text: str) -> Option<ProfileTemplate> needs { std.sys.Fs } {
+    if text.len() > SEARCH_BYTES { return .None }
+    let data = std.json.Value.parse(text) ?? return .None
+    let name = string_field(data, "name")
+    if name.is_empty() { return .None }
+    let settings = resource(data, "settings") ?? return .None
+    let keys = resource(data, "keybindings") ?? return .None
+    if !settings.is_object() && !settings.is_null() || !keys.is_array() && !keys.is_null() { return .None }
+    if settings.is_null() && keys.is_null() { return .None }
+    let km = Keymap {}
+    if keys.is_array() {
+        let known = commands(false)
+        for i in 0..std.num.min(1000u64, keys.len()) {
+            let .Some(entry) = keys.at_view(i) else { continue }
+            if entry.get_view("args").is_some() { continue }
+            km.register(known, string_field(entry, "command"), string_field(entry, "key"), string_field(entry, "when"), false)
+        }
+    }
+    let safe_name = if profile_name(name) { name.clone() } else { "Imported" }
+    let preferences = preferences_from_json(settings)
+    let scoped = profile_language_settings(preferences, SettingsLayer.read(settings))
+    if scoped.len() > SEARCH_BYTES { return .None }
+    .Some(ProfileTemplate { name: move safe_name, preferences: move preferences, keys: km.export_keys(), settings: move scoped })
+}
+
+fn Workbench.import_profile(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    if !s.ensure_home() { return }
+    let result = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Import Profile"),
+        directory: s.directory(), can_choose_files: true, can_choose_directories: false, allows_multiple: false
+    }) ?? { s.notice("The system file picker is unavailable."); return }
+    let .Some(files) = result else { return }
+    if files.len() != 1 { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(files[0], SEARCH_BYTES) ?? { s.notice("Cannot read the profile."); return }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? { s.notice("The profile must be UTF-8."); return }
+    let template = parse_template(text) ?? { s.notice("Expected a .code-profile file with settings or keyboard shortcuts."); return }
+    let name = if s.profiles.directory(template.name, false).is_some() { "${template.name} Copy" } else { template.name.clone() }
+    s.profiles.template = .Some(move template)
+    s.pick(.NewProfile, name)
+}
+
+fn Workbench.export_profile(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    let result = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        title: .Some("Export Settings and Keyboard Shortcuts"), directory: s.directory(),
+        default_name: .Some("${s.profiles.name}.code-profile")
+    }) ?? { s.notice("The system save dialog is unavailable."); return }
+    let .Some(path) = result else { return }
+    let data = s.profile_json()
+    if data.len() > SEARCH_BYTES { s.notice("The profile exceeds the 2 MiB import limit."); return }
+    if ext(path) != "code-profile" { s.notice("Choose a filename ending in .code-profile."); return }
+    for tab in s.tabs { if same_path(tab.path, path) && tab.model.dirty() { s.notice("This file has unsaved changes."); return } }
+    std.sys.Fs.write(path, std.bytes.of_str(data)) ?? { s.notice("Cannot save the profile."); return }
+    s.notice("Exported settings and keyboard shortcuts to ${base(path)}.")
+}

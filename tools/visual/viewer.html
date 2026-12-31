@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodedit · Visual comparison</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;padding:24px;background:#121314;color:#bbbebf;font:14px/1.5 "Segoe UI",system-ui,sans-serif;max-width:1800px}
+header,nav,footer,.facts,.labels{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:19px;color:#ededed;font-weight:600;margin:0 auto 0 0}
+select{font:inherit;color:inherit;background:#202122;border:1px solid #444;border-radius:4px;padding:4px}nav{gap:4px}button{border:0;border-radius:4px;background:transparent;color:inherit;padding:6px 12px;font:inherit;cursor:pointer;text-transform:capitalize}
+button:hover{background:#2c2d2e}button[aria-pressed=true]{background:#297aa0;color:white}
+.labels{justify-content:space-between;margin:18px 0 6px;font-weight:500;gap:16px}
+input{flex:1;accent-color:#48a0c7;cursor:ew-resize}
+main{width:100%;position:relative;overflow:hidden;border-radius:8px;outline:1px solid #333536;aspect-ratio:1.6;touch-action:none;cursor:ew-resize}
+img{display:block;width:100%;user-select:none;pointer-events:none}
+#over{position:absolute;inset:0;clip-path:inset(0 0 0 var(--value,50%))}
+#handle{position:absolute;inset:0 auto 0 var(--value,50%);width:2px;background:#48a0c7;transform:translateX(-1px)}
+body.side main{display:grid;grid-template-columns:1fr 1fr;gap:4px;aspect-ratio:3.2;cursor:default}
+body.side #over{position:static;clip-path:none}body.side #handle,body.side input{display:none}
+footer{justify-content:space-between;margin-top:16px;font-size:13px}
+.facts b{font-weight:500;color:#ededed;font-variant-numeric:tabular-nums}
+p{margin:10px 0 0;color:#969999;font-size:12px}a{color:#65b5da}
+</style>
+<header><h1>Bloodedit · Visual comparison</h1><nav aria-label="View"></nav>
+<button id="side" aria-pressed="false">Side by side</button><a href="gallery.html">Native gallery ↗</a></header>
+<div class="labels"><label>VS Code Insiders <select id="platform" aria-label="Reference edition"></select></label><input aria-label="Divider position" type="range" min="0" max="100" step="0.1" value="50"><span>Bloodedit · Native</span></div>
+<main><img id="under" alt="Reference"><img id="over" alt="Native"><div id="handle"></div></main>
+<footer><span id="note">Drag the divider to compare views.</span><div class="facts"></div></footer>
+<p>Both workbenches display the same local TypeScript project at 1280 × 800, or 740 × 540 in the narrow view. Windows captures use an isolated VS Code instance with AI features hidden. Its native caption buttons are outside the renderer capture. The web build has its own menus and extension services.</p>
+<p>The measurements show mean absolute RGB channel differences within each region, on a scale from 0 to 255. Lower values indicate closer colors. Text antialiasing and font rendering contribute to the difference. These values do not measure feature coverage.</p>
+<p><a href="comparison.json">Region bounds and measurements</a> · <a id="geometry">Reference layout</a></p>
+<script>
+const sources=/*SOURCES*/{};
+const $=q=>document.querySelector(q);
+const pane=$('main'),slider=$('input'),platform=$('#platform');
+for(const [id,source] of Object.entries(sources)) platform.add(new Option(source.label,id));
+let active='dark';
+function ratio(){
+  pane.style.aspectRatio=(active==='narrow'?740/540:1.6)*(document.body.classList.contains('side')?2:1);
+}
+function select(name){
+  active=name;
+  ratio();
+  $('#under').src=platform.value+'-'+name+'.png';
+  $('#geometry').href=platform.value+'-dark.json';
+  $('#over').src='native-'+name+'.png';
+  for(const button of document.querySelectorAll('nav button')) button.setAttribute('aria-pressed',String(button.textContent===name));
+  const facts=$('.facts');
+  facts.replaceChildren();
+  for(const [key,val] of Object.entries(sources[platform.value].metrics[name] || {})) {
+    const el=document.createElement('span'),num=document.createElement('b');
+    el.textContent=key+' '; num.textContent=val.toFixed(2); el.append(num); facts.append(el);
+  }
+  location.hash=name;
+}
+function switchSource(name) {
+  const views=sources[platform.value].views;
+  $('nav').replaceChildren();
+  for(const name of views) {
+    const button=document.createElement('button');
+    button.textContent=name;button.onclick=()=>select(name);$('nav').append(button);
+  }
+  select(views.includes(name)?name:views[0]);
+}
+platform.onchange=()=>switchSource(active);
+slider.oninput=()=>pane.style.setProperty('--value',slider.value+'%');
+function update(e) {
+  if(document.body.classList.contains('side')) return;
+  const r=pane.getBoundingClientRect();slider.value=(e.clientX-r.left)*100/r.width;slider.oninput();
+}
+pane.onpointerdown=e=>{pane.setPointerCapture(e.pointerId);update(e)};
+pane.onpointermove=e=>{if(pane.hasPointerCapture(e.pointerId))update(e)};
+$('#side').onclick=()=>{
+  const enabled=document.body.classList.toggle('side');
+  ratio();
+  $('#side').setAttribute('aria-pressed',String(enabled));
+  $('#note').textContent=enabled?'Reference on the left, native on the right.':'Drag the divider to compare views.';
+};
+const first=location.hash.slice(1);
+if(first && !sources[platform.value].views.includes(first)){
+  const id=Object.keys(sources).find(id=>sources[id].views.includes(first));
+  if(id)platform.value=id;
+}
+switchSource(first);
+</script>
+</html>

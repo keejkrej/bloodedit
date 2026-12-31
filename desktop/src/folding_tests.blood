@@ -1,0 +1,125 @@
+namespace bloodedit
+
+test "folding at the caret finds successive containing regions, preserves children and tracks edits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { welcome: false, width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab { path: "", name: "notes.ts", model: editor.Model.new("function f() {\n  if (a) {\n    work()\n  }\n  more()\n}\nfunction other() {\n  second()\n}") })
+        s.tabs[0].model.goto(editor.Position { line: 3, column: 3 })
+        s.command(.FoldHere)
+        assert s.tabs[0].model.folds.len() == 1 && s.tabs[0].is_folded(2)
+        assert s.tabs[0].model.position().line == 2 && s.tabs[0].model.caret() == s.tabs[0].model.buffer.end(2)
+        s.command(.FoldHere)
+        assert s.tabs[0].is_folded(1) && s.tabs[0].is_folded(2)
+        s.command(.ExpandHere)
+        assert !s.tabs[0].is_folded(1) && s.tabs[0].is_folded(2)
+        s.command(.FoldCommand(.Other(true)))
+        assert s.tabs[0].is_folded(2) && s.tabs[0].is_folded(7)
+        s.command(.FoldCommand(.Recursive(false)))
+        assert !s.tabs[0].is_folded(2) && s.tabs[0].is_folded(7)
+        s.tabs[0].model.goto(editor.Position { line: 1 })
+        s.on_text("// New heading\n")
+        assert s.tabs[0].is_folded(8) && !s.tabs[0].is_folded(7)
+        s.command(.Undo)
+        assert s.tabs[0].is_folded(7)
+        s.command(.ExpandAll)
+        s.command(.FoldCommand(.Level(2)))
+        assert s.tabs[0].model.folds.len() == 1 && s.tabs[0].is_folded(2)
+        s.command(.FoldCommand(.All))
+        assert s.tabs[0].model.folds.len() == 3 && !s.tabs[0].model.dirty()
+        let visible = viewport(s.tabs[0], s.tabs[0].view(), s.dimensions(), false)
+        assert visible.len() == 4 && visible[1].line == 6 && visible[3].line == 9
+        s.command(.ExpandAll)
+        s.command(.FoldCommand(.Next))
+        assert s.tabs[0].model.position().line == 7
+        s.command(.FoldCommand(.Previous))
+        assert s.tabs[0].model.position().line == 1
+        assert chord_action("0", true) == .FoldCommand(.All)
+        assert chord_action("4", true) == .FoldCommand(.Level(4))
+        assert command_id(.FoldCommand(.Manual)) == "editor.createFoldingRangeFromSelection"
+    }
+}
+
+test "folding markers use the language configuration and manual ranges restore the provider range" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets"), welcome: false }
+        s.discover()
+        s.tabs.push(Tab { path: "", name: "tasks.py", model: editor.Model.new("# region Tasks\nx = 1\ny = 2\nz = 3\n# endregion\ndef done():\n    return True\n\nnext") })
+        s.command(.FoldCommand(.Regions(true)))
+        assert s.tabs[0].is_folded(1) && !s.tabs[0].is_folded(6)
+        assert s.tabs[0].model.folds[0].last == 5
+        s.command(.FoldCommand(.Regions(false)))
+        let end = s.tabs[0].model.buffer.start(4)
+        s.tabs[0].model.select(editor.Selection { anchor: end, caret: 0 })
+        s.command(.FoldCommand(.Manual))
+        assert s.tabs[0].model.folds.len() == 1 && s.tabs[0].model.folds[0].last == 3
+        assert s.tabs[0].model.folds[0].kind == .Manual && s.tabs[0].model.primary().empty()
+        s.command(.ExpandAll)
+        assert s.tabs[0].model.manual_folds.len() == 1
+        s.command(.FoldCommand(.Remove))
+        assert s.tabs[0].model.manual_folds.is_empty()
+        s.command(.FoldCommand(.All))
+        assert s.tabs[0].model.folds.len() == 2 && s.tabs[0].model.folds[0].last == 5
+        assert s.tabs[0].model.folds[1].last == 7 && !s.tabs[0].model.dirty()
+        s.editor_options.folding = false
+        let _ = s.refresh_folding()
+        assert s.tabs[0].model.folds.is_empty()
+    }
+}
+
+test "folding provider validates containment, drops late replies and accepts refresh" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { welcome: false }
+        s.tabs.push(Tab { path: "/p/notes.ts", name: "notes.ts", model: editor.Model.new("a\nb\nc\nd\ne\nf\ng\n") })
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript" }
+        s.ls.folds.enabled = true
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.folding_step() }
+        let id = s.ls.folds.jobs[0].id
+        let list = """
+        [{"startLine":1,"endLine":2,"kind":"comment"},{"startLine":0,"endLine":4,"kind":"region"},
+        {"startLine":2,"endLine":5},{"startLine":6,"endLine":9},{"startLine":5,"endLine":6,"kind":"imports"}]
+        """
+        let data = std.json.Value.parse(list)?
+        let limited = protocol_folds(data, 8, 2)
+        assert limited.len() == 2 && limited[0].kind == .Region && limited[1].kind == .Imports
+        assert s.receive_language(std.json.Value.parse("{\"id\":$id,\"result\":$list}")?)
+        assert s.tabs[0].folding.ranges.len() == 3 && s.tabs[0].folding.supplied
+        s.command(.FoldCommand(.Comments))
+        assert s.tabs[0].is_folded(2)
+        s.command(.FoldCommand(.Imports))
+        assert s.tabs[0].is_folded(6)
+        s.command(.FoldCommand(.Imports))
+        assert !s.tabs[0].is_folded(6)
+        assert s.receive_language(std.json.Value.parse("{\"id\":4,\"method\":\"workspace/foldingRange/refresh\"}")?)
+        assert !s.tabs[0].folding.supplied
+        for _ in 0..4u64 { s.folding_step() }
+        let stale = s.ls.folds.jobs[0].id
+        let _ = s.tabs[0].model.insert("edited")
+        assert !s.receive_language(std.json.Value.parse("{\"id\":$stale,\"result\":$list}")?)
+        s.editor_options.indent_only = true
+        s.folding_step()
+        assert s.ls.folds.jobs.is_empty()
+    }
+}
+
+test "manual folding overrides crossing automatic ranges and preserves closed children" {
+    let tab = Tab { path: "", name: "test.ts", model: editor.Model.new("a\nb\nc\nd\ne\nf\ng\nh\ni\nj") }
+    tab.folding.source = [
+        editor.Fold { first: 1, last: 6 },
+        editor.Fold { first: 2, last: 3 },
+        editor.Fold { first: 5, last: 6 },
+        editor.Fold { first: 7, last: 10 }
+    ]
+    tab.model.folds.push(editor.Fold { first: 5, last: 6 })
+    let start = tab.model.buffer.start(4)
+    let end = tab.model.buffer.start(9)
+    tab.model.select(editor.Selection { anchor: start, caret: end })
+    tab.fold_selection(false)
+    assert tab.folding.ranges.len() == 3 && tab.is_folded(4) && tab.is_folded(5)
+    assert tab.folding.ranges[0].first == 2 && tab.folding.ranges[2].first == 5
+    assert tab.folding.ranges[1].kind == .Manual && tab.folding.ranges[1].last == 8
+    tab.model.select(editor.Selection { anchor: start, caret: end })
+    tab.fold_selection(true)
+    assert tab.folding.ranges.len() == 4 && tab.model.manual_folds.is_empty()
+    assert tab.model.folds.len() == 1 && tab.is_folded(5)
+}

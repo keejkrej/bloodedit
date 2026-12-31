@@ -1,0 +1,251 @@
+namespace bloodedit
+
+// The inline location viewer keeps its own viewport. Changing rows can load
+// one disk preview, but never opens an editor or replaces unsaved content.
+struct LocationPeek {
+    heading: str = ""
+    anchor: u64 = 0
+    first: u64 = 1
+    left: u64 = 0
+    display: Option<Tab> = .None
+    groups: Vec<PeekGroup> = []
+    active_group: Option<u64> = .None
+    selected_group: u64 = 0
+    rows: Vec<PeekRow> = []
+    cursor: u64 = 0
+    scroll: u64 = 0
+    error: str = ""
+}
+
+struct PeekGroup {
+    file: str
+    start: u64
+    count: u64 = 0
+    name_width: f32 = 0.0
+    folder_width: f32 = 0.0
+    open: bool = false
+}
+
+@derive(Copy)
+struct PeekRow { group: u64, index: u64, folder: bool = false }
+
+fn Workbench.peek_tab(s: Workbench, path: str) -> Option<u64> {
+    if path.is_empty() && s.has_file() { return .Some(s.active) }
+    for i in 0..s.tabs.len() {
+        if same_path(s.tabs[i].path, path) && !s.tabs[i].readonly { return .Some(i) }
+    }
+    .None
+}
+
+fn peek_order(a: Choice, b: Choice) -> Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.pos.before(b.pos) { .Less } else if b.pos.before(a.pos) { .Greater } else { .Equal }
+}
+
+fn Workbench.begin_peek(mut s: Workbench, move entries: Vec<Choice>, heading: str) needs { std.sys.Fs } {
+    if !s.has_file() || entries.is_empty() { return }
+    s.cancel()
+    let i = s.active
+    let at = s.tabs[i].model.caret()
+    let active = s.tabs[i].path.clone()
+    let pos = s.tabs[i].model.position()
+    s.reveal_at(at)
+    let preview = LocationPeek { heading: heading.clone(), anchor: at }
+    entries.sort_by(peek_order)
+    let nearest: u64 = 0
+    let distance: u64 = 18446744073709551615
+    let selected_group: u64 = 0
+    let unique: Vec<Choice> = []
+    for entry in entries {
+        let n = unique.len()
+        if n > 0 && entry.path == unique[n - 1].path && entry.pos == unique[n - 1].pos { continue }
+        let count = preview.groups.len()
+        if count == 0 || entry.path != preview.groups[count - 1].file {
+            preview.groups.push(PeekGroup { file: entry.path.clone(), start: n })
+        }
+        let g = preview.groups.len() - 1
+        preview.groups[g].count += 1
+        if entry.path.is_empty() || same_path(entry.path, active) {
+            preview.active_group = .Some(g)
+            let lines = std.num.max(pos.line, entry.pos.line) - std.num.min(pos.line, entry.pos.line)
+            let columns = std.num.max(pos.column, entry.pos.column) - std.num.min(pos.column, entry.pos.column)
+            let d = std.num.min(lines, 1000000000u64) * 10000000 + std.num.min(columns, 9999999u64)
+            if d < distance { nearest = n; distance = d; selected_group = g }
+        }
+        unique.push(entry.clone())
+    }
+    preview.groups[selected_group].open = true
+    s.peek = move preview
+    s.mode = .References
+    s.focus_tree = false
+    s.choices = move unique
+    s.selected = nearest
+    s.peek_rows()
+    s.show_location(nearest)
+    s.place_peek()
+}
+
+fn Workbench.peek_rows(mut s: Workbench) {
+    s.peek.rows.clear()
+    let selected = s.selected
+    let multi = s.peek.groups.len() > 1
+    for g in 0..s.peek.groups.len() {
+        let group = s.peek.groups[g]
+        if multi {
+            if selected >= group.start && selected < group.start + group.count { s.peek.cursor = s.peek.rows.len() }
+            s.peek.rows.push(PeekRow { group: g, index: group.start, folder: true })
+            if !group.open { continue }
+        }
+        for index in group.start..group.start + group.count {
+            if selected == index { s.peek.cursor = s.peek.rows.len() }
+            s.peek.rows.push(PeekRow { group: g, index })
+        }
+    }
+}
+
+fn Workbench.show_location(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.choices.len() { return }
+    s.selected = index
+    let path = s.choices[index].path.clone()
+    for g in 0..s.peek.groups.len() {
+        let group = s.peek.groups[g]
+        if index >= group.start && index < group.start + group.count { s.peek.selected_group = g; break }
+    }
+    let pos = s.choices[index].pos
+    s.peek.error = ""
+    if s.peek_tab(path) is .Some(_) {
+        s.peek.display = .None
+    } else {
+        let ready = false
+        if s.peek.display is .Some(tab) { ready = same_path(path, tab.path) }
+        if !ready {
+            s.peek.display = .None
+            if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .File && st.len <= SEARCH_BYTES {
+                s.peek.display = (try Tab.load(path)).ok()
+            }
+            if s.peek.display.is_none() { s.peek.error = "Unable to preview this file." }
+        }
+    }
+    let l = s.dimensions()
+    let size = s.peek_capacity(l)
+    s.peek.first = std.num.max(1u64, pos.line.saturating_sub(size / 2))
+    let cols = std.f32.max(1.0, l.content.w * (1.0 - s.peek_ratio) / l.cell).to_u64()
+    s.peek.left = pos.column.saturating_sub(cols)
+    s.ensure_peek_row(l)
+}
+
+fn Workbench.ensure_peek_row(mut s: Workbench, l: Layout) {
+    let count = std.num.max(1u64, (s.peek_capacity(l).to_f32() * l.line_h / ROW).to_u64())
+    if s.peek.cursor < s.peek.scroll { s.peek.scroll = s.peek.cursor }
+    if s.peek.cursor >= s.peek.scroll + count { s.peek.scroll = s.peek.cursor + 1 - count }
+    s.peek.scroll = std.num.min(s.peek.scroll, s.peek.rows.len().saturating_sub(count))
+}
+
+fn Workbench.select_location(mut s: Workbench, row: u64, toggle: bool) needs { std.sys.Fs } {
+    if row >= s.peek.rows.len() { return }
+    let item = s.peek.rows[row]
+    s.peek.cursor = row
+    if item.folder {
+        if toggle {
+            let open = !s.peek.groups[item.group].open
+            s.peek.groups[item.group].open = open
+            s.peek_rows()
+            s.peek.cursor = row
+            if open {
+                s.peek.cursor += 1
+                s.show_location(item.index)
+            }
+        }
+        let l = s.dimensions()
+        s.ensure_peek_row(l)
+    } else { s.show_location(item.index) }
+}
+
+fn Workbench.follow_location(mut s: Workbench, aside: bool, line: u64 = 0) needs { std.sys.Fs } {
+    if s.selected >= s.choices.len() { return }
+    let choice = s.choices[s.selected].clone()
+    if line > 0 { choice.pos = editor.Position { line }; choice.length = 0; choice.highlight = 0 }
+    s.cancel()
+    if aside {
+        if choice.path.is_empty() || same_path(choice.path, s.tabs[s.active].path) { s.split_editor() }
+        else { s.open_to_side(choice.path) }
+        if !choice.path.is_empty() && !same_path(s.tabs[s.active].path, choice.path) { return }
+    }
+    s.jump(choice)
+    if choice.highlight > 0 && s.has_file() && (choice.path.is_empty() || same_path(choice.path, s.tabs[s.active].path)) {
+        let span = peek_span(s.tabs[s.active].model.buffer, choice)
+        s.tabs[s.active].model.select(span)
+        s.reveal()
+    }
+}
+
+fn Workbench.peek_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.peek.rows.is_empty() { s.cancel(); return true }
+    let row = std.num.min(s.peek.cursor, s.peek.rows.len() - 1)
+    let item = s.peek.rows[row]
+    if key == .Enter {
+        if item.folder { s.select_location(row, true) }
+        else { s.follow_location(mods.cmd || mods.opt) }
+    } else if key == .Up || key == .Down || key == .PageUp || key == .PageDown {
+        let down = key == .Down || key == .PageDown
+        let step = if key == .Up || key == .Down { 1u64 } else { std.num.max(1u64, s.peek_capacity(s.dimensions()) - 1) }
+        let next = if down { std.num.min(row + step, s.peek.rows.len() - 1) } else { row.saturating_sub(step) }
+        s.select_location(next, false)
+    } else if key == .Home || key == .End {
+        s.select_location(if key == .Home { 0u64 } else { s.peek.rows.len() - 1 }, false)
+    } else if key == .Left || key == .Right {
+        if s.peek.groups.len() > 1 {
+            let head = if item.folder { row } else { row - (item.index - s.peek.groups[item.group].start) - 1 }
+            let toggle = item.folder && s.peek.groups[item.group].open == (key == .Left)
+            s.select_location(head, toggle)
+        }
+    } else if key == (ui.KeyIn.F { n: 4 }) || key == (ui.KeyIn.F { n: 12 }) {
+        let n = s.choices.len()
+        let next = if mods.shift { (s.selected + n - 1) % n } else { (s.selected + 1) % n }
+        for g in 0..s.peek.groups.len() {
+            if next >= s.peek.groups[g].start && next < s.peek.groups[g].start + s.peek.groups[g].count {
+                s.peek.groups[g].open = true
+                break
+            }
+        }
+        s.selected = next
+        s.peek_rows()
+        s.show_location(next)
+    } else if shortcut(key, mods) == .Copy {
+        let choice = s.choices[item.index]
+        let label = "${choice.path}:${choice.pos.line}:${choice.pos.column}"
+        let _ = s.clip_write(label, false)
+    } else { return false }
+    true
+}
+
+fn Workbench.scroll_locations(mut s: Workbench, l: Layout, x: f32, dx: f32, dy: f32) {
+    if s.selected >= s.choices.len() { return }
+    let area = s.peek_area(l)
+    if x > s.peek_divider(area) {
+        let n = s.peek.rows.len().saturating_sub((area.h / ROW).to_u64().saturating_sub(1))
+        s.peek.scroll = shift_index(s.peek.scroll, dy / ROW, n)
+        return
+    }
+    let path = s.choices[s.selected].path
+    let lines = if s.peek_tab(path) is .Some(i) { s.tabs[i].model.buffer.lines() }
+        else if s.peek.display is .Some(tab) { tab.model.buffer.lines() } else { 1u64 }
+    s.peek.first = 1 + shift_index(s.peek.first - 1, dy / l.line_h, lines - 1)
+    if dx != 0.0 { s.peek.left = shift_index(s.peek.left, dx / l.cell, 4096) }
+}
+
+fn Workbench.peek_pointer(mut s: Workbench, action: Action, clicks: u32, mods: ui.Mods) needs { std.sys.Fs } {
+    match action {
+        .PeekOpen => s.follow_location(mods.cmd || mods.opt)
+        .PeekSource(line) => if clicks > 1 { s.follow_location(mods.cmd || mods.opt, line) }
+        .PeekRow(index) => {
+            if index >= s.peek.rows.len() { return }
+            let folder = s.peek.rows[index].folder
+            s.select_location(index, true)
+            if !folder && (clicks > 1 || mods.cmd || mods.opt) { s.follow_location(mods.cmd || mods.opt) }
+        }
+        .PeekHeight | .PeekDivider => { s.drag = action }
+        .Dismiss => s.cancel()
+        _ => {}
+    }
+}

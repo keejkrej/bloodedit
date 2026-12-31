@@ -1,0 +1,246 @@
+namespace bloodedit
+
+@derive(Copy)
+struct TerminalPair { left: u64, right: u64 }
+
+fn Terminals.load_profiles(mut h: Terminals) needs { std.sys.Env, std.sys.Fs } {
+    h.profiles.clear()
+    h.profiles.push(default_shell(""))
+    if std.os.target() is .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        if std.sys.which("pwsh", .BinaryOnly) is .Some(exe) {
+            h.profiles.push(Program { title: "PowerShell 7", exe: exe.clone(), args: ["-NoLogo", "-NoProfile"] })
+        }
+        let cmd = join(root, "System32\\cmd.exe")
+        if !same_path(cmd, h.profiles[0].exe) && (std.sys.Fs.exists(cmd) ?? false) {
+            h.profiles.push(Program { title: "Command Prompt", exe: move cmd, args: ["/D"] })
+        }
+        let git = join(std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files", "Git\\bin\\bash.exe")
+        if std.sys.Fs.exists(git) ?? false {
+            h.profiles.push(Program { title: "Git Bash", exe: move git, args: ["--noprofile", "--norc", "-i"] })
+        }
+    } else {
+        for shell in ["/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/fish"] {
+            if shell != h.profiles[0].exe && (std.sys.Fs.exists(shell) ?? false) {
+                h.profiles.push(Program { title: base(shell), exe: shell.clone(), args: ["-i"] })
+            }
+        }
+    }
+}
+
+fn Terminals.choices(h: Terminals, sessions: bool) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    if sessions {
+        for i in 0..h.sessions.len() {
+            let item = h.sessions[i]
+            let status = if !item.live { "Exited" } else if h.current == i { "Active" } else { "" }
+            list.push(Choice { title: "${i + 1}: ${item.name}", detail: status, action: .Session(i) })
+        }
+        list.push(Choice { title: "Create New Terminal", action: .NewTerminal })
+    } else {
+        for i in 0..h.profiles.len() {
+            let shell = h.profiles[i]
+            list.push(Choice { title: shell.title.clone(), detail: shell.exe.clone(), action: .ChooseProfile(i) })
+        }
+    }
+    move list
+}
+
+fn Workbench.launch_profile(mut s: Workbench, index: u64) {
+    if index >= s.console.profiles.len() { return }
+    let job = s.console.profiles[index].clone()
+    job.dir = s.resource_root()
+    s.console.pending = .Some(move job)
+    s.command_terminal()
+}
+
+fn Terminals.use_session(mut h: Terminals, index: u64) {
+    if index >= h.sessions.len() { return }
+    h.current = index
+    h.anchor = .None
+    h.focus = true
+}
+
+fn Workbench.cycle_terminal(mut s: Workbench, forward: bool) {
+    let count = s.console.sessions.len()
+    if count == 0 { return }
+    let step = if forward { 1u64 } else { count - 1 }
+    let i = (s.console.current + step) % count
+    s.console.use_session(i)
+    s.panel_open(.Terminal, false)
+}
+
+fn Workbench.split_terminal(mut s: Workbench) {
+    if s.console.active() {
+        let i = s.console.current
+        s.console.split_from = .Some(i)
+        // Splitting a task must never re-run it. Only copy a known shell.
+        for j in 0..s.console.profiles.len() {
+            if s.console.sessions[i].shell == s.console.profiles[j].exe { s.launch_profile(j); return }
+        }
+    }
+    s.command_terminal()
+}
+
+fn Terminals.split(h: Terminals, panel: ui.Rect) -> Option<TerminalPair> {
+    let .Some(pair) = h.pair else { return .None }
+    if panel.w < 480.0 || (h.current != pair.left && h.current != pair.right) ||
+        pair.left >= h.sessions.len() || pair.right >= h.sessions.len() { return .None }
+    .Some(pair)
+}
+
+fn Terminals.list_width(h: Terminals, panel: ui.Rect) -> f32 {
+    if h.sessions.len() < 2 || panel.w < 660.0 { return 0.0 }
+    std.f32.clamp(panel.w * 0.16, 110.0, 170.0)
+}
+
+fn Terminals.pane(h: Terminals, panel: ui.Rect, index: u64) -> ui.Rect {
+    let r = panel
+    r.w -= h.list_width(panel)
+    if h.split(panel) is .Some(pair) {
+        r.w = (r.w - 1.0) * 0.5
+        if index == pair.right { r.x += r.w + 1.0 }
+    }
+    r
+}
+
+fn Terminals.at(h: Terminals, panel: ui.Rect, x: f32) -> u64 {
+    if h.split(panel) is .Some(pair) {
+        if x >= h.pane(panel, pair.right).x { return pair.right }
+        return pair.left
+    }
+    h.current
+}
+
+fn Terminals.remove_session(mut h: Terminals, index: u64) {
+    if index >= h.sessions.len() { return }
+    let _ = h.sessions.remove(index) ?? return
+    if h.pair is .Some(pair) {
+        if index == pair.left || index == pair.right { h.pair = .None }
+        else {
+            let left = pair.left - if index < pair.left { 1u64 } else { 0u64 }
+            let right = pair.right - if index < pair.right { 1u64 } else { 0u64 }
+            h.pair = .Some(TerminalPair { left, right })
+        }
+    }
+    if h.current > index || (h.current == h.sessions.len() && h.current > 0) { h.current -= 1 }
+    h.focus = h.active()
+    h.anchor = .None
+}
+
+fn terminal_tabs(s: Workbench, r: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let width = s.console.list_width(r)
+    if width == 0.0 { return }
+    let x = r.x + r.w - width
+    p.box(rect(x, r.y + 33.0, 1.0, r.h - 36.0), t.border)
+    let n = s.console.sessions.len()
+    let rows = std.f32.max(1.0, (r.h - 40.0) / ROW).to_u64()
+    let start = (s.console.current + 1).saturating_sub(rows)
+    for i in start..std.num.min(n, start + rows) {
+        let item = s.console.sessions[i]
+        let row = rect(x + 4.0, r.y + 36.0 + (i - start).to_f32() * ROW, width - 8.0, ROW)
+        let active = i == s.console.current
+        let hot = s.hover == .Session(i) || s.hover == .RemoveSession(i)
+        if active || hot { p.box(row, if active { t.selected } else { t.hover }, 4.0) }
+        p.target(row, .Session(i))
+        let ink = if item.live { t.text } else { t.secondary }
+        p.icon(rect(row.x + 3.0, row.y, 22.0, ROW), if item.live { "terminal" } else { "circle-outline" }, ink, 15.0)
+        let w = row.w - if hot { 48.0f32 } else { 30.0f32 }
+        p.text(rect(row.x + 26.0, row.y, w, ROW), item.name, ink, 13.0)
+        if hot { p.button(rect(row.x + row.w - 22.0, row.y, 21.0, ROW), "trash", .RemoveSession(i), 15.0) }
+    }
+}
+
+fn terminal_panel(s: Workbench, panel: ui.Rect, left: f32, mut p: Surface) {
+    let t = p.t
+    let r = panel
+    let right = r.x + r.w
+    let tool = right - 83.0
+    if tool > left { p.button(rect(tool, r.y + 5.0, 22.0, 23.0), "trash", .KillTerminal) }
+    tool -= 24.0
+    if tool > left { p.button(rect(tool, r.y + 5.0, 22.0, 23.0), "split-horizontal", .SplitTerminal) }
+    tool -= 21.0
+    if tool > left { p.button(rect(tool, r.y + 5.0, 18.0, 23.0), "chevron-down", .TerminalProfiles, 14.0) }
+    tool -= 22.0
+    if tool > left { p.button(rect(tool, r.y + 5.0, 22.0, 23.0), "add", .NewTerminal) }
+    if !s.console.active() {
+        if s.console.error.is_empty() {
+            dialog_button(mut p, rect(r.x + 18.0, r.y + 44.0, 148.0, 29.0), "New Terminal", .NewTerminal, true)
+        } else { p.text(rect(r.x + 20.0, r.y + 39.0, r.w - 40.0, ROW), s.console.error, t.error) }
+        return
+    }
+    let i = s.console.current
+    let session = s.console.sessions[i]
+    let name = std.f32.max(left + 4.0, tool - 151.0)
+    let at = rect(name, r.y + 4.0, tool - name - 5.0, 24.0)
+    if at.w >= 55.0 {
+        if s.hover == .SwitchTerminal { p.box(at, t.hover, 4.0) }
+        p.icon(rect(name, at.y, 22.0, at.h), "terminal", t.text)
+        p.text(rect(name + 24.0, at.y, at.w - 43.0, at.h), session.name, t.text, 12.0)
+        p.icon(rect(at.x + at.w - 19.0, at.y, 17.0, at.h), "chevron-down", t.text, 14.0)
+        p.target(at, .SwitchTerminal)
+    }
+    p.target(rect(r.x + 1.0, r.y + 33.0, r.w - 2.0, r.h - 34.0), .TerminalBody)
+    if s.console.split(r) is .Some(pair) {
+        let a = s.console.pane(r, pair.left)
+        let b = s.console.pane(r, pair.right)
+        paint_terminal(s.console.sessions[pair.left].term, a, i == pair.left && s.in_terminal(), mut p)
+        paint_terminal(s.console.sessions[pair.right].term, b, i == pair.right && s.in_terminal(), mut p)
+        p.box(rect(a.x + a.w, a.y + 33.0, 1.0, a.h - 36.0), t.guide)
+    } else { paint_terminal(session.term, s.console.pane(r, i), s.in_terminal(), mut p) }
+    terminal_tabs(s, r, mut p)
+}
+
+test "split shell sessions have independent PTYs, geometry, focus and lifetime" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        let handles: Vec<Option<pty.Pty>> = Vec.new_linear()
+        defer close_terminals(move handles)
+        s.console.load_profiles()
+        assert !s.console.profiles.is_empty()
+        let shell = if std.os.target() is .Windows {
+            let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            Program { title: "Command Prompt", exe: join(root, "System32\\cmd.exe"), args: ["/D", "/Q"] }
+        } else { Program { title: "sh", exe: "/bin/sh", args: ["-i"] } }
+        s.console.profiles = [move shell]
+        s.command(.TerminalProfiles)
+        assert s.choices.len() == 1
+        s.accept(0)
+        assert s.pump_terminals(mut handles) && s.in_terminal()
+        let full = s.console.sessions[0].term.cols()
+        s.on_key(.Char { ch: 92 }, ui.Mods { cmd: true })
+        assert s.pump_terminals(mut handles) && s.console.sessions.len() == 2
+        let l = s.dimensions()
+        let .Some(pair) = s.console.split(l.panel) else { assert false; return }
+        assert pair.left == 0 && pair.right == 1 && s.console.current == 1
+        let left = s.console.pane(l.panel, 0)
+        let right = s.console.pane(l.panel, 1)
+        assert right.x > left.x + left.w && s.console.sessions[1].term.cols() < full / 2
+        s.on_text("echo RIGHT_PANE")
+        s.on_key(.Enter, ui.Mods {})
+        s.pointer(.TerminalBody, left.x + 30.0, left.y + 52.0, 1, ui.Mods {}, .Left)
+        assert s.console.current == 0
+        s.on_text("echo LEFT_PANE")
+        s.on_key(.Enter, ui.Mods {})
+        let seen = false
+        for _ in 0..100u64 {
+            let _ = s.pump_terminals(mut handles, 15)
+            if s.console.sessions[0].term.format_plain(32).contains("LEFT_PANE") &&
+                s.console.sessions[1].term.format_plain(32).contains("RIGHT_PANE") { seen = true; break }
+        }
+        assert seen && !s.console.sessions[0].term.format_plain(32).contains("RIGHT_PANE")
+        s.command(.NextTerminal)
+        assert s.console.current == 1
+        s.command(.SwitchTerminal)
+        assert s.choices.len() == 3 && s.choices[0].action == .Session(0)
+        s.accept(0)
+        s.command(.KillTerminal)
+        assert s.pump_terminals(mut handles) && s.console.sessions.len() == 1
+        assert s.console.active() && s.console.sessions[0].live && s.console.sessions[0].term.cols() == full
+        assert s.console.sessions[0].term.format_plain(32).contains("RIGHT_PANE")
+        s.command(.RemoveSession(0))
+        assert s.pump_terminals(mut handles) && handles.is_empty()
+        assert !s.console.active() && !s.panel_visible
+    }
+}

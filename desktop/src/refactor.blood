@@ -1,0 +1,202 @@
+namespace bloodedit
+
+// The preview never installs a speculative model into the tab list. Edits
+// stay keyed to offsets in a single snapshot until Apply has checked every
+// document. Only the displayed comparison is materialized.
+struct RefactorPanel {
+    active: bool = false
+    focused: bool = false
+    folded: Set<u64> = Set.new()
+    rows: Vec<RefactorRow> = []
+    preview: Option<Comparison> = .None
+}
+
+struct RefactorRow {
+    file: u64
+    edit: Option<u64> = .None
+    left: str = ""
+    old: str = ""
+    new: str = ""
+    right: str = ""
+    measured: bool = false
+    prefix: f32 = 0.0
+    removed: f32 = 0.0
+    inserted: f32 = 0.0
+}
+
+fn Workbench.in_refactor(s: Workbench) -> bool { s.mode == .Review && s.refactor.active }
+
+fn Workbench.review_source(s: Workbench, target: Revision) -> Option<Tab> needs { std.sys.Fs } {
+    if target.document != 0 {
+        let i = s.doc_index(target.document, "") ?? return .None
+        if s.tabs[i].readonly || s.tabs[i].path != target.path { return .None }
+        return .Some(s.tabs[i].clone())
+    }
+    if target.create { return s.new_edit_source(target.path) }
+    s.edit_source(target.path, target.open_only)
+}
+
+fn Revision.chosen_edits(r: Revision) -> Vec<editor.Edit> {
+    let list: Vec<editor.Edit> = []
+    if r.include {
+        for i in 0..r.edits.len() {
+            if !r.omitted.contains(i) { list.push(r.edits[i].clone()) }
+        }
+    }
+    move list
+}
+
+fn Revision.toggle_edit(mut r: Revision, index: Option<u64>) {
+    let .Some(n) = index else {
+        r.include = !r.include || !r.omitted.is_empty()
+        r.omitted = Set.new()
+        return
+    }
+    if n >= r.edits.len() { return }
+    if !r.include {
+        for i in 0..r.edits.len() { let _ = r.omitted.insert(i) }
+    }
+    if !r.omitted.remove(n) { let _ = r.omitted.insert(n) }
+    r.include = r.omitted.len() < r.edits.len()
+}
+
+fn Workbench.refactor_list(mut s: Workbench) {
+    s.refactor.rows.clear()
+    for i in 0..s.review.len() {
+        s.refactor.rows.push(RefactorRow { file: i })
+        if s.refactor.folded.contains(i) { continue }
+        for j in 0..s.review[i].edits.len() {
+            s.refactor.rows.push(RefactorRow { file: i, edit: .Some(j) })
+        }
+    }
+}
+
+fn Workbench.show_refactor(mut s: Workbench) {
+    s.review_cursor = 0
+    s.review_top = 0
+    s.refactor = RefactorPanel { active: true }
+    s.console.focus = false
+    s.focus_tree = false
+    s.mode = .Review
+    s.refactor_list()
+    s.reveal()
+}
+
+fn refactor_capacity(panel: ui.Rect) -> u64 {
+    std.num.max(1u64, (std.f32.max(1.0, panel.h - 94.0) / 23.0).to_u64())
+}
+
+fn Workbench.focus_refactor(mut s: Workbench, at: u64) {
+    let count = s.refactor.rows.len()
+    if count == 0 { return }
+    let visible = refactor_capacity(s.dimensions().panel)
+    let i = std.num.min(at, count - 1)
+    s.review_cursor = i
+    s.refactor.focused = true
+    if i < s.review_top { s.review_top = i }
+    if i >= s.review_top + visible { s.review_top = i + 1 - visible }
+    s.review_top = std.num.min(s.review_top, count.saturating_sub(visible))
+}
+
+fn Workbench.preview_refactor(mut s: Workbench, at: u64) {
+    if at >= s.refactor.rows.len() { return }
+    let row = s.refactor.rows[at]
+    let target = s.review[row.file]
+    let name = if target.path.is_empty() { target.display.clone() } else { base(target.path) }
+    let after = editor.Model.new(target.before)
+    if target.include && !after.apply(target.chosen_edits()) {
+        s.refactor.preview = .None
+        return
+    }
+    let .Some(diff) = Comparison.create(target.before, after.buffer.text(), name, "$name (Refactor Preview)", target.path, name) else {
+        s.refactor.preview = .None
+        s.notice("This file is too large for a side-by-side preview.")
+        return
+    }
+    if row.edit is .Some(i) {
+        let line = diff.old.line_at(target.edits[i].lo)
+        let at_line = for j in 0..diff.rows.len() { if diff.rows[j].old == line { break j } } else { 0u64 }
+        let count = s.dimensions().rows
+        diff.top = std.num.min(at_line.saturating_sub(4), diff.rows.len().saturating_sub(count))
+    }
+    s.refactor.preview = .Some(move diff)
+}
+
+fn Workbench.fold_refactor(mut s: Workbench, at: u64) {
+    if at >= s.refactor.rows.len() { return }
+    let file = s.refactor.rows[at].file
+    if !s.refactor.folded.remove(file) { let _ = s.refactor.folded.insert(file) }
+    s.refactor_list()
+    let selected = for j in 0..s.refactor.rows.len() { if s.refactor.rows[j].file == file { break j } } else { 0u64 }
+    s.focus_refactor(selected)
+}
+
+fn Workbench.refactor_action(mut s: Workbench, action: Action) -> bool {
+    match action {
+        .ReviewCheck(index) => if index < s.refactor.rows.len() && !s.review_atomic {
+            let file = s.refactor.rows[index].file
+            let change = s.refactor.rows[index].edit
+            s.review[file].toggle_edit(change)
+            s.focus_refactor(index)
+            if s.refactor.preview.is_some() { s.preview_refactor(index) }
+        }
+        .ReviewRow(index) => {
+            s.focus_refactor(index)
+            s.preview_refactor(index)
+        }
+        .ReviewFold(index) => s.fold_refactor(index)
+        .TogglePanel => s.cancel()
+        .ResizePanel => s.drag = .ResizePanel
+        .MaxPanel => {
+            if s.saved_panel_h > 0.0 { s.panel_h = s.saved_panel_h; s.saved_panel_h = 0.0 }
+            else { s.saved_panel_h = s.panel_h; s.panel_h = s.height - 270.0 }
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Workbench.refactor_key(mut s: Workbench, key: ui.KeyIn) needs { std.sys.Fs } {
+    let n = s.refactor.rows.len()
+    if n == 0 { return }
+    let at = std.num.min(n - 1, s.review_cursor)
+    let i = s.refactor.rows[at].file
+    let size = refactor_capacity(s.dimensions().panel)
+    if key == .Space { let _ = s.refactor_action(.ReviewCheck(at)); return }
+    if key == .Enter { s.apply_review(); return }
+    if key == .Left || key == .Right {
+        let closed = s.refactor.folded.contains(i)
+        if s.refactor.rows[at].edit.is_some() {
+            if key == .Left {
+                let parent = for j in 0..at { if s.refactor.rows[j].file == i { break j } } else { at }
+                s.focus_refactor(parent)
+            }
+        } else if (key == .Right) == closed { s.fold_refactor(at) }
+        else if key == .Right { s.focus_refactor(at + 1) }
+        return
+    }
+    let dest = match key {
+        .Home => 0u64
+        .End => n - 1
+        .Up => at.saturating_sub(1)
+        .Down => at + 1
+        .PageUp => at.saturating_sub(size)
+        .PageDown => at + size
+        _ => return
+    }
+    s.focus_refactor(dest)
+    let index = s.review_cursor
+    s.preview_refactor(index)
+}
+
+fn Workbench.refactor_scroll(mut s: Workbench, l: Layout, x: f32, y: f32, dx: f32, dy: f32) {
+    if inside(l.area, x, y) && s.refactor.preview.is_some() {
+        let .Some(view) = std.mem.replace(mut s.refactor.preview, .None) else { return }
+        view.top = shift_index(view.top, dy / l.line_h, view.rows.len().saturating_sub(l.rows))
+        view.left = shift_index(view.left, dx / l.cell, 8192)
+        s.refactor.preview = .Some(move view)
+        return
+    }
+    let count = s.refactor.rows.len()
+    s.review_top = shift_index(s.review_top, dy / 23.0, count.saturating_sub(refactor_capacity(l.panel)))
+}

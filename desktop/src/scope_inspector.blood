@@ -1,0 +1,159 @@
+namespace bloodedit
+
+struct ScopeDetails {
+    text: str
+    length: u64
+    language: str
+    kind: str = "Other"
+    foreground: str
+    background: str
+    ratio: str
+    scopes: Vec<str> = []
+    selector: str = ""
+}
+
+fn channel_linear(byte: u32) -> f64 {
+    let c = (byte & 255).to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+fn luminance(rgb: u32) -> f64 {
+    let value = channel_linear(rgb >> 16u32) * 0.2126 + channel_linear(rgb >> 8u32) * 0.7152 + channel_linear(rgb) * 0.0722
+    // Color.getRelativeLuminance in Code OSS rounds before computing the ratio.
+    std.f64.round(value * 10000.0) / 10000.0
+}
+
+fn contrast(foreground: u32, background: u32) -> str {
+    let a = luminance(foreground) + 0.05
+    let b = luminance(background) + 0.05
+    let n = std.f64.round((if a > b { a / b } else { b / a }) * 100.0).to_u64()
+    let prefix = if n % 100 < 10 { "0" } else { "" }
+    "${n/100}.$prefix${n%100}"
+}
+
+fn hex_label(rgb: u32) -> str {
+    std.text.upper(Pigment.from_rgba((rgb << 8u32) | 255).label(.Hex))
+}
+
+fn Workbench.token_details(s: Workbench, t: Theme) -> Option<ScopeDetails> {
+    if !s.has_file() || s.welcome || s.inspector == 0 || s.mode != .Normal { return .None }
+    let tab = s.tabs[s.active]
+    let page = s.grammars.pages[0]
+    if page.id != s.inspector || tab.document_id != page.id || page.slot >= s.grammars.loaded.len() ||
+        page.version != tab.model.version { return .None }
+    let grammar = s.grammars.loaded[page.slot]
+    if grammar.key != page.key { return .None }
+    let .Some(tm) = grammar.tokenizer else { return .None }
+    let b = tab.model.buffer
+    let at = tab.model.caret()
+    let line = b.line_at(at)
+    if line < page.rows.first || line < tab.top || line - page.rows.first >= page.rows.rows.len() { return .None }
+    let row = page.rows.rows[line - page.rows.first]
+    let start = b.start(line)
+    let column = at - start
+    let token = textmate.Token { scope: 1, lo: 0, hi: 0 }
+    for item in row.tokens {
+        if column >= item.lo && (column < item.hi || item.hi == row.source.len()) { token = item; break }
+    }
+    if token.scope >= grammar.inks.len() { return .None }
+    let ink = grammar.inks[token.scope]
+    let length = b.units_at(start + token.hi) - b.units_at(start + token.lo)
+    let text = row.source[token.lo..token.hi].clone().replace(" ", "·").replace("\t", "→")
+    let info = ScopeDetails {
+        text: move text, length, language: s.addons.grammars[grammar.spec].language.clone(),
+        foreground: hex_label(ink.color), background: hex_label(t.editor),
+        ratio: contrast(ink.color, t.editor), scopes: tm.path(token.scope)
+    }
+    info.scopes.reverse()
+    if ink.kind == .Comment { info.kind = "Comment" }
+    if ink.kind == .StringLit { info.kind = "String" }
+    for name in info.scopes { if name.contains("regexp") { info.kind = "RegEx"; break } }
+    if ink.foreground_rule > 0 {
+        let rule = s.grammars.styles.selectors[ink.foreground_rule - 1]
+        for j in 0..rule.ancestors.len() {
+            info.selector.push(rule.ancestors[rule.ancestors.len() - 1 - j])
+            info.selector.push(" ")
+        }
+        info.selector.push(rule.target)
+    }
+    .Some(move info)
+}
+
+fn Workbench.inspect_scopes(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let _ = s.refresh_tokens()
+    let active = s.active
+    s.inspector = s.doc_key(active)
+    s.tooltip = ""
+    if s.token_details(s.custom_theme ?? theme(s.light)).is_none() {
+        s.inspector = 0
+        s.notice("No TextMate grammar is active for this editor.")
+    }
+}
+
+fn Workbench.copy_scope(mut s: Workbench, index: u64) needs { ui.WindowHost } {
+    let info = s.token_details(s.custom_theme ?? theme(s.light)) ?? return
+    let value = match index {
+        0 => info.text.clone()
+        1 => info.language.clone()
+        2 => info.kind.clone()
+        3 => info.foreground.clone()
+        4 => info.background.clone()
+        5 => info.ratio.clone()
+        6 => info.selector.clone()
+        _ => if index - 7 < info.scopes.len() { info.scopes[index - 7].clone() } else { "" }
+    }
+    let _ = s.clip_write(value, false)
+}
+
+fn draw_scope_inspector(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let info = s.token_details(t) ?? return
+    let width = std.num.max(27u64, info.selector.len())
+    for name in info.scopes { width = std.num.max(width, name.len()) }
+    let w = std.f32.min(l.content.w + 36.0, std.f32.max(373.0, 191.0 + width.to_f32() * 7.15))
+    let max_rows = std.f32.max(1.0, (l.content.h - 254.0) / 15.0).to_u64()
+    let n = std.num.min(max_rows, info.scopes.len())
+    let h = 253.0 + n.to_f32() * 15.0
+    let tab = s.tabs[s.active]
+    let r = cursor_popup(s, l, tab.model.caret(), w, h, false)
+    r.x += 2.0
+    r.y -= 2.0
+    let x = r.x + 13.0
+    let v = r.x + 176.0
+    let right = r.x + r.w - 11.0
+    let y = r.y
+    p.next()
+    p.box(r, t.popup, 0.0, t.border)
+    p.target(r, .None)
+    let header = rect(x - 2.0, y + 22.0, r.w - 104.0, 27.0)
+    p.text(header, info.text, t.code, 19.5, l.strong)
+    p.target(header, .CopyScope(0))
+    let length = if info.length == 1 { "1 char" } else { "${info.length} chars" }
+    p.text(rect(right - 115.0, y + 26.0, 115.0, 20.0), length, t.code, 11.7, CODE, .Right)
+    p.box(rect(x - 2.0, y + 62.0, r.w - 22.0, 1.0), t.border)
+    let labels = ["language", "standard token type", "foreground", "background", "contrast ratio"]
+    let values = [info.language, info.kind, info.foreground.clone(), info.background, info.ratio]
+    for j in 0..5u64 {
+        let top = y + 71.0 + j.to_f32() * 22.2
+        p.owned_text(rect(x + 1.0, top, 162.0, 20.2), labels[j].clone(), t.code)
+        let at = rect(v + 1.0, top, right - v - 1.0, 20.2)
+        p.owned_text(at, values[j].clone(), t.code, 13.0, CODE)
+        p.target(at, .CopyScope(j + 1))
+    }
+    p.box(rect(x - 2.0, y + 188.5, r.w - 22.0, 1.0), t.border)
+    y += 198.0
+    p.text(rect(x + 1.0, y, 162.0, 20.0), "textmate scopes", t.code)
+    for i in 0..n {
+        let at = rect(v + 1.0, y + 1.0, right - v - 1.0, 15.0)
+        p.owned_text(at, info.scopes[i].clone(), t.code, 13.0, CODE)
+        p.target(at, .CopyScope(7 + i))
+        y += 15.0
+    }
+    y += 4.0
+    p.text(rect(x + 1.0, y, 162.0, 20.0), "foreground", t.code)
+    p.text(rect(v + 1.0, y, right - v - 1.0, 20.0), info.selector, t.code, 13.0, CODE)
+    p.target(rect(v, y, right - v, 19.0), .CopyScope(6))
+    p.text(rect(v + 1.0, y + 18.0, right - v - 1.0, 19.0), "{ \"foreground\": \"${info.foreground}\" }", t.code, 13.0, CODE)
+    p.target(rect(v, y + 19.0, right - v, 19.0), .CopyScope(3))
+}

@@ -1,0 +1,91 @@
+namespace bloodedit
+
+// Resolve a named JS/TS import in a local relative module. Try source files
+// for explicit .js specifiers, but never execute package resolution hooks.
+fn named_module(row: str, name: str) -> Option<(str, str)> {
+    let source = row.trim()
+    if !source.starts_with("import ") { return .None }
+    let from = source.find(" from ") ?? return .None
+    let brace = source.find("{") ?? return .None
+    let close = source.find("}") ?? return .None
+    if brace >= close || close >= from { return .None }
+    let rest = source[from + 6..].trim()
+    if rest.len() < 4 || (rest.byte(0) != 39 && rest.byte(0) != 34) { return .None }
+    let end = rest.len() - if rest.ends_with(";") { 2u64 } else { 1u64 }
+    if rest.byte(end) != rest.byte(0) { return .None }
+    let path = rest[1..end].clone()
+    if !path.starts_with("./") && !path.starts_with("../") { return .None }
+    if path.contains(":") || path.contains("\\") || path.contains("\0") { return .None }
+    let names = source[brace + 1..close].clone()
+    for entry in names.split(",") {
+        let part = entry.trim().clone()
+        if part.starts_with("type ") { part = part[5..].trim().clone() }
+        let parts = part.split(" as ")
+        if parts.len() > 2 || parts.is_empty() || parts[parts.len() - 1].trim() != name { continue }
+        let original = parts[0].trim().clone()
+        if editor.identifier(original) { return .Some((move path, move original)) }
+    }
+    .None
+}
+
+fn find_export(tab: Tab, name: str) -> Option<Choice> {
+    for entry in local_symbols(tab.model.buffer, tab.name) {
+        if entry.level > 0 || entry.title != name { continue }
+        let preview = tab.model.buffer.line(entry.pos.line)
+        if !preview.trim().starts_with("export ") { continue }
+        return .Some(Choice { title: preview.trim().clone(), path: tab.path.clone(), pos: entry.pos, length: name.len() })
+    }
+    .None
+}
+
+fn Workbench.imported_definition(s: Workbench, name: str) -> Option<Choice> needs { std.sys.Fs } {
+    let tab = s.tabs[s.active]
+    if tab.path.is_empty() || tab.model.buffer.len() > SEARCH_BYTES { return .None }
+    match ext(tab.name) {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {}
+        _ => return .None
+    }
+    for row in 1..=std.num.min(512u64, tab.model.buffer.lines()) {
+        if tab.model.buffer.end(row) - tab.model.buffer.start(row) > 8192 { continue }
+        let text = tab.model.buffer.line(row)
+        let .Some((module, original)) = named_module(text, name) else { continue }
+        let stem = clean(join(parent(tab.path), module))
+        let paths = local_modules(stem)
+        for file in paths {
+            if !s.tree.in_workspace(file) { continue }
+            if s.peek_tab(file) is .Some(index) { return find_export(s.tabs[index], original) }
+            let path = std.sys.Fs.resolve(file) ?? continue
+            if !s.tree.in_workspace(path) { continue }
+            let st = std.sys.Fs.lstat(file) ?? continue
+            if st.kind != .File || st.len > SEARCH_BYTES { continue }
+            let loaded = Tab.load(file) ?? continue
+            return find_export(loaded, original)
+        }
+        return .None
+    }
+    .None
+}
+
+fn script_path(path: str) -> bool {
+    match ext(path) {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => true
+        _ => false
+    }
+}
+
+fn local_modules(stem: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let suffix = ext(stem)
+    if suffix == "js" || suffix == "jsx" || suffix == "mjs" || suffix == "cjs" {
+        let start = stem[0..stem.len() - suffix.len()].clone()
+        if suffix == "mjs" { paths.push("${start}mts") }
+        else if suffix == "cjs" { paths.push("${start}cts") }
+        else { paths.push("${start}ts"); paths.push("${start}tsx") }
+    }
+    paths.push(stem.clone())
+    if suffix.is_empty() {
+        for extension in [".ts", ".tsx", ".js", ".jsx", ".d.ts", ".mts", ".mjs", ".cts", ".cjs"] { paths.push("$stem$extension") }
+        for file in ["index.ts", "index.tsx", "index.js", "index.jsx", "index.d.ts"] { paths.push(join(stem, file)) }
+    }
+    move paths
+}

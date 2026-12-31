@@ -1,0 +1,235 @@
+namespace bloodedit
+
+test "language settings merge exact selectors after combined selectors at every scope" {
+    let rules = ResourceSettings {}
+    rules.user = SettingsLayer.read(jsonc("{\"[typescript][javascript]\":{\"editor.tabSize\":3,\"editor.insertSpaces\":false},\"[typescript]\":{\"editor.tabSize\":2,\"editor.wordWrap\":\"off\"}}") ?? .Null)
+    rules.workspace = SettingsLayer.read(jsonc("{\"[javascript][typescript]\":{\"editor.tabSize\":6,\"editor.wordWrap\":\"on\"},\"[javascript]\":{\"editor.insertSpaces\":true}}") ?? .Null)
+    let defaults = DocumentOptions {}
+    let .Some(ts) = rules.resolve("", "typescript", defaults).document() else { assert false; return }
+    let .Some(js) = rules.resolve("", "javascript", defaults).document() else { assert false; return }
+    assert ts.size == 2 && !ts.spaces && !ts.wrap
+    assert js.size == 6 && js.spaces && js.wrap
+    assert rules.resolve("", "python", defaults).document().is_none()
+    assert language_selector("[js][js]") is .Some(ids) && ids.len() == 1
+    assert language_selector("[ts]keys").is_none() && language_selector("[]").is_none()
+    assert language_selector("[js][ts").is_none() && language_selector("editor.tabSize").is_none()
+}
+
+test "language settings and file associations follow each root and each visible editor independently" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-document-settings")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "first")
+        let b = join(root, "second")
+        for dir in [a.clone(), b.clone()] {
+            std.sys.Fs.create_dir(dir)?
+            std.sys.Fs.create_dir(join(dir, ".vscode"))?
+            std.sys.Fs.write(join(dir, "sample.view"), b"")?
+        }
+        let first = "{\"files.associations\":{\"*.view\":\"typescript\"},\"editor.tabSize\":7,\"[typescript]\":{\"editor.tabSize\":3,\"editor.lineNumbers\":\"off\",\"editor.minimap.enabled\":false,\"editor.autoClosingBrackets\":\"never\",\"editor.wordWrap\":\"on\",\"files.trimTrailingWhitespace\":true,\"files.insertFinalNewline\":true,\"files.eol\":\"\\n\"}}"
+        let second = "{\"files.associations\":{\"*.view\":\"python\"},\"editor.tabSize\":5,\"[python]\":{\"editor.insertSpaces\":false,\"editor.renderWhitespace\":\"all\"}}"
+        std.sys.Fs.write(join(a, ".vscode/settings.json"), std.bytes.of_str(first))?
+        std.sys.Fs.write(join(b, ".vscode/settings.json"), std.bytes.of_str(second))?
+        let workspace = join(root, "group.code-workspace")
+        std.sys.Fs.write(workspace, b"{\"folders\":[{\"path\":\"first\"},{\"path\":\"second\"}],\"settings\":{\"editor.detectIndentation\":false,\"editor.tabSize\":6}}")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        assert s.open_workspace(workspace) && s.tab_size == 6
+        let one = join(a, "sample.view")
+        let two = join(b, "sample.view")
+        assert s.open_file(one)
+        assert s.wrapped(s.tabs[0]) && s.tabs[0].model.tab_size == 3 && s.tabs[0].model.spaces
+        assert language_id(s.tabs[0].language_file()) == "typescript" && s.tabs[0].comment_marker() == "//"
+        s.on_text("(")
+        assert s.tabs[0].model.buffer.text() == "("
+        s.on_text(")   ")
+        s.command(.Save)
+        assert std.sys.Fs.read_regular_bounded_nofollow(one, 128)?.to_str()? == "()\n"
+        assert s.open_file(two)
+        assert !s.wrapped(s.tabs[1]) && s.tabs[1].model.tab_size == 5 && !s.tabs[1].model.spaces
+        assert language_id(s.tabs[1].language_file()) == "python" && s.tabs[1].comment_marker() == "#"
+        assert s.active_options().whitespace && s.active_options().auto_close
+        s.create_group(0, true)
+        let primary = s.dimensions()
+        let other = s.inactive_layout(primary)
+        assert primary.gutter > other.gutter && primary.map_w > 0.0 && other.map_w == 0.0
+        s.other_group()
+        assert s.active == 0 && s.dimensions().gutter == other.gutter && !s.active_options().whitespace
+        s.command(.ToggleWrap)
+        assert !s.wrapped(s.tabs[0]) && !s.wrapped(s.tabs[1])
+        s.command(.ToggleWrap)
+        assert s.wrapped(s.tabs[0]) && !s.wrapped(s.tabs[1])
+        assert s.open_file(join(a, "new.js"), false, true)
+        assert s.tabs[s.active].model.tab_size == 7
+    }
+}
+
+test "user profile associations use the longest case-insensitive pattern and explicit language changes win" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-profile-languages")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let config = "{// custom files\n\"files.associations\":{\"*.demo\":\"python\",\"*.test.demo\":\"typescript\",\"**/sub/*.test.demo\":\"json\"},\"[typescript]\":{\"editor.tabSize\":2,\"editor.detectIndentation\":false},\"[json]\":{\"editor.formatOnSave\":true,\"editor.defaultFormatter\":\"vscode.json-language-features\"}}"
+        std.sys.Fs.write(join(root, "settings.json"), std.bytes.of_str(config))?
+        std.sys.Fs.create_dir(join(root, "sub"))?
+        let s = Workbench { home: root.clone() }
+        assert s.read_user_settings(true)
+        assert s.open_file(join(root, "sample.test.DEMO"), false, true)
+        assert s.tabs[0].model.tab_size == 2 && language_id(s.tabs[0].language_file()) == "typescript"
+        let other = join(root, "sub/sample.test.demo")
+        assert s.open_file(other, false, true)
+        assert language_id(s.tabs[1].language_file()) == "json" && s.active_options().editor.format_save
+        s.on_text("{\"ok\":true}")
+        s.command(.Save)
+        assert std.sys.Fs.read_regular_bounded_nofollow(other, 128)?.to_str()?.contains("\"ok\": true")
+        s.tabs[1].lang = "py"
+        s.configure_document(1, true)
+        s.activate(0)
+        s.activate(1)
+        assert language_id(s.tabs[1].language_file()) == "python" && !s.active_options().editor.format_save
+        assert (std.sys.Fs.read_regular_bounded_nofollow(join(root, "settings.json"), 4096)?.to_str()?) == config
+    }
+}
+
+test "language picker saves its file association and filters an editable language settings page" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-configure-language")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "settings.json")
+        let config = "{\r\n    // personal\r\n    \"[python]\": { /* preserve */ \"editor.tabSize\": 5, \"other.key\": true, },\r\n    \"files.associations\": {\"*.foo\":\"ruby\"},\r\n}\r\n"
+        std.sys.Fs.write(file, std.bytes.of_str(config))?
+        let s = Workbench { home: root.clone() }
+        assert s.read_user_settings(true)
+        assert s.open_file(join(root, "report.view"), false, true)
+        s.command(.ToggleLanguage)
+        assert s.mode == .Language && s.choices[1].action == .AssociateLanguage
+        s.accept(1)
+        assert s.mode == .AssociateLanguage
+        s.on_text("python")
+        assert s.choices.len() == 1 && s.choices[0].path == "python"
+        s.accept(0)
+        assert s.mode == .Normal && s.tabs[0].language_name() == "Python"
+        assert s.tabs[0].model.tab_size == 5
+        s.command(.SettingsLanguage)
+        s.on_text("python")
+        s.accept(0)
+        assert s.mode == .Settings && settings_language(s.prompt.buffer.text()) == "python"
+        s.pick(.Settings, "@lang:python @id:editor.tabSize")
+        assert s.choices.len() == 1 && s.choices[0].shortcut == "5"
+        s.accept(0)
+        assert s.options_row == .Some(0) && s.options_cursor == 4
+        s.command(.SettingValue(2))
+        assert s.tabs[0].model.tab_size == 3 && s.prefs.tab_size == 4
+        let changed = std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.to_str()?
+        assert changed.contains("// personal\r\n") && changed.contains("/* preserve */ \"editor.tabSize\": 3, \"other.key\": true,")
+        assert changed.contains("\"*.foo\":\"ruby\"") && changed.contains("\"*.view\": \"python\"")
+        s.command(.Cancel)
+        s.pick(.Language, "typescript")
+        s.accept(0)
+        assert language_id(s.tabs[0].language_file()) == "typescript" && s.tabs[0].model.tab_size == 4
+        s.command(.ToggleLanguage)
+        s.accept(0)
+        assert s.tabs[0].language_name() == "Python" && s.tabs[0].model.tab_size == 3
+    }
+}
+
+test "workspace language settings patch nested JSONC and refuse stale or dirty editors" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-scoped-edit")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.create_dir(join(root, "source"))?
+        let file = join(root, "demo.code-workspace")
+        let source = "{ \"folders\": [ {\"path\":\"source\"} ], /* other */ \"settings\": {\"[rust]\": {\"unrelated\":1}}, \"tasks\":{} }\n"
+        std.sys.Fs.write(file, std.bytes.of_str(source))?
+        let s = Workbench {}
+        assert s.open_workspace(file)
+        assert s.open_file(join(root, "source/src.rs"), false, true)
+        s.pick(.Settings, "@lang:rust @id:editor.fontSize")
+        s.command(.SettingsScope(true))
+        assert s.settings_workspace && s.choices.len() == 1
+        s.accept(0)
+        s.on_text("19")
+        s.finish_font()
+        assert s.font == 14.0 && s.dimensions().font == 19.0
+        s.pick(.Settings, "@lang:rust @id:editor.minimap.enabled")
+        s.accept(0)
+        assert s.settings_workspace && s.minimap && s.dimensions().map_w == 0.0
+        let changed = std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.to_str()?
+        assert changed.contains("\"editor.fontSize\": 19") && changed.contains("\"editor.minimap.enabled\": false")
+        assert changed.contains("/* other */") && changed.contains("\"unrelated\":1") && changed.contains("\"tasks\":{}")
+        s.cancel()
+        assert s.open_file(file)
+        s.on_text(" ")
+        assert !s.write_setting(true, "[rust]", "editor.tabSize", "3")
+        assert std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.to_str()? == changed
+        s.command(.Undo)
+        std.sys.Fs.write(file, std.bytes.of_str(source))?
+        assert !s.write_setting(true, "[rust]", "editor.tabSize", "3")
+        assert std.sys.Fs.read_regular_bounded_nofollow(file, 8192)?.to_str()? == source
+        assert update_settings("{\"[rust]\":42}", ["[rust]","editor.tabSize"], "4").is_none()
+    }
+}
+
+test "per-language auto save and typography stay local to each split group" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-document-font")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "a.ts")
+        let b = join(root, "b.py")
+        std.sys.Fs.write(a, b"")?
+        std.sys.Fs.write(b, b"")?
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        std.sys.Fs.write(join(root, ".vscode/settings.json"), b"{\"[typescript]\":{\"editor.fontSize\":18,\"editor.lineHeight\":32,\"editor.fontFamily\":\"Courier New\",\"files.autoSave\":\"afterDelay\"},\"[python]\":{\"editor.fontSize\":12}}")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(a)
+        s.on_text("first")
+        assert s.open_file(b)
+        s.on_text("second")
+        s.create_group(0, true)
+        let l = s.dimensions()
+        let other = s.inactive_layout(l)
+        assert l.font == 12.0 && other.font == 18.0 && other.line_h == 32.0
+        assert s.font_for(0) == "Courier New" && s.font_for(1) != s.font_for(0)
+        for _ in 0..3u64 { s.auto_save() }
+        assert std.sys.Fs.read_regular_bounded_nofollow(a, 128)?.to_str()? == "first"
+        assert std.sys.Fs.read_regular_bounded_nofollow(b, 128)?.to_str()?.is_empty() && s.tabs[1].model.dirty()
+    }
+}
+
+test "settings in an unopened folder file refresh changed scopes and keep the last valid options through a partial write" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-settings-watcher")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(join(root, "thing.ts"), false, true)
+        s.on_text("unsaved")
+        let path = join(root, ".vscode/settings.json")
+        std.sys.Fs.create_dir(parent(path))?
+        std.sys.Fs.write(path, b"{\"[typescript]\":{\"editor.fontSize\":20}}")?
+        assert s.poll_workspace_settings() && s.dimensions().font == 20.0
+        std.sys.Fs.write(path, b"{\"[typescript]\":")?
+        assert s.poll_workspace_settings() && s.dimensions().font == 20.0
+        assert !s.poll_workspace_settings()
+        std.sys.Fs.write(path, b"{\"[typescript]\":{\"editor.fontSize\":12}}")?
+        assert s.poll_workspace_settings() && s.dimensions().font == 12.0
+        std.sys.Fs.remove(path)?
+        assert s.poll_workspace_settings() && s.dimensions().font == 14.0
+        assert s.tabs[0].model.dirty() && s.tabs[0].model.buffer.text() == "unsaved"
+    }
+}
+
+test "language settings retain the first position of a repeated combined selector across layers" {
+    let rules = ResourceSettings {}
+    rules.user = SettingsLayer.read(jsonc("{\"[ts][js]\":{\"editor.fontSize\":11,\"editor.tabSize\":3},\"[ts][react]\":{\"editor.fontSize\":12,\"editor.fontFamily\":\"Consolas\"}}") ?? .Null)
+    rules.workspace = SettingsLayer.read(jsonc("{\"[ts][js]\":{\"editor.fontSize\":19,\"editor.fontFamily\":\"Courier New\",\"editor.tabSize\":6}}") ?? .Null)
+    rules.folders.push(SettingsLayer.read(jsonc("{\"[ts][js]\":{\"editor.fontSize\":20,\"editor.insertSpaces\":false},\"[ts]\":{\"editor.tabSize\":2}}") ?? .Null, "project"))
+    let defaults = DocumentOptions {}
+    let user = rules.resolve("", "ts", defaults, false)
+    assert user.options.font == 12.0 && user.options.size == 3 && user.family == "Consolas"
+    let shared = rules.resolve("", "ts", defaults)
+    assert shared.options.font == 12.0 && shared.options.size == 6 && shared.family == "Consolas"
+    let local = rules.resolve("project", "ts", defaults)
+    assert local.options.font == 12.0 && local.options.size == 2 && !local.options.spaces && local.family == "Consolas"
+    let js = rules.resolve("project", "js", defaults)
+    assert js.options.font == 20.0 && js.options.size == 6 && !js.options.spaces && js.family == "Courier New"
+}

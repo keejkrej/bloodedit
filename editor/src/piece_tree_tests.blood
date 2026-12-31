@@ -1,0 +1,95 @@
+namespace editor
+
+test "ranges keep touching endpoints and backwards selections" {
+    let a = Position { column: 3 }
+    let b = Position { line: 2 }
+    let c = Position { line: 4, column: 3 }
+    let r = Range.new(b, a)
+    assert r.start == a && r.end == b
+    assert r.contains(a) && r.contains(b) && !r.contains(c)
+    assert r.union(Range.new(c, b)) == Range.new(a, c)
+    assert r.intersection(Range.new(c, b)) == .Some(Range.new(b, b))
+    assert r.intersection(Range.new(c, c)) == .None
+}
+
+test "UTF-16 columns, LF, trailing empty line and grapheme movement" {
+    let b = Buffer.new("a🌍界\nb́c\n")
+    assert b.lines() == 3
+    assert b.line(1) == "a🌍界"
+    assert b.line(2) == "b́c"
+    assert b.line(3) == ""
+    assert b.position(5) == Position { column: 4 }
+    assert b.position(8) == Position { column: 5 }
+    assert b.position(9) == Position { line: 2 }
+    assert b.offset(Position { column: 3 }) == 1
+    assert b.offset(Position { column: 5 }) == 8
+    assert b.offset(Position { line: 99 }) == b.len()
+    assert b.previous(12) == 9
+    assert b.next(9) == 12
+    assert b.previous(9) == 8
+    assert b.next(8) == 9
+    assert !b.splice(0, 3, "no")
+    assert !b.splice(2, 1, "no")
+    assert !b.splice(3, 10, "no")
+    assert b.text() == "a🌍界\nb́c\n"
+    assert display_width("\tA界", 4) == 7
+    assert display_byte("\tA界", 5, 4) == 2
+}
+
+priv fn check_tree(b: Buffer, i: u64) -> u64 {
+    let n = b.nodes[i]
+    if i == 0 { return 0 }
+    if n.height == 1 {
+        assert n.bytes > 0 && n.left == 0 && n.right == 0
+        assert n.offset + n.bytes <= b.source.len()
+        return 1
+    }
+    let l = b.nodes[n.left]
+    let r = b.nodes[n.right]
+    assert n.left != 0 && n.right != 0
+    assert l.bytes + r.bytes == n.bytes && l.breaks + r.breaks == n.breaks
+    assert l.height <= r.height + 1 && r.height <= l.height + 1
+    assert n.height == 1 + std.num.max(l.height, r.height)
+    1 + check_tree(b, n.left) + check_tree(b, n.right)
+}
+
+test "piece tree matches flat UTF-8 edits and never leaks detached nodes" {
+    let flat = "one\ntwo\nthree\n"
+    let tree = Buffer.new(flat)
+    let pieces: Vec<str> = ["🙂", "Hello", "", "\n", "א\nß", "  ", "\t", "á"]
+    let seed: u64 = 123
+    for i in 0..2500u64 {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        let lo = flat.floor_char_boundary(seed % (flat.len() + 1))
+        let hi = if i % 4 == 0 { flat.floor_char_boundary(std.num.min(flat.len(), lo + seed % 55)) } else { lo }
+        let text = pieces[(seed / 256) % pieces.len()]
+        assert tree.splice(lo, hi, text)
+        let next = flat[0..lo].clone()
+        next.push(text)
+        next.push(flat[hi..flat.len()])
+        flat = move next
+        assert tree.text() == flat
+        assert check_tree(tree, tree.root) + tree.free.len() + 1 == tree.nodes.len()
+        let lines = flat.split("\n")
+        assert tree.lines() == lines.len()
+        for row in 0..lines.len() {
+            assert tree.line(row + 1) == lines[row]
+            assert tree.line_at(tree.start(row + 1)) == row + 1
+        }
+    }
+}
+
+test "large append, split, erase, then reuse the buffer" {
+    let tree = Buffer {}
+    for i in 0..2500u64 {
+        let pos = i * 2
+        assert tree.splice(pos, pos, "x\n")
+    }
+    assert tree.nodes[tree.root].height == 1
+    assert tree.splice(1, 4999, "🌐")
+    assert tree.text() == "x🌐\n"
+    assert tree.splice(0, 6, "")
+    assert tree.lines() == 1 && tree.len() == 0
+    assert tree.splice(0, 0, "x")
+    assert tree.line(1) == "x"
+}

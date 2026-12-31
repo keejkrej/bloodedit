@@ -1,0 +1,275 @@
+namespace bloodedit
+
+@derive(Copy)
+struct TabSlot { index: u64, bounds: ui.Rect }
+
+fn tab_width(tab: Tab) -> f32 {
+    if tab.label_width > 0.0 && tab.measured_label == tab.name {
+        return std.f32.clamp(std.f32.round(tab.label_width) + 56.0, 82.0, 460.0)
+    }
+    let width = 49.0 + editor.display_width(tab.name, 4).to_f32() * 6.2
+    for ch in tab.name.chars() {
+        if (ch >= 65 && ch <= 90) || ch == 109 || ch == 119 { width += 2.8 }
+        if ch == 77 || ch == 87 { width += 2.5 }
+    }
+    std.f32.clamp(width, 82.0, 205.0)
+}
+
+fn Repository.tab_status(r: Repository, tab: Tab) -> str {
+    if tab.comparison is .Some(d) { return d.code.clone() }
+    if tab.merge.is_some() { return "!" }
+    if tab.path.is_empty() { return "" }
+    r.decoration(tab.path)
+}
+
+fn Workbench.tab_size_for(s: Workbench, i: u64) -> f32 {
+    let tab = s.tabs[i]
+    let extra = if s.repo.tab_status(tab).is_empty() { 0.0f32 }
+        else if tab.comparison.is_some() || tab.merge.is_some() || (tab.merge_open && tab.issues.is_empty()) { 10.0f32 } else { 21.0f32 }
+    tab_width(tab) + extra
+}
+
+// Use one layout for painting, hit testing and the insertion marker. A manual
+// scroll is temporary. Activating any editor reveals its tab again.
+fn Workbench.tab_slots(s: Workbench, l: Layout, other: bool = false) -> Vec<TabSlot> {
+    let list: Vec<TabSlot> = []
+    if !s.has_file() { return move list }
+    let r = if other { l.other } else { l.area }
+    let x = r.x + 1.0
+    let active = if other { s.split ?? return move list } else { s.active }
+    let limit = r.x + r.w - if (s.tabs[active].comparison.is_some() || s.tabs[active].merge.is_some() || s.tabs[active].has_conflicts()) && !other { 116.0f32 }
+        else if !other && (s.tabs[active].preferences.is_some() || s.tabs[active].search_page.is_some() || s.tabs[active].is_markdown() || s.tabs[active].is_svg() || s.tabs[active].markdown.is_some()) { 86.0f32 } else { 60.0f32 }
+    let group = s.group_members(s.right != other)
+    if group.is_empty() { return move list }
+    let first = for i in 0..group.len() { if group[i] == active { break i } } else { 0u64 }
+    let scroll = if other { s.other_start } else { s.tab_start }
+    if scroll is .Some(at) { first = std.num.min(at, group.len() - 1) }
+    else {
+        let used = s.tab_size_for(group[first])
+        while first > 0 && used + s.tab_size_for(group[first - 1]) <= limit - x {
+            first -= 1
+            used += s.tab_size_for(group[first])
+        }
+    }
+    for j in first..group.len() {
+        let i = group[j]
+        let w = std.f32.min(s.tab_size_for(i), limit - x)
+        if w < 60.0 { break }
+        list.push(TabSlot { index: i, bounds: rect(x, r.y + 1.0, w, TABS) })
+        x += w
+    }
+    move list
+}
+
+fn Workbench.scroll_tabs(mut s: Workbench, l: Layout, forward: bool, other: bool = false) {
+    let slots = s.tab_slots(l, other)
+    if slots.is_empty() { return }
+    let group = s.group_members(s.right != other)
+    let first = for j in 0..group.len() { if group[j] == slots[0].index { break j } } else { return }
+    let last = slots[slots.len() - 1]
+    let next = first
+    if !forward && first > 0 { next -= 1 }
+    if forward && first + 1 < group.len() &&
+        (first + slots.len() < group.len() || last.bounds.w < s.tab_size_for(last.index)) { next += 1 }
+    if other { s.other_start = .Some(next) } else { s.tab_start = .Some(next) }
+}
+
+fn Workbench.pinned_count(s: Workbench) -> u64 {
+    let i: u64 = 0
+    while i < s.tabs.len() && s.tabs[i].pinned { i += 1 }
+    i
+}
+
+fn moved_index(index: u64, from: u64, to: u64) -> u64 {
+    if index == from { return to }
+    if index > from && index <= to { return index - 1 }
+    if index < from && index >= to { return index + 1 }
+    index
+}
+
+fn Workbench.move_tab(mut s: Workbench, from: u64, to: u64) {
+    if from >= s.tabs.len() || to >= s.tabs.len() || from == to { return }
+    let i = from
+    while i != to {
+        let next = if i < to { i + 1 } else { i - 1 }
+        s.tabs.swap(i, next)
+        i = next
+    }
+    s.active = moved_index(s.active, from, to)
+    if s.split is .Some(other) { s.split = .Some(moved_index(other, from, to)) }
+    s.tab_start = .None
+    s.tabs[to].preview = false
+    s.profile_dirty = true
+}
+
+fn Workbench.pin(mut s: Workbench, index: u64) {
+    if index >= s.tabs.len() { return }
+    let count = s.pinned_count()
+    let pinned = s.tabs[index].pinned
+    s.tabs[index].pinned = !pinned
+    s.tabs[index].preview = false
+    s.move_tab(index, if pinned { count - 1 } else { count })
+    s.profile_dirty = true
+}
+
+fn Workbench.drop_slot(s: Workbench, l: Layout, from: u64) -> Option<TabSlot> {
+    if from >= s.tabs.len() || !inside(l.area, s.mouse_x, s.mouse_y) || s.mouse_y > l.area.y + TABS { return .None }
+    let slots = s.tab_slots(l)
+    if slots.is_empty() { return .None }
+    let pinned = s.pinned_count()
+    let before = if s.tabs[from].pinned { 0u64 } else { pinned }
+    let after = if s.tabs[from].pinned { pinned } else { s.tabs.len() }
+    let slot = slots[slots.len() - 1]
+    for entry in slots {
+        slot = entry
+        if entry.index >= after || (entry.index >= before && s.mouse_x < entry.bounds.x + entry.bounds.w * 0.5) { break }
+        slot.index += 1
+        slot.bounds.x += entry.bounds.w
+    }
+    if slot.index < before || slot.index > after { return .None }
+    .Some(slot)
+}
+
+fn Workbench.dragging_tab(s: Workbench) -> bool {
+    s.drag is .Tab(_) && (std.f32.abs(s.mouse_x - s.anchor_x) >= 5.0 || std.f32.abs(s.mouse_y - s.anchor_y) >= 5.0)
+}
+
+fn Workbench.drop_tab(mut s: Workbench, from: u64) {
+    if !s.dragging_tab() || from >= s.tabs.len() { return }
+    let l = s.dimensions()
+    if s.drop_slot(l, from) is .Some(slot) {
+        s.move_tab(from, if slot.index > from { slot.index - 1 } else { slot.index })
+    } else if s.can_drop_group(l) {
+        let right = if s.split.is_some() { !s.right } else { s.mouse_x >= l.full.x + l.full.w / 2.0 }
+        if s.split.is_none() {
+            let other = if s.drag_start != from && s.drag_start < s.tabs.len() { s.drag_start }
+                else if from > 0 { from - 1 } else { std.num.min(1u64, s.tabs.len() - 1) }
+            s.create_group(other, right)
+            s.reveal()
+        } else { s.transfer_editor(right) }
+    }
+}
+
+fn Workbench.can_drop_group(s: Workbench, l: Layout) -> bool {
+    if s.in_diff() || s.welcome || l.full.w < 390.0 { return false }
+    if s.split.is_some() { return inside(l.other, s.mouse_x, s.mouse_y) }
+    inside(l.full, s.mouse_x, s.mouse_y) && s.mouse_y >= l.full.y + TABS
+}
+
+fn draw_tab_drag(s: Workbench, l: Layout, mut p: Surface) {
+    let .Tab(from) = s.drag else { return }
+    if !s.dragging_tab() || from >= s.tabs.len() { return }
+    let t = p.t
+    p.next()
+    if s.drop_slot(l, from) is .Some(slot) {
+        p.box(rect(slot.bounds.x - 1.0, slot.bounds.y, 2.0, TABS), t.link)
+    } else if s.can_drop_group(l) {
+        let half = if s.split.is_some() { l.other.w } else { l.full.w / 2.0 }
+        let x = if s.split.is_some() { l.other.x } else if s.mouse_x < l.full.x + half { l.full.x } else { l.full.x + half }
+        let y = l.full.y + TABS
+        let h = l.full.h - TABS
+        p.box(rect(x, y, half, 2.0), t.focus)
+        p.box(rect(x, y + h - 2.0, half, 2.0), t.focus)
+        p.box(rect(x, y, 2.0, h), t.focus)
+        p.box(rect(x + half - 2.0, y, 2.0, h), t.focus)
+    }
+    let tab = s.tabs[from]
+    let w = tab_width(tab)
+    let x = std.f32.min(l.w - w, s.mouse_x + 8.0)
+    let y = std.f32.min(l.h - TABS, s.mouse_y + 12.0)
+    p.box(rect(x, y, w, TABS), t.popup, 5.0, t.key)
+    p.file(x + 7.0, y, TABS, tab.name)
+    p.text(rect(x + 28.0, y, w - 33.0, TABS), tab.name, t.active)
+}
+
+test "pinned and dragged tabs preserve focus, independent split editors and dirty buffers" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1440.0 }
+        assert tab_width(Tab.fresh("README.md", "")) >= 120.0
+        for name in ["alpha", "beta", "gamma", "delta"] { s.new_file(); s.on_text(name) }
+        s.command(.Split)
+        s.command(.FirstGroup)
+        s.command(.Tab(1))
+        s.command(.Pin)
+        assert s.pinned_count() == 1 && s.active == 0 && s.tabs[0].model.buffer.text() == "beta"
+        assert s.split == .Some(3)
+        s.on_key(.PageDown, ui.Mods { cmd: true, shift: true })
+        assert s.active == 0 && s.tabs[0].pinned
+        let l = s.dimensions()
+        let slots = s.tab_slots(l)
+        assert slots.len() == 4
+        let x = slots[3].bounds.x + 8.0
+        let y = l.area.y + 10.0
+        s.pointer(.Tab(3), x, y, 1, ui.Mods {}, .Left)
+        handle(mut s, .Move { x: slots[0].bounds.x + 4.0, y, action: .Tab(0) })
+        handle(mut s, .Up)
+        assert s.split == .Some(1) && s.active == 1
+        assert s.tabs[1].model.buffer.text() == "delta" && s.tabs[1].model.dirty()
+        s.command(.Unpin(0))
+        s.on_key(.PageUp, ui.Mods { cmd: true, shift: true })
+        assert s.active == 0 && s.split == .Some(0)
+        s.command(.HideSplit)
+        s.pointer(.Tab(2), x, y, 1, ui.Mods {}, .Left)
+        handle(mut s, .Move { x: l.full.x + l.full.w - 8.0, y: y + 100.0, action: .Edit })
+        handle(mut s, .Up)
+        assert s.split == .Some(0) && s.right && s.active == 2
+        s.other_group()
+        assert s.tabs[s.active].model.buffer.text() == "delta" && !s.right
+        s.width = 650.0
+        let narrow = s.dimensions()
+        s.scroll_tabs(narrow, true)
+        assert s.tab_slots(narrow)[0].index == 1
+        s.activate(0)
+        assert s.tab_slots(narrow)[0].index == 0
+    }
+}
+
+fn draw_group_tabs(s: Workbench, l: Layout, other: bool, mut p: Surface) {
+    let t = p.t
+    let r = if other { l.other } else { l.area }
+    let selected = if other { s.split ?? return } else { s.active }
+    let slots = s.tab_slots(l, other)
+    for k in 0..slots.len() {
+        let i = slots[k].index
+        let tab = s.tabs[i]
+        let active = selected == i
+        let at = slots[k].bounds
+        let w = at.w
+        let x = at.x
+        let choose = if other { Action.OtherTab(i) } else { Action.Tab(i) }
+        let close = if other { Action.OtherClose(i) } else { Action.CloseTab(i) }
+        let unpin = if other { Action.OtherUnpin(i) } else { Action.Unpin(i) }
+        let hot = s.hover == choose || s.hover == close || s.hover == unpin
+        if active || hot {
+            let bg = if active { t.editor } else { t.hover }
+            p.box(at, bg, 6.0)
+            p.box(rect(x, r.y + TABS - 6.0, w, 7.0), bg)
+        }
+        p.target(at, choose)
+        if tab.lang == "welcome" { p.icon(rect(x + 6.0, r.y, 18.0, TABS), "flame", 0xf36a78) }
+        else if tab.preferences is .Some(page) {
+            p.icon(rect(x + 6.0, r.y, 18.0, TABS), if page.mode == .Keybindings { "keyboard" } else { "settings" }, t.text)
+        }
+        else if tab.extension.is_some() { p.icon(rect(x + 6.0, r.y, 18.0, TABS), "extensions", t.text, 14.0) }
+        else if tab.search_page.is_some() { p.icon(rect(x + 6.0, r.y, 18.0, TABS), "search", t.text) }
+        else if tab.markdown.is_some() { p.icon(rect(x + 6.0, r.y, 18.0, TABS), "preview", t.text) }
+        else if tab.comparison is .Some(d) { p.file(x + 7.0, r.y, TABS, d.lang) }
+        else { p.file(x + 7.0, r.y, TABS, tab.name, language_id(tab.language_file())) }
+        let status = s.repo.tab_status(tab)
+        let ink = if tab.external { t.error } else if !status.is_empty() { git_label(t, status) }
+            else if active { if other { t.text } else { t.active } } else { t.secondary }
+        let extra = if status.is_empty() { 0.0f32 } else if status == "!" && (tab.merge.is_some() || tab.issues.is_empty()) { 8.0f32 } else { 18.0f32 }
+        p.text(rect(x + 28.0, r.y, w - 50.0 - extra, TABS), tab.name, ink)
+        if status == "!" { p.text(rect(x + w - 50.0, r.y, 27.0, TABS), s.conflict_label(tab.path), ink, 11.0, ui.FACE_SEMIBOLD, .Right) }
+        else if !status.is_empty() { p.text(rect(x + w - 43.0, r.y, 19.0, TABS), status, source_color(t, status), 11.0, ui.FACE_SEMIBOLD, .Center) }
+        let dirty = tab.model.dirty() || (active && !other && tab.comparison.is_some() && s.live_index() is .Some(j) && s.tabs[j].model.dirty())
+        let button = rect(x + w - 24.0, r.y + 6.0, 20.0, 21.0)
+        if tab.pinned {
+            p.button(button, if dirty { "pinned-dirty" } else { "pinned" }, unpin)
+            if k + 1 < slots.len() && !s.tabs[slots[k + 1].index].pinned { p.box(rect(x + w - 1.0, r.y + 5.0, 1.0, TABS - 10.0), t.key) }
+        } else if active || dirty || hot {
+            let icon = if dirty && s.hover != close { "circle-filled" } else { "close" }
+            p.button(button, icon, close)
+        }
+    }
+}

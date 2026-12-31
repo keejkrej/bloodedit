@@ -1,0 +1,85 @@
+namespace bloodedit
+
+test "Local completions resolve an imported alias through a readonly collection and prefer an unsaved type" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-members")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let doc = join(home, "index.ts")
+        let schema = join(home, "shapes.ts")
+        let source = "import type { Row as Item } from './shapes.js';\nfunction show(values: readonly Item[]) {\n  for (const value of values) {\n    value.\n  }\n}"
+        std.sys.Fs.write(doc, std.bytes.of_str(source))?
+        std.sys.Fs.write(schema, std.bytes.of_str("export type Row = {\n  title?: string;\n  active: boolean;\n  id: number;\n};"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(doc)
+        s.tabs[0].model.goto(editor.Position { line: 4, column: 11 })
+        s.on_key(.Space, ui.Mods { cmd: true })
+        assert s.assist.items.len() == 3 && s.assist.items[0].label == "active"
+        assert s.assist.items[2].detail == "(property) title?: string"
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Tab, ui.Mods {})
+        assert s.tabs[0].model.buffer.line(4) == "    value.id"
+        s.command(.ShowHover)
+        assert s.assist.tip == "(property) id: number"
+        s.command(.GoDefinition)
+        assert same_path(s.tabs[s.active].path, schema)
+        assert s.tabs[s.active].model.position() == editor.Position { line: 4, column: 3 }
+        s.tabs[1].model.select_all()
+        s.on_text("export interface Row { label: string; selected: boolean; run(x: number): void; }")
+        s.activate(0)
+        s.tabs[0].model.goto(editor.Position { line: 4, column: 11 })
+        s.command(.Suggest)
+        assert s.assist.items.len() == 3 && s.assist.items[0].label == "label"
+        assert s.assist.items[1].detail == "(method) run(x: number): void"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.buffer.line(4) == "    value.label"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.line(4) == "    value.id"
+        assert s.tabs[1].model.dirty()
+    }
+}
+
+test "TypeScript hover, interface keywords and filtering on member access need no server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.on_text("interface Foo {\n    id: string;\n    visible: boolean;\n}\nconst groups = new Map<string, Foo[]>();\nconst data: Foo = example;\n// data.\ndata")
+        s.on_text(".")
+        assert s.assist.items.len() == 2 && s.assist.items[0].label == "id"
+        s.on_text("v")
+        assert s.assist.items.len() == 1 && s.assist.items[0].label == "visible"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.buffer.line(8) == "data.visible"
+        s.tabs[0].model.goto(editor.Position { line: 5, column: 10 })
+        s.command(.ShowHover)
+        assert s.assist.tip == "const groups: Map<string, Foo[]>"
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 5 })
+        s.command(.Suggest)
+        assert s.assist.items[0].label == "readonly"
+        s.tabs[0].model.goto(editor.Position { line: 7, column: 9 })
+        assert s.script_members(s.tabs[0].model.caret()).is_empty()
+        assert script_element("ReadonlyArray<Foo>") == "Foo"
+        assert script_element("Array<Foo>") == "Foo"
+    }
+}
+
+test "Refactor Preview close requests still prompt for earlier changes in a live window" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("const item = item")
+        s.command(.RenameSymbol)
+        s.on_text("entry")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.in_refactor()
+        handle(mut s, .RequestClose)
+        assert s.mode == .Unsaved && !s.quit && s.review.is_empty()
+        s.command(.Cancel)
+        assert !s.quit && s.tabs[0].model.buffer.text() == "const item = item"
+        s.render = true
+        s.mode = .Review
+        handle(mut s, .RequestClose)
+        assert s.quit
+    }
+}

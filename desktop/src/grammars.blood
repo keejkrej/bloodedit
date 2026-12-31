@@ -1,0 +1,74 @@
+namespace bloodedit
+
+struct GrammarSpec {
+    language: str
+    scope: str
+    file: str
+}
+
+fn Addons.read_grammars(mut a: Addons, mut entry: Extension, contributions: std.json.Value) needs { std.sys.Fs } {
+    let .Some(specs) = contributions.get_view("grammars") else { return }
+    if !specs.is_array() { return }
+    for i in 0..std.num.min(specs.len(), 128u64) {
+        let .Some(spec) = specs.at_view(i) else { continue }
+        let scope = string_field(spec, "scopeName")
+        let language = string_field(spec, "language")
+        if scope.is_empty() || scope.len() > 256 || language.len() > 80 { continue }
+        let file = contribution_path(entry.root, entry.root, string_field(spec, "path")) ?? continue
+        if !file.ends_with(".json") || a.grammars.len() >= 512 { continue }
+        entry.grammars += 1
+        if !entry.disabled { a.grammars.push(GrammarSpec { language: move language, scope: move scope, file: move file }) }
+    }
+}
+
+fn Addons.for_language(a: Addons, language: str) -> Option<u64> {
+    if language.is_empty() || language == "plaintext" || language == "markdown" { return .None }
+    for i in 0..a.grammars.len() {
+        let spec = a.grammars[i]
+        if spec.language != language || spec.scope.ends_with(".embedded.macro") { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+fn grammar_includes(value: std.json.Value, mut requested: Vec<str>, depth: u64) {
+    if depth > 80 || requested.len() >= 128 { return }
+    if value is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if keys.get(j) == "include" {
+                let .Some(include) = values.get(j).as_str_view() else { continue }
+                if include.starts_with("#") || include.starts_with("$") { continue }
+                let end = include.find("#") ?? include.len()
+                let name = include[0..end]
+                if name.len() <= 256 && !requested.contains(name) { requested.push(name.clone()) }
+            } else { grammar_includes(values.get(j), mut requested, depth + 1) }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { grammar_includes(items.get(i), mut requested, depth + 1) }
+    }
+}
+
+// Loading is lazy and bounded. A file's grammar can include another scope
+// (e.g. JavaScript in HTML), never a path supplied by the file being edited.
+fn Addons.compile_grammar(a: Addons, id: u64) -> Option<textmate.Tokenizer> needs { std.sys.Fs } {
+    let docs: Vec<std.json.Value> = []
+    let requested: Vec<str> = [a.grammars[id].scope.clone()]
+    let i: u64 = 0
+    let bytes: u64 = 4194304
+    while i < requested.len() && docs.len() < 24 && bytes > 0 {
+        let n = if i == 0 { id } else {
+            for j in 0..a.grammars.len() {
+                if a.grammars[j].scope == requested[i] { break j }
+            } else { a.grammars.len() }
+        }
+        i += 1
+        if n == a.grammars.len() { continue }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(a.grammars[n].file, std.num.min(1048576u64, bytes)) ?? continue
+        bytes -= raw.len()
+        let doc = std.json.Value.parse_bytes(raw.view_of()) ?? continue
+        if string_field(doc, "scopeName") != a.grammars[n].scope { continue }
+        grammar_includes(doc, mut requested, 0)
+        docs.push(move doc)
+    }
+    textmate.Tokenizer.new(docs)
+}

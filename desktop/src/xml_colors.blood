@@ -1,0 +1,111 @@
+namespace bloodedit
+
+// Tokenize incomplete markup as the user types. Unclosed quotes, comments
+// and CDATA sections carry to the next visible line.
+struct XmlTokens {
+    tag: bool = false
+    name: bool = false
+    quote: u8 = 0
+    until: str = ""
+    cdata: bool = false
+}
+
+fn xml_source(name: str) -> bool {
+    match ext(name) { "xml" | "xsl" | "svg" | "html" | "htm" | "xhtml" => true, _ => false }
+}
+
+priv fn xml_token(mut spans: Vec<syntax.Span>, lo: u64, hi: u64, tone: syntax.Tone) {
+    if hi > lo { spans.push(syntax.Span { start: lo, end: hi, tone }) }
+}
+
+priv fn xml_space(c: u8) -> bool { c == 32 || c == 9 || c == 13 }
+
+fn XmlTokens.line(mut state: XmlTokens, text: str, mut spans: Vec<syntax.Span>) {
+    let i = 0u64
+    while i < text.len() {
+        let start = i
+        let c = text.byte(i)
+        if !state.until.is_empty() {
+            let tone: syntax.Tone = if state.cdata { .Plain } else { .Comment }
+            if (try text[i..].find(state.until)).ok() is .Some(end) {
+                i += end + state.until.len()
+                state.until = ""
+            } else { i = text.len() }
+            xml_token(mut spans, start, i, tone)
+        } else if state.quote != 0 || state.tag && (c == 34 || c == 39) {
+            if state.quote == 0 { state.quote = c; i += 1 }
+            while i < text.len() && text.byte(i) != state.quote { i += 1 }
+            if i < text.len() { state.quote = 0; i += 1 }
+            let url = start + if c == 34 || c == 39 { 1u64 } else { 0u64 }
+            if text[url..i].starts_with("https://") || text[url..i].starts_with("http://") {
+                let end = if state.quote == 0 { i - 1 } else { i }
+                xml_token(mut spans, start, url, .StringLit)
+                xml_token(mut spans, url, end, .Info)
+                xml_token(mut spans, end, i, .StringLit)
+            } else { xml_token(mut spans, start, i, .StringLit) }
+        } else if xml_space(c) {
+            while i < text.len() && xml_space(text.byte(i)) { i += 1 }
+            xml_token(mut spans, start, i, .Space)
+        } else if c == 60 {
+            if text[i..].starts_with("<!--") { state.until = "-->"; state.cdata = false; continue }
+            if text[i..].starts_with("<![CDATA[") { state.until = "]]>"; state.cdata = true; continue }
+            state.tag = true
+            state.name = true
+            i += 1
+            if i < text.len() && (text.byte(i) == 47 || text.byte(i) == 33 || text.byte(i) == 63) { i += 1 }
+            xml_token(mut spans, start, i, .Punctuation)
+        } else if state.tag && (c == 62 || ((c == 47 || c == 63) && i + 1 < text.len() && text.byte(i + 1) == 62)) {
+            state.tag = false
+            state.name = false
+            i += if c == 62 { 1u64 } else { 2u64 }
+            xml_token(mut spans, start, i, .Punctuation)
+        } else if state.tag && c == 61 {
+            i += 1
+            xml_token(mut spans, start, i, .Operator)
+        } else {
+            i += 1
+            while i < text.len() {
+                let b = text.byte(i)
+                if xml_space(b) || b == 60 || (state.tag && (b == 62 || b == 34 || b == 39 || b == 61 || b == 47 || b == 63)) { break }
+                i += 1
+            }
+            xml_token(mut spans, start, i, if !state.tag { .Plain } else if state.name { .Type } else { .Property })
+            state.name = false
+        }
+    }
+}
+
+fn xml_colors(spans: [syntax.Span], t: Theme, mut runs: Vec<InkSpan>) {
+    runs.clear()
+    for span in spans {
+        let ink = match span.tone {
+            .Punctuation => if t.tokens.op != UNSET_RGB { t.tokens.op } else { 0x808080u32 }
+            .Type => if t.tokens.type_name != UNSET_RGB { t.tokens.type_name } else if t.light { 0x800000u32 } else { 0x7ee787u32 }
+            .Property => if t.tokens.property != UNSET_RGB { t.tokens.property } else if t.light { 0xff0000u32 } else { 0x9cdcfeu32 }
+            .StringLit | .Info => tone(t, .StringLit)
+            .Comment => tone(t, .Comment)
+            _ => t.code
+        }
+        runs.push(InkSpan { lo: span.start, hi: span.end, ink, kind: span.tone, underline: span.tone == .Info })
+    }
+}
+
+test "markup coloring preserves UTF-8 boundaries and spans across attributes and comments" {
+    let xml = XmlTokens {}
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    for line in ["<svg xmlns=\"https://example.invalid\">", "<!-- name", "😀 --> <g", " data-id='ñ'", " fill=\"#f80\"/>", "</svg>"] {
+        spans.clear()
+        xml.line(line, mut spans)
+        xml_colors(spans, Theme {}, mut runs)
+        let at = 0u64
+        for run in runs {
+            assert run.lo == at && run.hi > at && line.is_char_boundary(run.hi)
+            at = run.hi
+        }
+        assert at == line.len()
+        if line.starts_with("<svg") { assert runs[1].ink == 0x7ee787 && runs[3].ink == 0x9cdcfe && runs[6].underline }
+        if line.starts_with("😀") { assert runs[0].kind == .Comment }
+    }
+    assert xml.quote == 0 && !xml.tag && xml.until.is_empty()
+}

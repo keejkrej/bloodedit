@@ -1,0 +1,89 @@
+namespace bloodedit
+
+test "expand and shrink selection retrace camelCase, argument lists and nested calls" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.tabs.push(Tab.fresh("main.ts", ""))
+        s.activate(0)
+        s.on_text("  print(wrap(getValue, x));\nnext")
+        s.tabs[0].model.goto(editor.Position { column: 18 })
+        let start = s.tabs[0].model.primary()
+        let alt = ui.Mods { opt: true, shift: true }
+        for word in ["Value", "getValue", "getValue, x", "(getValue, x)", "wrap(getValue, x)"] {
+            s.on_key(.Right, alt)
+            assert s.tabs[0].model.selected() == word
+        }
+        for _ in 0..5u64 { s.on_key(.Left, alt) }
+        assert s.tabs[0].model.primary() == start
+        s.on_key(.Right, alt)
+        s.tabs[0].model.select(editor.Selection.at(3))
+        s.on_key(.Left, alt)
+        assert s.tabs[0].model.primary() == editor.Selection.at(3)
+    }
+}
+
+test "column drag, line end cursors, commenting chords, skipping and editing read-only tabs" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1200.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("main.ts", ""))
+        s.activate(0)
+        s.on_text("foo 1\nfoo 2\nfoo 3")
+        let l = s.dimensions()
+        let alt = ui.Mods { opt: true, shift: true }
+        let ctrl = ui.Mods { cmd: true }
+        s.tabs[0].model.select(editor.Selection.at(0))
+        s.pointer(.Edit, l.content.x + 3.0 * l.cell, l.content.y + 2.0, 1, alt, .Left)
+        s.drag_to(l.content.x + 3.0 * l.cell, l.content.y + l.line_h * 2.5)
+        assert s.drag == .ColumnDrag && s.tabs[0].model.selections.len() == 3
+        s.drag = .None
+        s.on_text("let")
+        assert s.tabs[0].model.buffer.text() == "let 1\nlet 2\nlet 3"
+        s.command(.SelectAll)
+        s.on_key(.Char { ch: 105 }, alt)
+        assert s.tabs[0].model.selections.len() == 3 && s.tabs[0].model.caret() == 5
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 99 }, ctrl)
+        assert s.tabs[0].model.buffer.text() == "// let 1\n// let 2\n// let 3"
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 117 }, ctrl)
+        assert s.tabs[0].model.buffer.text() == "let 1\nlet 2\nlet 3"
+        s.tabs[0].model.select(editor.Selection.at(0))
+        s.on_key(.Char { ch: 100 }, ctrl)
+        s.on_key(.Char { ch: 100 }, ctrl)
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 100 }, ctrl)
+        assert s.tabs[0].model.selections.len() == 2 && s.tabs[0].model.selections[1].lo() == 12
+        s.tabs[0].readonly = true
+        s.command(.CursorsBottom)
+        s.command(.AddComment)
+        assert s.tabs[0].model.selections.len() == 3 && s.tabs[0].model.buffer.text() == "let 1\nlet 2\nlet 3"
+    }
+}
+
+test "selection menu remaps the cursor modifier and column mode extends with Shift" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("alpha\nbravo\ncider")
+        s.tabs[0].model.select(editor.Selection.at(1))
+        s.command(.Menu(2))
+        assert s.choices.len() == 16 && s.choices[14].title.contains("Ctrl+Click")
+        s.accept(14)
+        assert s.prefs.editor.ctrl_cursors && s.mode == .Normal
+        let l = s.dimensions()
+        let x = l.content.x + 3.0 * l.cell
+        let y = l.content.y + l.line_h * 1.5
+        s.pointer(.Edit, x, y, 1, ui.Mods { cmd: true }, .Left)
+        assert s.tabs[0].model.selections.len() == 2
+        s.pointer(.Edit, x, y, 1, ui.Mods { cmd: true }, .Left)
+        assert s.tabs[0].model.selections.len() == 1
+        s.command(.ToggleColumn)
+        let shift = ui.Mods { shift: true }
+        s.on_key(.Down, shift)
+        s.on_key(.Down, shift)
+        s.on_key(.Right, shift)
+        assert s.tabs[0].model.selections.len() == 3 && s.tabs[0].model.selected() == "l"
+        s.command(.Duplicate)
+        assert s.tabs[0].model.buffer.text() == "allpha\nbrravo\nciider"
+    }
+}

@@ -1,0 +1,101 @@
+namespace bloodedit
+
+// Only absolute paths selected in this profile can automatically start a
+// configured server. A project cannot opt itself in via workspace settings.
+struct LanguageServices {
+    loaded: bool = false
+    stamp: Option<FileMark> = .None
+    disabled: Vec<str> = []
+    configured: Set<str> = Set.new()
+    stopped: Set<str> = Set.new()
+    previous: str = ""
+    parked: Vec<LanguageClient> = []
+}
+
+fn Workbench.language_root(s: Workbench) -> str {
+    if !s.has_file() { return "" }
+    let file = s.tabs[s.active].path
+    if file.is_empty() { return "" }
+    if s.tree.in_workspace(file) { return s.tree.root_for(file) }
+    parent(file)
+}
+
+fn Workbench.retain_language(s: Workbench, c: LanguageClient) -> bool {
+    if s.restricted() || c.automatic && !s.language_allowed(c.root) { return false }
+    if !c.standalone { return s.tree.is_root(c.root) }
+    for tab in s.tabs { if !tab.path.is_empty() && same_path(parent(tab.path), c.root) { return true } }
+    false
+}
+
+fn Workbench.language_allowed(s: Workbench, root: str) -> bool {
+    if s.render || s.home.is_empty() || root.is_empty() || !s.tree.is_root(root) { return false }
+    !s.restricted() && !has_root(s.services.disabled.view_of(), root)
+}
+
+fn Workbench.load_services(mut s: Workbench, force: bool = false) -> bool needs { std.sys.Fs } {
+    let path = join(s.home, "language-servers.json")
+    let stamp: Option<FileMark> = if s.home.is_empty() || s.render { .None } else { file_stamp(path) }
+    if !force && s.services.loaded && s.services.stamp == stamp { return false }
+    s.services.loaded = true
+    s.services.stamp = stamp
+    s.services.previous = ""
+    s.services.disabled.clear()
+    s.services.configured = Set.new()
+    if stamp.is_none() { return true }
+    let cfg = read_config(path) ?? return true
+    let entries = field(cfg, "disabledFolders")
+    if !entries.is_null() && !entries.is_array() { return true }
+    for i in 0..std.num.min(entries.len(), 512u64) {
+        let .Some(child) = entries.at_view(i) else { continue }
+        let .Some(folder) = child.as_str() else { continue }
+        if !std.path.is_abs_in(std.path.host_flavor(), folder) || folder.contains("\x00") { continue }
+        s.services.disabled.push(clean(folder))
+    }
+    let fields = object_properties(cfg.encode()) ?? return true
+    for entry in fields.fields {
+        let id = entry.key
+        let .Some(spec) = cfg.get_view(id) else { continue }
+        let exe = string_field(spec, "command")
+        if std.path.is_abs_in(std.path.host_flavor(), exe) && !exe.contains("\x00") {
+            let _ = s.services.configured.insert(id.clone())
+        }
+    }
+    true
+}
+
+fn Workbench.language_permission(mut s: Workbench, enable: bool) needs { std.sys.Fs } {
+    let root = s.resource_root()
+    if s.render || root.is_empty() || !s.tree.is_root(root) { s.notice("Open a folder to change automatic startup."); return }
+    if enable && s.restricted() { s.manage_trust(); return }
+    if !s.ensure_home() { return }
+    let file = join(s.home, "language-servers.json")
+    for tab in s.tabs {
+        if same_path(file, tab.path) && (tab.model.dirty() || tab.external) { s.notice("Save your language server configuration first."); return }
+    }
+    let stamp = file_stamp(file)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? {
+        s.notice("Configure language servers in your profile first.")
+        return
+    }
+    let before = bytes.to_str() ?? return
+    let cfg = jsonc(before) ?? { s.notice("Repair language-servers.json before changing automatic startup."); return }
+    let locations = field(cfg, "disabledFolders")
+    let folders: Vec<str> = []
+    if !locations.is_null() {
+        if !locations.is_array() || locations.len() > 512 { s.notice("Expected a list in disabledFolders."); return }
+        for i in 0..locations.len() {
+            let .Some(value) = locations.at_view(i) else { return }
+            let folder = value.as_str() ?? { s.notice("Expected absolute paths in disabledFolders."); return }
+            if !same_path(folder, root) { folders.push(move folder) }
+        }
+    }
+    if !enable {
+        if folders.len() >= 512 { s.notice("The language service folder list is full."); return }
+        folders.push(root.clone())
+    }
+    let next = update_settings(before, ["disabledFolders"], std.json.encode(folders)) ?? return
+    if !save_settings_file(file, stamp, before, next, true) { s.notice("Cannot update the language server profile. Check for changes on disk."); return }
+    let _ = s.load_services(true)
+    if enable { s.services.stopped = Set.new() }
+    s.notice(if enable { "Language servers will start automatically in $root." } else { "Automatic language server startup disabled in $root." })
+}

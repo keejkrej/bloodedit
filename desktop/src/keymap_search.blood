@@ -1,0 +1,84 @@
+namespace bloodedit
+
+fn binding_title(a: Choice, b: Choice) -> Ordering {
+    if a.title == b.title && a.path == b.path { return b.ordinal.cmp(a.ordinal) }
+    if a.shortcut.is_empty() == b.shortcut.is_empty() { return command_order(a, b) }
+    if a.shortcut.is_empty() { .Greater } else { .Less }
+}
+
+fn binding_order(a: Choice, b: Choice) -> Ordering {
+    if a.ordinal == b.ordinal { return command_order(a, b) }
+    b.ordinal.cmp(a.ordinal)
+}
+
+fn Workbench.capture_stroke(mut s: Workbench, sequence: str) {
+    if sequence.is_empty() { return }
+    if s.keymap.pending.contains(" ") { s.keymap.pending = "" }
+    if s.keymap.pending.is_empty() { s.keymap.pending = sequence.clone() }
+    else { s.keymap.pending.push(" $sequence") }
+    s.prompt = editor.Model.new("\"${s.keymap.pending}\"")
+    s.prompt.navigate(.Bottom, false)
+    s.filter_choices(true)
+}
+
+struct BindingFilter {
+    source: str = ""
+    command: str = ""
+    condition: str = ""
+    keys: str = ""
+    rest: str = ""
+    exact: bool = false
+}
+
+fn BindingFilter.parse(query: str) -> BindingFilter {
+    let q = BindingFilter {}
+    let raw = std.text.lower(query)
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 32 { i += 1; continue }
+        let start = i
+        if raw.byte(i) == 64 {
+            while i < raw.len() && raw.byte(i) != 32 && raw.byte(i) != 58 { i += 1 }
+            if i < raw.len() && raw.byte(i) == 58 { i += 1 }
+        }
+        let prefix = raw[start..i]
+        while i < raw.len() && raw.byte(i) == 32 { i += 1 }
+        let quoted = i < raw.len() && raw.byte(i) == 34
+        if quoted { i += 1 }
+        let begin = i
+        let end: u8 = if quoted { 34 } else { 32 }
+        while i < raw.len() && raw.byte(i) != end { i += 1 }
+        let value = raw[begin..i]
+        if i < raw.len() { i += 1 }
+        match prefix {
+            "@source:" => q.source = if value == "default" { "system" } else { value.clone() }
+            "@command:" => q.command = value.clone()
+            "@when:" => q.condition = value.clone()
+            "@keybinding:" => { q.keys = normalize_keys(value); q.exact = true }
+            _ => {
+                if quoted && prefix.is_empty() { q.keys = normalize_keys(value); q.exact = true }
+                else {
+                    if !q.rest.is_empty() { q.rest.push(" ") }
+                    q.rest.push(prefix)
+                    q.rest.push(value)
+                }
+            }
+        }
+    }
+    move q
+}
+
+fn filter_bindings(mut all: Vec<Choice>, mut term: str) {
+    if !term.contains("@") && !term.contains("\"") { return }
+    let q = BindingFilter.parse(term)
+    let matches: Vec<Choice> = []
+    for c in all {
+        if !q.command.is_empty() && std.text.lower(c.path) != q.command { continue }
+        if !q.source.is_empty() && std.text.lower(c.group) != q.source { continue }
+        if !q.condition.is_empty() && !std.text.lower(c.detail).contains(q.condition) { continue }
+        if q.exact && (q.keys.is_empty() || normalize_keys(c.shortcut) != q.keys) { continue }
+        matches.push(c.clone())
+    }
+    term = q.rest.clone()
+    all = move matches
+}

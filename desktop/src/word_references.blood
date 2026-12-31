@@ -1,0 +1,65 @@
+namespace bloodedit
+
+// The Blood SDK exposes definitions and symbols but no reference provider.
+// Reuse the background workspace search without replacing an open Search
+// view or presenting textual matches as semantic references.
+struct WordReferences {
+    active: bool = false
+    origin: str = ""
+    project: str = ""
+    version: u64 = 0
+    at: u64 = 0
+    search: Workspace = Workspace {}
+}
+
+fn Workbench.word_references(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    if language_id(tab.language_file()) != "blood" || !s.tree.in_workspace(tab.path) {
+        s.references_in_file()
+        return
+    }
+    let at = tab.model.caret()
+    let term = tab.word(at)
+    if term.is_empty() { s.notice("Place the cursor on an identifier to find references."); return }
+    let opts = editor.FindOptions { sensitive: true, word: true }
+    let query = editor.Query.compile(term, opts)
+    if query.is_none() { s.references_in_file(); return }
+    let job = WordReferences {
+        active: true, origin: tab.path.clone(), project: s.tree.identity(), version: tab.model.version, at,
+        search: Workspace { needle: move term, opts, query: move query, include_globs: search_patterns("*.blood") }
+    }
+    job.search.index_files(s.tree)
+    s.cancel()
+    s.word_refs = move job
+}
+
+fn Workbench.reference_origin(s: Workbench) -> bool {
+    if !s.has_file() || s.mode != .Normal || !s.word_refs.active { return false }
+    let tab = s.tabs[s.active]
+    tab.path == s.word_refs.origin && s.tree.identity() == s.word_refs.project &&
+        tab.model.version == s.word_refs.version && tab.model.caret() == s.word_refs.at
+}
+
+fn Workbench.advance_references(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.reference_origin() { s.word_refs = WordReferences {}; return }
+    if s.word_refs.search.walker.is_some() { s.word_refs.search.walk_batch(s.tree) }
+    if !s.io.active { let _ = s.word_refs.search.search_batch(s.tree, s.tabs) }
+    if s.word_refs.search.scanning() { return }
+    let job = std.mem.replace(mut s.word_refs, WordReferences {})
+    // Keep an explicitly opened but ignored file visible in its own results.
+    if job.search.results.len() < RESULT_LIMIT {
+        let found = false
+        for match_item in job.search.results {
+            if same_path(match_item.path, job.origin) { found = true; break }
+        }
+        if !found && job.search.query is .Some(query) {
+            let buffer = s.tabs[s.active].model.buffer.text()
+            job.search.match_file(query, job.origin, s.tree.relative(job.origin), buffer)
+        }
+    }
+    if job.search.results.is_empty() { s.notice("No text matches found for ${job.search.needle}."); return }
+    let limited = job.search.limited || job.search.results.len() >= RESULT_LIMIT || job.search.skipped > 0
+    let entries = std.mem.replace(mut job.search.results, [])
+    s.begin_peek(move entries, if limited { "Text Matches (partial)" } else { "Text Matches" })
+}

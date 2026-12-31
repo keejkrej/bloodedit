@@ -1,0 +1,318 @@
+namespace bloodedit
+
+// Text-only workspace edits are staged in memory. Validate every target
+// against the snapshot used for preview before changing any open editor.
+struct Revision {
+    path: str
+    before: str
+    edits: Vec<editor.Edit>
+    example: str = ""
+    include: bool = true
+    open_only: bool = false
+    create: bool = false
+    document: u64 = 0
+    display: str = ""
+    omitted: Set<u64> = Set.new()
+}
+
+fn Workbench.edit_source(s: Workbench, path: str, open_only: bool = false) -> Option<Tab> needs { std.sys.Fs } {
+    let real = absolute(path)
+    if !same_path(path, real) || (!open_only && !s.tree.in_workspace(real)) { return .None }
+    for tab in s.tabs {
+        if same_path(tab.path, path) {
+            if tab.readonly || tab.model.buffer.len() > SEARCH_BYTES { return .None }
+            return .Some(tab.clone())
+        }
+    }
+    if open_only { return .None }
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if st.len > SEARCH_BYTES { return .None }
+    let tab = Tab.load(path) ?? return .None
+    s.prepare_file(mut tab)
+    .Some(move tab)
+}
+
+fn revision(tab: Tab, move edits: Vec<editor.Edit>) -> Revision {
+    let first = edits[0]
+    let old = tab.model.buffer.slice(first.lo, first.hi)
+    let preview = "${limited(single_line(old), 32)} → ${limited(single_line(first.text), 32)}"
+    Revision { path: tab.path.clone(), before: tab.model.buffer.text(), edits: move edits, example: move preview }
+}
+
+// A server can propose text for a new file under an existing workspace
+// directory. Keep it as a new, unsaved editor and recheck absence on Apply.
+fn Workbench.new_edit_source(s: Workbench, path: str) -> Option<Tab> needs { std.sys.Fs } {
+    if !valid_name(base(path)) || !s.tree.in_workspace(path) || !same_path(absolute(path), path) ||
+        !workspace_dir(parent(path), s.tree.root_for(path)) || (std.sys.Fs.exists(path) ?? true) { return .None }
+    for tab in s.tabs { if same_path(tab.path, path) { return .None } }
+    let tab = Tab.fresh(base(path), path)
+    s.prepare_file(mut tab)
+    .Some(move tab)
+}
+
+@derive(Copy, Eq)
+enum EditDestination { Existing, AllowNew, New }
+
+fn Workbench.add_rename(mut s: Workbench, uri: str, list: std.json.Value, version: Option<u64>, dest: EditDestination) -> bool needs { std.sys.Fs } {
+    let path = uri_file(uri) ?? return false
+    s.propose_edits(path, list, version, dest, false)
+}
+
+fn Workbench.propose_edits(mut s: Workbench, path: str, list: std.json.Value, version: Option<u64>,
+    dest: EditDestination, typescript: bool) -> bool needs { std.sys.Fs } {
+    if s.review.len() >= 128 { return false }
+    let size: u64 = 0
+    for target in s.review {
+        if same_path(target.path, path) { return false }
+        size += target.before.len()
+    }
+    if version.is_some() {
+        let current = for doc in s.ls.documents {
+            if same_path(path, doc.path) && version == .Some(doc.sent) { break true }
+        } else { false }
+        if !current { return false }
+    }
+    let original = s.edit_source(path)
+    let create = original.is_none()
+    if create && (dest == .Existing || version.is_some()) || !create && dest == .New { return false }
+    let tab = original ?? (s.new_edit_source(path) ?? return false)
+    if size + tab.model.buffer.len() > 16777216 { return false }
+    let parsed = if typescript { refactor_edits(tab.model, list, create) } else { language_edits(tab.model, list) }
+    let edits = parsed ?? return false
+    if !edits.is_empty() {
+        let target = revision(tab, move edits)
+        target.create = create
+        s.review.push(move target)
+    }
+    true
+}
+
+fn Workbench.rename_changes(mut s: Workbench, value: std.json.Value, allow_new: bool = false) -> bool needs { std.sys.Fs } {
+    let destination = if allow_new { EditDestination.AllowNew } else { EditDestination.Existing }
+    if value.get_view("documentChanges") is .Some(changes) && changes.is_array() {
+        for i in 0..changes.len() {
+            let .Some(edit) = changes.at_view(i) else { return false }
+            let doc = field(edit, "textDocument")
+            let version = number_field(doc, "version")
+            if !s.add_rename(string_field(doc, "uri"), field(edit, "edits"), version, destination) { return false }
+        }
+        return !s.review.is_empty()
+    }
+    if field(value, "changes") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !s.add_rename(keys.get(i), values.get(i), .None, destination) { return false }
+        }
+        return !s.review.is_empty()
+    }
+    false
+}
+
+fn Workbench.rename_result(mut s: Workbench, value: std.json.Value) needs { std.sys.Fs } {
+    s.review.clear()
+    if !s.rename_changes(value) {
+        s.review.clear()
+        s.notice("No applicable edits. Only workspace text files can be renamed.")
+        return
+    }
+    s.review_title = "Rename to ‘${s.ls.new_name}’"
+    s.show_refactor()
+}
+
+fn Workbench.apply_review(mut s: Workbench) needs { std.sys.Fs } {
+    let ready: Vec<Tab> = []
+    let count: u64 = 0
+    for target in s.review { if target.include { count += 1 } }
+    if count == 0 { return }
+    let targets = std.mem.replace(mut s.review, [])
+    s.cancel()
+    for target in targets {
+        if !target.include { continue }
+        let source = s.review_source(target)
+        let .Some(tab) = source else { s.notice("Cannot edit ${base(target.path)}. No changes applied."); return }
+        if target.before != tab.model.buffer.text() { s.notice("${base(target.path)} changed. No changes applied."); return }
+        for staged in ready {
+            if tab.document_id != 0 && tab.document_id == staged.document_id ||
+                !tab.path.is_empty() && same_path(tab.path, staged.path) {
+                s.notice("The same file appears twice in this edit. No changes applied.")
+                return
+            }
+        }
+        let pos = tab.model.position()
+        if !tab.model.apply(target.chosen_edits()) {
+            s.notice("No applicable edits in ${base(target.path)}. No changes applied.")
+            return
+        }
+        let cursor = tab.model.buffer.offset(pos)
+        tab.model.finish_edit(editor.Selection.at(cursor))
+        tab.preview = false
+        tab.diagnose()
+        ready.push(move tab)
+    }
+    let members: Vec<u64> = []
+    let first = s.tabs.len()
+    let active = s.active
+    let current = false
+    while !ready.is_empty() {
+        let tab = ready.pop() ?? break
+        let index = s.tabs.len()
+        for i in 0..s.tabs.len() {
+            if tab.document_id != 0 && tab.document_id == s.tabs[i].document_id ||
+                !tab.path.is_empty() && same_path(s.tabs[i].path, tab.path) { index = i; break }
+        }
+        if index < s.tabs.len() { s.tabs[index] = move tab } else { s.tabs.push(move tab) }
+        members.push(index)
+        if index == active { current = true }
+        first = index
+    }
+    if members.len() > 1 {
+        let label = single_line(limited(s.review_title, 96))
+        s.link_history(members.view_of(), label)
+    }
+    if !current { s.activate(first) }
+    s.changed()
+    s.refresh_other()
+    if s.side == .Search { s.begin_search() }
+    s.notice(if count == 1 { "Updated 1 file. Review changes in the open editor." } else { "Updated $count files. Review changes in the open editors." })
+}
+
+fn review_rows(height: f32) -> u64 {
+    std.num.clamp((std.f32.max(1.0, height - 220.0) / 30.0).to_u64(), 2u64, 13u64)
+}
+
+fn draw_review(s: Workbench, l: Layout, mut p: Surface) {
+    p.next()
+    let t = p.t
+    let width = std.f32.min(l.w - 24.0, 620.0)
+    let count = s.review.len()
+    let shown = std.num.min(count, review_rows(l.h))
+    let changes: u64 = 0
+    let files: u64 = 0
+    for target in s.review { if target.include { changes += target.edits.len(); files += 1 } }
+    if s.review_compact && l.w >= 480.0 {
+        draw_replace_prompt(s, l, changes, files, mut p)
+        return
+    }
+    let height = 146.0 + shown.to_f32() * 30.0
+    let r = rect((l.w - width) / 2.0, (l.h - height) / 2.0, width, height)
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    p.box(screen, 0x000000, 0.0, 0, 0.46)
+    p.target(screen, .Separator)
+    shadow(mut p, r)
+    p.text(rect(r.x + 19.0, r.y + 13.0, width - 38.0, 28.0), s.review_title, t.active, 16.0, ui.FACE_SEMIBOLD)
+    let summary = if changes == 1 { "1 change" } else { "$changes changes" }
+    let noun = if count == 1 { "file" } else { "files" }
+    p.text(rect(r.x + 19.0, r.y + 42.0, width - 38.0, 22.0), "$summary across $files of $count $noun. Apply to open editors for review.", t.text)
+    for j in 0..shown {
+        let i = s.review_top + j
+        if i >= count { break }
+        let target = s.review[i]
+        let row = rect(r.x + 16.0, r.y + 72.0 + 30.0 * j.to_f32(), width - 32.0, 29.0)
+        let path = if target.create { "${s.tree.relative(target.path)}  (new)" } else { s.tree.relative(target.path) }
+        let box = rect(row.x + 4.0, row.y + 6.5, 16.0, 16.0)
+        if i == s.review_cursor || s.hover == .ToggleReview(i) { p.box(row, t.hover, 4.0) }
+        p.box(box, t.key, 3.0, if i == s.review_cursor { t.focus } else { t.secondary })
+        if target.include { p.icon(box, if s.review_atomic { "lock" } else { "check" }, t.active, 14.0) }
+        p.target(row, .ToggleReview(i))
+        p.file(row.x + 26.0, row.y, row.h, base(path))
+        p.text(rect(row.x + 48.0, row.y, row.w * 0.51 - 53.0, row.h), path, if target.include { t.text } else { t.secondary })
+        p.text(rect(row.x + row.w * 0.51, row.y, row.w * 0.49 - 38.0, row.h), target.example, t.secondary, 12.0, CODE)
+        p.text(rect(row.x + row.w - 34.0, row.y, 31.0, row.h), "${target.edits.len()}", t.active, 12.0, CODE, .Right)
+        p.box(rect(row.x, row.y + row.h, row.w, 1.0), t.key)
+    }
+    if count > shown {
+        let top = r.y + 72.0 + shown.to_f32() * 30.0 * s.review_top.to_f32() / count.to_f32()
+        p.box(rect(r.x + width - 11.0, top, 6.0, shown.to_f32() * shown.to_f32() * 30.0 / count.to_f32()), t.secondary, 3.0)
+    }
+    dialog_button(mut p, rect(r.x + width - 218.0, r.y + height - 48.0, 94.0, 29.0), "Apply", if files > 0 { .ApplyReview } else { .Separator }, files > 0)
+    dialog_button(mut p, rect(r.x + width - 114.0, r.y + height - 48.0, 94.0, 29.0), "Cancel", .Cancel, false)
+}
+
+fn Workbench.workspace_replacements(s: Workbench, scope: Action) -> Option<Vec<Revision>> needs { std.sys.Fs } {
+    let .Some(q) = s.work.query else { return .None }
+    let count = s.work.results.len()
+    let plan: Vec<Revision> = []
+    let i: u64 = 0
+    let size: u64 = 0
+    while i < count {
+        let path = s.work.results[i].path
+        let first = i
+        while i < count && s.work.results[i].path == path { i += 1 }
+        let pick = match scope {
+            .ReplaceResult(index) => index
+            .ReplaceGroup(index) => index
+            _ => first
+        }
+        if pick < first || pick >= i { continue }
+        let tab = s.edit_source(path, s.work.from_tabs) ?? return .None
+        let text = tab.model.buffer.text()
+        let total = s.work.results[first].group_size
+        let hits = q.collect(text, total + 1)
+        if hits.len() != total { return .None }
+        let edits: Vec<editor.Edit> = []
+        size += text.len()
+        for j in first..i {
+            if scope is .ReplaceResult(index) && index != j { continue }
+            let item = s.work.results[j]
+            if item.ordinal >= hits.len() { return .None }
+            let h = hits[item.ordinal]
+            if item.pos != tab.model.buffer.position(h.lo()) || h.hi() - h.lo() != item.length { return .None }
+            let value = q.replacement(text, h, s.work.replacement) ?? return .None
+            if text[h.lo()..h.hi()] == value { continue }
+            size += value.len()
+            if size > 16777216 { return .None }
+            edits.push(editor.Edit { lo: h.lo(), hi: h.hi(), text: move value })
+        }
+        if !edits.is_empty() {
+            let change = revision(tab, move edits)
+            change.open_only = s.work.from_tabs
+            plan.push(move change)
+        }
+    }
+    .Some(move plan)
+}
+
+fn Workbench.preview_replace(mut s: Workbench, scope: Action = .PreviewReplace) needs { std.sys.Fs } {
+    if s.work.canceled { s.notice("Refresh the canceled search before replacing in files."); return }
+    if s.index_busy() { s.notice("Wait for the search to finish."); return }
+    if s.work.results.is_empty() { s.notice("No matches to replace."); return }
+    if scope == .PreviewReplace && (s.work.matched > 128 || (!s.work.from_tabs && s.work.limited) || s.work.results.len() >= RESULT_LIMIT) {
+        s.notice("Narrow the search before replacing in files.")
+        return
+    }
+    let .Some(plan) = s.workspace_replacements(scope) else {
+        s.notice("Results changed or exceed the preview limit. Refresh or narrow your search.")
+        return
+    }
+    if plan.is_empty() { s.notice("No changes to apply."); return }
+    s.review_compact = scope == .PreviewReplace && !s.work.opts.regexp && !s.work.opts.preserve &&
+        !s.work.replacement.contains("\n") && editor.display_width(s.work.replacement, 4) <= 13 && s.width >= 480.0
+    s.review_title = "Replace ‘${s.work.needle}’ with ‘${s.work.replacement}’"
+    s.review_cursor = 0
+    s.review_top = 0
+    s.review = move plan
+    s.mode = .Review
+}
+
+// The compact Windows confirmation stays keyboard-first. For regular
+// expressions and multiline replacements show the file-by-file preview first.
+fn draw_replace_prompt(s: Workbench, l: Layout, changes: u64, files: u64, mut p: Surface) {
+    let t = p.t
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    p.box(screen, 0x000000, 0.0, 0, 0.50)
+    p.target(screen, .Separator)
+    let r = rect((l.w - 450.0) / 2.0, (l.h - 100.0) / 2.0, 450.0, 100.0)
+    shadow(mut p, r)
+    let what = if changes == 1 { "1 occurrence" } else { "$changes occurrences" }
+    let where_text = if files == 1 { "in 1 file" } else { "across $files files" }
+    let text = if s.work.replacement.is_empty() { "Remove $what $where_text?" } else { "Replace $what $where_text with '${s.work.replacement}'?" }
+    p.icon(rect(r.x + 12.0, r.y + 20.0, 26.0, 26.0), "info", if t.light { 0x006ab1 } else { 0x4daafc }, 22.0)
+    p.text(rect(r.x + 45.0, r.y + 17.0, 369.0, 30.0), text, t.text)
+    p.button(rect(r.x + 419.0, r.y + 8.0, 22.0, 23.0), "close", .Cancel, 17.0)
+    let details = rect(r.x + 40.0, r.y + 65.0, 103.0, 26.0)
+    if p.hover == .ReviewDetails { p.box(details, t.hover, 4.0) }
+    p.text(rect(details.x + 5.0, details.y, 98.0, 26.0), "Review Changes", t.link, 12.0)
+    p.target(details, .ReviewDetails)
+    p.box(rect(r.x + 319.0, r.y + 63.0, 63.0, 30.0), t.popup, 6.0, t.focus)
+    dialog_button(mut p, rect(r.x + 321.0, r.y + 65.0, 59.0, 26.0), "Replace", .ApplyReview, true)
+    dialog_button(mut p, rect(r.x + 388.0, r.y + 65.0, 52.0, 26.0), "Cancel", .Cancel, false)
+}

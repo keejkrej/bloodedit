@@ -1,0 +1,252 @@
+namespace bloodedit
+
+@derive(Copy)
+struct ViewState {
+    top: u64 = 1
+    sub: u64 = 0
+    left: u64 = 0
+    sel: editor.Selection = editor.Selection {}
+}
+
+@derive(Copy)
+struct ViewRow {
+    line: u64
+    sub: u64
+    band: editor.Band
+    extra: f32 = 0.0
+    lens: f32 = 0.0
+}
+
+fn Tab.view(tab: Tab) -> ViewState {
+    ViewState { top: tab.top, left: tab.left, sub: tab.sub, sel: tab.model.primary() }
+}
+
+fn Tab.set_view(mut tab: Tab, view: ViewState, restore: bool = false) {
+    tab.top = std.num.clamp(view.top, 1u64, tab.model.buffer.lines())
+    tab.left = view.left
+    tab.sub = view.sub
+    if restore && tab.model.buffer.boundary(view.sel.anchor) && tab.model.buffer.boundary(view.sel.caret) {
+        tab.model.select(view.sel)
+    }
+}
+
+fn Tab.is_folded(tab: Tab, line: u64) -> bool {
+    let k = editor.first_fold(tab.model.folds, line)
+    k < tab.model.folds.len() && tab.model.folds[k].first == line
+}
+
+fn Tab.visible_line(tab: Tab, line: u64, down: bool) -> u64 {
+    let n = line
+    for fold in tab.model.folds {
+        if tab.folding.complete && n <= fold.first { break }
+        if n > fold.first && n <= fold.last { n = if down { fold.last + 1 } else { fold.first } }
+    }
+    n
+}
+
+fn Tab.lines_at(tab: Tab, line: u64, l: Layout, wrap: bool, left: u64) -> Vec<editor.Band> {
+    if !wrap { return [editor.Band { left, right: left + l.columns, final_row: true }] }
+    let gaps = tab.line_gaps(l, line)
+    editor.wrap_with_gaps(tab.model.buffer.line(line), l.columns, tab.model.tab_size, gaps)
+}
+
+fn row_for(bands: [editor.Band], x: u64) -> u64 {
+    for i in 0..bands.len { if x < bands[i].right || bands[i].final_row { return i } }
+    0
+}
+
+fn viewport(tab: Tab, view: ViewState, l: Layout, wrap: bool) -> Vec<ViewRow> {
+    let rows: Vec<ViewRow> = []
+    let n = tab.model.buffer.lines()
+    let line = std.num.clamp(view.top, 1u64, n)
+    let extra = if tab.merge is .Some(m) && m.reveal_top == line { m.reveal_extra } else { 0.0f32 }
+    // Published folds are ordered. Walk them once per viewport. A restored
+    // view can contain child-first ranges until the provider is ready.
+    let next_fold = 0u64
+    while line <= n && rows.len() < l.rows {
+        if tab.folding.complete {
+            while next_fold < tab.model.folds.len() && tab.model.folds[next_fold].first < line {
+                line = std.num.max(line, tab.model.folds[next_fold].last + 1)
+                next_fold += 1
+            }
+        } else { line = tab.visible_line(line, true) }
+        if line > n { break }
+        let bands = tab.lines_at(line, l, wrap, view.left)
+        let first = if line == view.top { std.num.min(view.sub, bands.len() - 1) } else { 0u64 }
+        for index in first..bands.len() {
+            if rows.len() == l.rows { break }
+            let gap = if index == 0 { tab.lens_height(l, line) } else { 0.0f32 }
+            if !rows.is_empty() && (rows.len() + 1).to_f32() * l.line_h + extra + gap > l.content.h { return move rows }
+            extra += gap
+            rows.push(ViewRow { line, sub: index, band: bands[index], extra, lens: gap })
+        }
+        line += 1
+    }
+    move rows
+}
+
+fn scroll_view(tab: Tab, initial: ViewState, l: Layout, wrap: bool, steps: u64, down: bool) -> ViewState {
+    let v = initial
+    let n = tab.model.buffer.lines()
+    v.top = std.num.clamp(v.top, 1u64, n)
+    let rest = steps
+    if !wrap && tab.model.folds.is_empty() {
+        v.sub = 0
+        v.top = if down { std.num.min(n, v.top + rest) } else { v.top - std.num.min(rest, v.top - 1) }
+        return v
+    }
+    while rest > 0 {
+        if down {
+            let count = tab.lines_at(v.top, l, wrap, v.left).len()
+            let delta = count - std.num.min(count, v.sub)
+            if delta > rest { v.sub += rest; break }
+            let next = tab.visible_line(v.top + 1, true)
+            if next > n { v.sub = count - 1; break }
+            rest -= delta
+            v.top = next
+            v.sub = 0
+        } else {
+            if rest <= v.sub { v.sub -= rest; break }
+            if v.top == 1 { v.sub = 0; break }
+            rest -= v.sub + 1
+            v.top = tab.visible_line(v.top - 1, false)
+            v.sub = tab.lines_at(v.top, l, wrap, v.left).len() - 1
+        }
+    }
+    v
+}
+
+fn Workbench.scroll_editor(mut s: Workbench, amount: f32, other: bool) {
+    if !s.has_file() { return }
+    let i = if other { s.split ?? return } else { s.active }
+    if i >= s.tabs.len() { return }
+    let l = if other { s.inactive_layout(s.dimensions()) } else { s.dimensions() }
+    let view = if other { s.other } else { s.tabs[i].view() }
+    let n = if amount < 0.0 { (-amount).to_u64() } else { amount.to_u64() }
+    let next = scroll_view(s.tabs[i], view, l, s.wrapped(s.tabs[i]), std.num.min(n, 1000u64), amount > 0.0)
+    if other { s.scroll_other(next) } else { s.tabs[i].set_view(next); if s.in_merge() { s.align_merge() } }
+}
+
+fn Workbench.reveal(mut s: Workbench) {
+    if !s.has_file() { return }
+    let caret = s.tabs[s.active].model.caret()
+    s.reveal_at(caret)
+}
+
+fn Workbench.reveal_at(mut s: Workbench, caret: u64) {
+    let l = s.dimensions()
+    let i = s.active
+    let row = s.tabs[i].model.buffer.line_at(caret)
+    let tab_size = s.tabs[i].model.tab_size
+    s.tabs[i].model.buffer.prepare_display(row, tab_size)
+    let col = s.tabs[i].model.visual(caret)
+    let v = s.tabs[i].view()
+    if s.tabs[i].visible_line(row, false) != row {
+        let n = s.tabs[i].model.folds.len()
+        for j in 0..n {
+            let k = n - j - 1
+            let f = s.tabs[i].model.folds[k]
+            if f.first < row && row <= f.last { let _ = s.tabs[i].model.folds.try_remove(k) }
+        }
+    }
+    let wrap = s.wrapped(s.tabs[i])
+    if wrap { v.left = 0 }
+    else {
+        v.sub = 0
+        if col < v.left { v.left = col }
+        else if col >= v.left + l.columns { v.left = col + 1 - l.columns }
+        if s.tabs[i].decorated(l) {
+            let space = (s.tabs[i].gap_width(l, row, v.left, col) / l.cell + 0.99).to_u64()
+            if col + space >= v.left + l.columns { v.left = std.num.min(col, col + space + 1 - l.columns) }
+        }
+    }
+    let sub = if wrap { row_for(s.tabs[i].lines_at(row, l, true, 0), col) } else { 0u64 }
+    if row < v.top || (row == v.top && sub < v.sub) { v.top = row; v.sub = sub }
+    else {
+        let below = row >= v.top + l.rows
+        if wrap || !s.tabs[i].model.folds.is_empty() {
+            let end = scroll_view(s.tabs[i], v, l, wrap, l.rows - 1, true)
+            below = row > end.top || (row == end.top && sub > end.sub)
+        }
+        if below {
+            v.top = row
+            v.sub = sub
+            v = scroll_view(s.tabs[i], v, l, wrap, l.rows - 1, false)
+        }
+    }
+    if s.tabs[i].has_lenses(l) && row >= v.top {
+        // A lens is a view zone. Reveal the actual caret row when one or
+        // more zones leave fewer complete text rows than the nominal page.
+        for _ in 0..l.rows {
+            let page = viewport(s.tabs[i], v, l, wrap)
+            if page.is_empty() { break }
+            let end = page[page.len() - 1]
+            if row < end.line || (row == end.line && sub <= end.sub) { break }
+            v = scroll_view(s.tabs[i], v, l, wrap, std.num.max(1u64, l.rows - page.len()), true)
+        }
+    }
+    let opts = s.document_options(s.tabs[i]).editor
+    if opts.sticky && v.top > 1 && row < v.top + std.num.min(20u64, opts.sticky_count) {
+        let n = opts.headers(s.tabs[i], v.top, l.rows).len()
+        if row < v.top + n { v = scroll_view(s.tabs[i], v, l, wrap, v.top + n - row, false) }
+    }
+    s.tabs[i].set_view(v)
+    s.follow_outline()
+}
+
+fn Workbench.hit_editor(s: Workbench, x: f32, y: f32) -> u64 {
+    if !s.has_file() { return 0 }
+    let tab = s.tabs[s.active]
+    hit_view(tab, tab.view(), s.dimensions(), s.wrapped(tab), x, y)
+}
+
+fn hit_view(tab: Tab, view: ViewState, l: Layout, wrap: bool, x: f32, y: f32) -> u64 {
+    let rows = viewport(tab, view, l, wrap)
+    let slot = 0u64
+    while slot < rows.len() && y >= l.content.y + (slot + 1).to_f32() * l.line_h + rows[slot].extra { slot += 1 }
+    if slot >= rows.len() { return tab.model.buffer.len() }
+    let row = rows[slot]
+    let cell = tab.column_at_x(l, row, x)
+    if !row.band.final_row && cell >= row.band.right {
+        return tab.model.buffer.previous(tab.model.hit(row.line, row.band.right))
+    }
+    tab.model.hit(row.line, cell)
+}
+
+fn Workbench.move_display(mut s: Workbench, key: ui.KeyIn, extend: bool) -> bool {
+    if key != .Up && key != .Down && key != .PageUp && key != .PageDown { return false }
+    let l = s.dimensions()
+    let down = key == .Down || key == .PageDown
+    let steps = if key == .PageUp || key == .PageDown { l.rows } else { 1u64 }
+    let goal: u64 = 0
+    let next: Vec<editor.Selection> = []
+    let tab = s.tabs[s.active]
+    for sel in tab.model.selections {
+        let start = tab.model.buffer.line_at(sel.caret)
+        let x = tab.model.visual(sel.caret)
+        let bands = tab.lines_at(start, l, s.wrapped(tab), 0)
+        let sub = row_for(bands, x)
+        let col = x - bands[sub].left
+        if tab.decorated(l) {
+            let at = tab.column_x(l, ViewRow { line: start, sub, band: bands[sub] }, x)
+            col = std.f32.round((at - l.content.x) / l.cell).to_u64()
+        }
+        if next.is_empty() { goal = tab.model.vertical_goal() ?? col }
+        let to = scroll_view(tab, ViewState { top: start, sub }, l, s.wrapped(tab), steps, down)
+        let band = tab.lines_at(to.top, l, s.wrapped(tab), 0)[to.sub]
+        let target = if tab.model.selections.len() == 1 { goal } else { col }
+        let cell = if tab.decorated(l) {
+            tab.column_at_x(l, ViewRow { line: to.top, sub: to.sub, band }, l.content.x + target.to_f32() * l.cell)
+        } else { band.left + target }
+        let at = tab.model.hit(to.top, cell)
+        if !band.final_row && tab.model.visual(at) >= band.right {
+            at = tab.model.buffer.previous(tab.model.hit(to.top, band.right))
+        }
+        if to.top == start && to.sub == sub && steps == 1 { at = if down { tab.model.buffer.len() } else { 0u64 } }
+        let moved = editor.Selection { anchor: if extend { sel.anchor } else { at }, caret: at }
+        if !next.contains(moved) { next.push(moved) }
+    }
+    s.tabs[s.active].model.move_vertical(move next, goal)
+    s.reveal()
+    true
+}

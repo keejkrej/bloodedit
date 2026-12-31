@@ -1,0 +1,29 @@
+{
+  "name": "dart",
+  "displayName": "Dart Language Basics",
+  "description": "Provides syntax highlighting & bracket matching in Dart files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "dart",
+        "scopeName": "source.dart",
+        "path": "./syntaxes/dart.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "dart",
+        "aliases": [
+          "Dart"
+        ],
+        "extensions": [
+          ".dart"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

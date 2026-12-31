@@ -1,0 +1,189 @@
+// Adapted from vs/editor/contrib/quickAccess/browser/gotoLineQuickAccess.ts.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+namespace bloodedit
+
+struct JumpPreview {
+    document: u64 = 0
+    revision: u64 = 0
+    original: ViewState = ViewState {}
+    folds: Vec<editor.Fold> = []
+    line: u64 = 0
+    target: Option<u64> = .None
+    offset: bool = false
+}
+
+// A leading signed decimal is accepted even while the next separator is
+// being entered. Cap long values before multiplication can overflow.
+fn jump_number(input: str) -> Option<(u64, bool)> {
+    let value = input.trim()
+    let negative = value.starts_with("-")
+    let at = if negative || value.starts_with("+") { 1u64 } else { 0u64 }
+    let start = at
+    let amount: u64 = 0
+    while at < value.len() {
+        let c = value.byte(at)
+        if c < 48 || c > 57 { break }
+        amount = std.num.min(1000000000000u64, amount * 10 + c.to_u64() - 48)
+        at += 1
+    }
+    if at == start { .None } else { .Some((amount, negative && amount != 0)) }
+}
+
+fn jump_label(line: u64, column: u64) -> str {
+    "Press 'Enter' to go to line $line at column $column."
+}
+
+fn jump_target(m: editor.Model, term: str, zero_based: bool) -> (Option<u64>, str) {
+    if term.starts_with(":") {
+        let crlf = m.eol == .CRLF
+        let end = m.buffer.unit_count(crlf)
+        let .Some((n, reverse)) = jump_number(term[1..]) else {
+            let from = if zero_based { 0u64 } else { 1u64 }
+            let to = if zero_based { end.saturating_sub(1) } else { end }
+            return (.None, "Type a character position to go to (from $from to $to).")
+        }
+        let count = if zero_based { n } else { n.saturating_sub(1) }
+        let offset = m.buffer.byte_at_units(if reverse { end.saturating_sub(count) } else { count }, crlf)
+        return (.Some(offset), jump_label(m.buffer.line_at(offset), m.visual(offset) + 1))
+    }
+    let parts = term.replace(",", ":").replace("#", ":").split(":")
+    let total = m.buffer.lines()
+    let .Some((n, reverse)) = jump_number(parts[0]) else {
+        return (.None, "Type a line number to go to (from 1 to $total).")
+    }
+    let line = std.num.clamp(if reverse { (total + 1).saturating_sub(n) } else { n }, 1u64, total)
+    let start = m.buffer.start(line)
+    if parts.len() == 1 {
+        return (.Some(start), "Press 'Enter' to go to line $line or enter colon : to add a column number.")
+    }
+    let text = m.buffer.line(line)
+    let columns = editor.display_width(text, m.tab_size) + 1
+    let .Some((col, back)) = jump_number(parts[1]) else {
+        return (.Some(start), "Press 'Enter' to go to line $line or enter a column number (from 1 to $columns).")
+    }
+    let visible = std.num.clamp(if back { columns.saturating_sub(col) } else { col }, 1u64, columns)
+    (.Some(start + editor.display_byte(text, visible - 1, m.tab_size)), jump_label(line, visible))
+}
+
+fn Workbench.stop_preview(mut s: Workbench) {
+    if s.preview_jump.document == 0 { return }
+    let preview = std.mem.replace(mut s.preview_jump, JumpPreview {})
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].document_id != preview.document || s.tabs[i].model.version != preview.revision { continue }
+        s.tabs[i].set_view(preview.original)
+        s.tabs[i].model.folds = move preview.folds
+        return
+    }
+}
+
+// Preview without editing the model's selection. Preserve the viewport and
+// collapsed regions so Escape and switching quick-access providers are exact.
+fn Workbench.preview_position(mut s: Workbench, target: Option<u64>, offset: bool = false) {
+    s.stop_preview()
+    if !s.has_file() { return }
+    let i = s.active
+    if s.tabs[i].picture.is_some() || s.tabs[i].markdown.is_some() { return }
+    let document = s.doc_key(i)
+    s.preview_jump = JumpPreview { document, revision: s.tabs[i].model.version, original: s.tabs[i].view(),
+        folds: s.tabs[i].model.folds.clone(), target, offset }
+    let .Some(at) = target else { return }
+    let line = s.tabs[i].model.buffer.line_at(at)
+    s.preview_jump.line = line
+    s.reveal_at(at)
+    let l = s.dimensions()
+    let tab = s.tabs[i]
+    let wrap = s.wrapped(tab)
+    let view = tab.view()
+    view.top = line
+    view.sub = if wrap { row_for(tab.lines_at(line, l, true, 0), tab.model.visual(at)) } else { 0u64 }
+    let centered = scroll_view(tab, view, l, wrap, l.rows / 2, false)
+    s.tabs[i].set_view(centered)
+}
+
+fn Workbench.prompt_for_line(mut s: Workbench, term: str) {
+    if !s.has_file() || s.tabs[s.active].picture.is_some() {
+        s.choices = [item("Open a text editor first to go to a line or an offset.", .None)]
+        return
+    }
+    let (target, title) = jump_target(s.tabs[s.active].model, term, s.prefs.zero_offset)
+    s.preview_position(target, term.starts_with(":"))
+    s.choices = [item(title, .None)]
+}
+
+fn Workbench.navigate_preview(mut s: Workbench) {
+    if !s.has_file() { return }
+    let i = s.active
+    if s.preview_jump.document != s.tabs[i].document_id || s.preview_jump.revision != s.tabs[i].model.version {
+        s.filter_choices(true)
+        return
+    }
+    let .Some(at) = s.preview_jump.target else { return }
+    s.remember()
+    s.preview_jump = JumpPreview {}
+    s.cancel()
+    s.tabs[i].model.select(editor.Selection.at(at))
+    s.reveal()
+}
+
+test "Go to Line previews centered visible positions and restores selections, scroll and folds" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("a\n\tfoo\n".repeat(90))
+        s.tabs[0].model.tab_size = 4
+        s.tabs[0].model.select(editor.Selection { anchor: 0, caret: 1 })
+        assert s.tabs[0].model.add_cursor(editor.Selection.at(3))
+        s.tabs[0].model.folds.push(editor.Fold { first: 126, last: 135 })
+        s.tabs[0].top = 1
+        let expected = s.tabs[0].model.selections.clone()
+        s.command(.GoLine)
+        assert s.choices[0].title.contains("1 to 181")
+        s.on_text("130:5")
+        assert s.preview_jump.line == 130 && s.tabs[0].top < 130 && s.tabs[0].top > 110
+        assert s.tabs[0].model.selections == expected && s.tabs[0].model.folds.is_empty()
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && s.tabs[0].top == 1 && s.tabs[0].model.selections == expected
+        assert s.tabs[0].model.folds.len() == 1
+        s.command(.QuickOpen)
+        s.on_text(":-2#-1")
+        assert s.mode == .GoLine && s.choices[0].title.contains("line 180 at column 7")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.position() == editor.Position { line: 180, column: 4 }
+        s.command(.GoLine)
+        s.on_text("9999999999999999999999999,1")
+        s.accept(0)
+        assert s.tabs[0].model.position().line == 181
+        s.command(.GoLine)
+        s.on_text("2:")
+        assert s.choices[0].title.contains("1 to 8")
+        s.on_text("5")
+        s.accept(0)
+        assert s.tabs[0].model.position() == editor.Position { line: 2, column: 2 }
+    }
+}
+
+test "Go to Offset uses UTF-16 and CRLF, including negative values and zero-based mode" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("a🙂\nfoo")
+        s.tabs[0].model.eol = .CRLF
+        s.command(.GoOffset)
+        assert s.preview_jump.offset && s.choices[0].title.contains("1 to 8")
+        s.on_text("6")
+        assert s.preview_jump.target == .Some(6)
+        s.command(.ZeroOffset)
+        assert s.prefs.zero_offset && s.preview_jump.target == .Some(7)
+        s.accept(0)
+        assert s.tabs[0].model.position() == editor.Position { line: 2, column: 2 }
+        s.command(.GoLine)
+        s.on_text(":-1")
+        s.accept(0)
+        assert s.tabs[0].model.position() == editor.Position { line: 2, column: 3 }
+        s.command(.GoLine)
+        s.on_text(":-1")
+        s.command(.ZeroOffset)
+        s.accept(0)
+        assert s.tabs[0].model.caret() == s.tabs[0].model.buffer.len()
+    }
+}

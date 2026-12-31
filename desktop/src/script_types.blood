@@ -1,0 +1,228 @@
+namespace bloodedit
+
+// Bounded fallback for local JS/TS declarations. It uses the same lexer
+// as the editor, so examples in comments and strings never become types.
+// An attached language server always has the final say.
+struct ScriptWord {
+    value: str
+    lo: u64
+    hi: u64
+    line: u64
+    scope: u64
+}
+
+struct ScriptFacts {
+    words: Vec<ScriptWord> = []
+    code: str = ""
+}
+
+struct ScriptBinding {
+    kind: str
+    name: str
+    value: str
+    index: u64
+    object: Option<u64> = .None
+}
+
+struct ScriptMember {
+    name: str
+    value: str
+    file: str
+    pos: editor.Position
+    method: bool = false
+    optional: bool = false
+}
+
+fn script_tab(tab: Tab) -> bool {
+    tab.model.buffer.len() <= 524288 && syntax.lang_from_name(language(tab.language_file())) == .WebScript
+}
+
+fn ScriptFacts.read(tab: Tab) -> ScriptFacts {
+    let facts = ScriptFacts {}
+    if !script_tab(tab) { return move facts }
+    let b = tab.model.buffer
+    let spans: Vec<syntax.Span> = []
+    let scopes: Vec<u64> = []
+    let scope: u64 = 0
+    let lex = syntax.start(language(tab.language_file()))
+    facts.code = b.text()
+    for line in 1..=std.num.min(b.lines(), 6000u64) {
+        let start = b.start(line)
+        if b.end(line) - start > 16384 || facts.words.len() > 20000 { break }
+        let text = b.line(line)
+        spans.clear()
+        syntax.lex_line(mut lex, text, mut spans)
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < text.len() {
+            if text.byte(i) <= 32 { i += 1; continue }
+            while j < spans.len() && spans[j].end <= i { j += 1 }
+            let a = i
+            let special = j < spans.len() && spans[j].start <= i
+            if special && spans[j].tone == .Comment { i = spans[j].end; continue }
+            if special && spans[j].tone == .StringLit { i = spans[j].end }
+            else if editor.word_byte(text.byte(i)) {
+                while i < text.len() && editor.word_byte(text.byte(i)) { i += 1 }
+            } else { i += 1 }
+            let value = text[a..i].clone()
+            let open = value == "{"
+            let close = value == "}"
+            facts.words.push(ScriptWord { value: move value, lo: start + a, hi: start + i, scope, line })
+            if open { scopes.push(scope); scope = facts.words.len() }
+            if close { scope = scopes.pop() ?? 0 }
+        }
+    }
+    move facts
+}
+
+fn ScriptFacts.is_token(f: ScriptFacts, i: u64, text: str) -> bool {
+    i < f.words.len() && f.words[i].value == text
+}
+
+fn ScriptFacts.before(f: ScriptFacts, offset: u64) -> u64 {
+    let a: u64 = 0
+    let b = f.words.len()
+    while a < b {
+        let mid = a + (b - a) / 2
+        if f.words[mid].lo < offset { a = mid + 1 } else { b = mid }
+    }
+    a
+}
+
+fn ScriptFacts.enclosed(f: ScriptFacts, start: u64, child: u64) -> bool {
+    if start == 0 { return true }
+    let scope = child
+    while scope > 0 {
+        if scope == start { return true }
+        scope = f.words[scope - 1].scope
+    }
+    false
+}
+
+// A type annotation may contain nested generic parameters and array
+// brackets. Stop at a delimiter belonging to the enclosing declaration.
+fn ScriptFacts.type_at(f: ScriptFacts, i: u64) -> str {
+    if i >= f.words.len() { return "" }
+    let depth: u64 = 0
+    let stop = i
+    while stop < f.words.len() && stop - i < 80 {
+        let tok = f.words[stop]
+        if depth == 0 {
+            if tok.line != f.words[i].line { break }
+            match tok.value {
+                "=" | ";" | "," | ")" | "(" | "}" | "{" | ":" => break
+                _ => {}
+            }
+        }
+        if tok.value == "<" || tok.value == "[" { depth += 1 }
+        if tok.value == ">" || tok.value == "]" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        stop += 1
+    }
+    if stop == i || depth != 0 { return "" }
+    limited(f.code[f.words[i].lo..f.words[stop - 1].hi].clone(), 165)
+}
+
+fn script_element(ty: str) -> str {
+    let part = ty.trim().clone()
+    if part.starts_with("readonly ") { part = part[9..].trim().clone() }
+    if part.ends_with("[]") { return part[0..part.len() - 2].trim().clone() }
+    if part.ends_with(">") && (part.starts_with("Array<") || part.starts_with("ReadonlyArray<")) {
+        let start = part.find("<") ?? return ""
+        return part[start + 1..part.len() - 1].trim().clone()
+    }
+    ""
+}
+
+fn ScriptFacts.initializer(f: ScriptFacts, start: u64, is_const: bool) -> str {
+    if start >= f.words.len() { return "" }
+    let tok = f.words[start].value
+    if tok == "new" { return f.type_at(start + 1) }
+    if tok == "true" || tok == "false" { return if is_const { tok.clone() } else { "boolean" } }
+    if tok.starts_with("'") || tok.starts_with("\"") || tok.starts_with("\x60") {
+        return if is_const { limited(tok, 88) } else { "string" }
+    }
+    if tok.byte(0) >= 48 && tok.byte(0) <= 57 { return if is_const { tok.clone() } else { "number" } }
+    if tok == "[" { return "unknown[]" }
+    ""
+}
+
+fn ScriptFacts.binding(f: ScriptFacts, word: str, until: u64, depth: u64 = 0) -> Option<ScriptBinding> {
+    if depth > 4 || until == 0 || f.words.is_empty() { return .None }
+    let i = std.num.min(until, f.words.len())
+    let scope = f.words[i - 1].scope
+    while i > 0 {
+        i -= 1
+        let w = f.words[i]
+        if w.value != word || !f.enclosed(w.scope, scope) { continue }
+        if i > 0 && f.is_token(i - 1, ".") { continue }
+        let variable = i > 0 && (f.is_token(i - 1, "const") || f.is_token(i - 1, "let") || f.is_token(i - 1, "var"))
+        let kind = if variable { f.words[i - 1].value.clone() } else { "(parameter)" }
+        let b = ScriptBinding { name: word.clone(), kind: move kind, index: i, value: "" }
+        let next = if f.is_token(i + 1, "?") { i + 2 } else { i + 1 }
+        if f.is_token(next, ":") {
+            if !variable && i > 0 && !f.is_token(i - 1, "(") && !f.is_token(i - 1, ",") { continue }
+            b.value = f.type_at(next + 1)
+            if f.is_token(next + 1, "{") { b.object = .Some(next + 1) }
+        } else if variable && f.is_token(next, "=") {
+            b.value = f.initializer(next + 1, b.kind == "const")
+            if f.is_token(next + 1, "{") { b.object = .Some(next + 1) }
+        } else if variable && f.is_token(next, "of") && next + 1 < f.words.len() {
+            if f.binding(f.words[next + 1].value, i, depth + 1) is .Some(collection) {
+                b.value = script_element(collection.value)
+            }
+        } else if !variable { continue }
+        return .Some(move b)
+    }
+    .None
+}
+
+fn ScriptFacts.record(f: ScriptFacts, name: str) -> Option<u64> {
+    for i in 0..f.words.len() {
+        if !f.is_token(i, "interface") && !f.is_token(i, "type") && !f.is_token(i, "class") { continue }
+        if !f.is_token(i + 1, name) { continue }
+        if f.is_token(i, "type") && !f.is_token(i + 2, "=") && !f.is_token(i + 2, "<") { continue }
+        for j in i + 2..std.num.min(i + 32, f.words.len()) {
+            if f.is_token(j, ";") || f.is_token(j, "}") { break }
+            if f.is_token(j, "{") { return .Some(j) }
+        }
+    }
+    .None
+}
+
+fn ScriptFacts.members(f: ScriptFacts, tab: Tab, open: u64, object: bool) -> Vec<ScriptMember> {
+    let list: Vec<ScriptMember> = []
+    let seen = Set.new<str>()
+    let scope = open + 1
+    let i = scope
+    while i < f.words.len() && list.len() < 500 {
+        let tok = f.words[i]
+        if tok.scope != scope { i += 1; continue }
+        if tok.value == "}" { break }
+        if !editor.identifier(tok.value) || tok.value == "constructor" { i += 1; continue }
+        let opt = f.is_token(i + 1, "?")
+        let colon = i + if opt { 2u64 } else { 1u64 }
+        let method = f.is_token(colon, "(")
+        if !f.is_token(colon, ":") && !method && !f.is_token(colon, "=") { i += 1; continue }
+        if f.is_token(i - 1, "private") || f.is_token(i - 1, "protected") || f.is_token(i - 1, "static") ||
+            f.is_token(i - 1, "#") || !seen.insert(tok.value.clone()) { i += 1; continue }
+        let value = ""
+        if method {
+            let end = colon
+            while end < f.words.len() && end < colon + 90 && !f.is_token(end, ")") { end += 1 }
+            if end >= f.words.len() || !f.is_token(end, ")") { i += 1; continue }
+            let args = f.code[f.words[colon].lo..f.words[end].hi].clone()
+            let ret = if f.is_token(end + 1, ":") { f.type_at(end + 2) } else { "" }
+            value = if ret.is_empty() { move args } else { "$args: $ret" }
+            i = end
+        } else if object || f.is_token(colon, "=") { value = f.initializer(colon + 1, false) }
+        else { value = f.type_at(colon + 1) }
+        if value.is_empty() { value = "unknown" }
+        list.push(ScriptMember { name: tok.value.clone(), method, optional: opt, file: tab.path.clone(),
+            pos: tab.model.buffer.position(tok.lo), value: move value })
+        i += 1
+    }
+    move list
+}

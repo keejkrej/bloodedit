@@ -1,0 +1,141 @@
+namespace bloodedit
+
+fn local_history_command(exe: str, root: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = git_command(exe, root, ["-c", "user.email=tests@example.invalid", "-c", "user.name=Bloodedit",
+        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.autocrlf=false"])
+    for arg in args { cmd.args.push(arg.clone()) }
+    let result = std.sys.Process.run(cmd) ?? return false
+    result.status == (std.sys.Exit.Code { code: 0 })
+}
+
+test "Source Control graph follows merge parents and opens the stored blobs without using the working file" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-graph")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert local_history_command(exe, root, ["init", "--template=", "-q", "-b", "main"])
+        assert local_history_command(exe, root, ["config", "--local", "core.autocrlf", "false"])
+        let path = join(root, "first.txt")
+        std.sys.Fs.write(path, b"one\n")?
+        assert local_history_command(exe, root, ["add", "."])
+        assert local_history_command(exe, root, ["commit", "-qm", "Starting point"])
+        assert local_history_command(exe, root, ["switch", "-c", "feature"])
+        std.sys.Fs.write(path, b"two\n")?
+        assert local_history_command(exe, root, ["commit", "-qam", "Edit first file"])
+        assert local_history_command(exe, root, ["switch", "main"])
+        std.sys.Fs.write(join(root, "second.txt"), b"three\n")?
+        assert local_history_command(exe, root, ["add", "."])
+        assert local_history_command(exe, root, ["commit", "-qm", "Independent edit"])
+        assert local_history_command(exe, root, ["merge", "--no-ff", "-m", "Merge feature", "feature"])
+        std.sys.Fs.write(path, b"uncommitted\n")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.command(.Activity(.Source))
+        s.git()
+        assert s.repo.ready && s.repo.view.graph.items.len() == 4 && s.repo.view.graph.label == "main"
+        assert s.repo.view.graph.items[0].parents.len() == 2 && s.repo.view.graph.items[0].outgoing.len() == 2
+        assert s.repo.view.graph.items[3].outgoing.is_empty()
+        assert s.repo.view.graph.items[3].subject == "Starting point"
+        assert s.repo.visible_rows() == 2 && s.repo.source_row(1, 0) == .Diff(0)
+        s.command(.SourceGroup(false))
+        assert s.repo.visible_rows() == 1
+        s.command(.GraphCommit(0))
+        assert s.repo.view.graph.files.len() == 1 && s.repo.view.graph.files[0].path == "first.txt"
+        assert s.repo.view.graph.row(1) == .GraphFile(0) && s.repo.view.graph.row(2) == .GraphCommit(1)
+        s.command(.GraphFile(0))
+        assert s.in_diff() && s.tabs.len() == 2 && s.tabs[s.active].readonly
+        let .Some(compare) = s.tabs[s.active].comparison else { assert false; return }
+        assert compare.path.is_empty() && compare.old.text() == "one\n" && compare.new.text() == "two\n"
+        s.command(.GraphCommit(0))
+        assert s.repo.view.graph.opened.is_none() && s.repo.view.graph.count() == 4
+        s.command(.GraphCommit(3))
+        assert s.repo.view.graph.files.len() == 1 && s.repo.view.graph.files[0].old_oid.is_none()
+        s.command(.GraphFile(0))
+        assert s.in_diff() && s.tabs[s.active].model.buffer.text().contains("+one")
+        assert std.sys.Fs.read(path)? == b"uncommitted\n"
+    }
+}
+
+test "local branch picker filters, confirms, rejects stale refs, follows a ref and checks out detached tags" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-switch")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert local_history_command(exe, root, ["init", "--template=", "-q", "-b", "main"])
+        assert local_history_command(exe, root, ["config", "--local", "core.autocrlf", "false"])
+        let path = join(root, "first.txt")
+        std.sys.Fs.write(path, b"one\n")?
+        assert local_history_command(exe, root, ["add", "."])
+        assert local_history_command(exe, root, ["commit", "-qm", "Starting point"])
+        assert local_history_command(exe, root, ["branch", "feature"])
+        assert local_history_command(exe, root, ["tag", "-a", "-m", "Release", "v1"])
+        std.sys.Fs.write(path, b"two\n")?
+        assert local_history_command(exe, root, ["commit", "-qam", "Edit file"])
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.command(.Branches)
+        assert s.mode == .Branches && s.choices.len() == 6 && s.choices[3].title == "main"
+        assert s.choices[3].detail.contains("Edit file") && s.choices[5].group == "tags"
+        s.on_text("feature")
+        assert s.choices[0].title == "feature"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .ConfirmBranch && s.repo.branch == "main" && s.checkout.verifies(root)
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && s.checkout.items.is_empty()
+        s.command(.GraphBranch)
+        s.on_text("feature")
+        s.accept(0)
+        assert s.repo.view.graph.label == "feature" && s.repo.view.graph.items[0].subject == "Starting point"
+        assert s.repo.branch == "main" && std.sys.Fs.read(path)? == b"two\n"
+        s.command(.Branches)
+        s.on_text("feature")
+        s.accept(0)
+        assert local_history_command(exe, root, ["branch", "-f", "feature", "main"])
+        assert !s.checkout.verifies(root)
+        s.command(.Checkout)
+        s.git()
+        assert s.mode == .Normal && s.repo.branch == "main" && s.message.contains("changed")
+        s.command(.BranchFrom)
+        s.on_text("v1")
+        s.accept(0)
+        assert s.mode == .NewBranch && s.checkout.target == "v1"
+        s.on_text("topic/fix")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .ConfirmBranch && s.checkout.name == "topic/fix"
+        s.on_key(.Enter, ui.Mods {})
+        s.git()
+        assert s.repo.error == ""
+        assert s.message == "Checked out topic/fix."
+        assert s.mode == .Normal && s.repo.branch == "topic/fix"
+        assert std.sys.Fs.read(path)? == b"one\n"
+        assert s.tabs[0].model.buffer.text() == "one\n"
+        s.command(.Branches)
+        s.on_text("main")
+        s.accept(0)
+        s.command(.Checkout)
+        s.git()
+        assert s.repo.branch == "main" && std.sys.Fs.read(path)? == b"two\n"
+        s.command(.NewBranch)
+        s.on_text("-d")
+        s.accept(0)
+        assert s.mode == .NewBranch && !s.status.is_empty()
+        s.cancel()
+        s.command(.DetachBranch)
+        s.on_text("v1")
+        s.accept(0)
+        let short = s.checkout.revision[0..7].clone()
+        s.command(.Checkout)
+        s.git()
+        assert s.repo.branch == short && std.sys.Fs.read(path)? == b"one\n" && s.repo.changes.is_empty()
+    }
+}
+
+test "Git branch names and relative commit ages" {
+    assert valid_branch("feature/notes") && valid_branch("fix-π")
+    for name in ["-a", "HEAD", "", ".private", "a..b", "a b", "a.lock", "x/.git", "x:y", "abc/", "a@\\b", "x\x00y"] {
+        assert !valid_branch(name)
+    }
+    assert commit_age(60, 0) == "1 minute ago" && commit_age(7300, 100) == "2 hours ago" && commit_age(100, 110) == "now"
+}

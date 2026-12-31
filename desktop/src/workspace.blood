@@ -1,0 +1,335 @@
+namespace bloodedit
+
+// Pause directory walking between UI frames. A query can be edited or abandoned
+// without finishing a scan. The same index backs Quick Open and Find in Files.
+const INDEX_LIMIT: u64 = 100000
+const RESULT_LIMIT: u64 = 10000
+const SEARCH_BYTES: u64 = 2097152
+
+struct Workspace {
+    epoch: u64 = 0
+    outstanding: u64 = 0
+    needs_sort: bool = false
+    walker: Option<walk.Walk> = .None
+    symbols: SymbolIndex = SymbolIndex {}
+    files: Vec<str> = []
+    paths: Vec<str> = []
+    seen: Set<str> = Set.new()
+    indexed: bool = false
+    open_only: bool = false
+    changed_only: bool = false
+    changes: Set<str> = Set.new()
+    from_tabs: bool = false
+    opened: Vec<str> = []
+    details: bool = false
+    use_ignore: bool = true
+    exclude: str = ""
+    include_globs: Vec<walk.Glob> = []
+    exclude_globs: Vec<walk.Glob> = []
+    canceled: bool = false
+    limited: bool = false
+    query: Option<editor.Query> = .None
+    needle: str = ""
+    replace: bool = false
+    replacement: str = ""
+    opts: editor.FindOptions = editor.FindOptions {}
+    next: u64 = 0
+    results: Vec<Choice> = []
+    rows: Vec<ResultRow> = []
+    as_tree: bool = false
+    cursor: u64 = 0
+    highlight: bool = false
+    top: u64 = 0
+    hidden: Set<str> = Set.new()
+    matched: u64 = 0
+    skipped: u64 = 0
+}
+
+fn Workspace.path(work: Workspace, index: u64, root: str) -> str {
+    if index < work.paths.len() { work.paths[index].clone() } else { clean(join(root, work.files[index])) }
+}
+
+fn Workbench.index_files(mut s: Workbench) { s.work.index_files(s.tree) }
+
+fn Workspace.index_files(mut w: Workspace, tree: Explorer) {
+    if tree.root.is_empty() || w.indexed || w.walker.is_some() { return }
+    let roots = tree.roots()
+    let opts = walk.Options.from_strs(roots.view_of())
+    opts.max_depth = .Some(64)
+    opts.gitignore = if w.use_ignore { .Always } else { .Never }
+    opts.no_ignore = !w.use_ignore
+    opts.hidden = true
+    for name in [".git", ".svn", ".hg", ".ref", "node_modules", ".blood", ".DS_Store"] {
+        opts.excludes.push(walk.Glob.parse(name))
+    }
+    w.walker = .Some(walk.Walk.new(move opts))
+}
+
+fn Workbench.refresh_index(mut s: Workbench) {
+    s.work.indexed = false
+    s.work.limited = false
+    s.work.files.clear()
+    s.work.paths.clear()
+    s.work.seen = Set.new()
+    s.work.walker = .None
+    if s.mode == .AllSymbols { s.workspace_symbols(); s.filter_choices(true) }
+    if s.side == .Search && s.side_visible { s.begin_search() }
+    else if s.mode == .QuickOpen { s.index_files() }
+}
+
+fn Workbench.begin_search(mut s: Workbench) {
+    s.work.epoch = 0
+    s.work.outstanding = 0
+    s.work.needs_sort = false
+    s.work.results.clear()
+    s.work.rows.clear()
+    s.work.cursor = 0
+    s.work.highlight = false
+    s.search_due = 0
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].search_page.is_none() { s.tabs[i].search_marks.clear(); s.tabs[i].search_pending = false }
+    }
+    s.work.hidden = Set.new()
+    s.work.top = 0
+    s.work.next = 0
+    s.work.skipped = 0
+    s.work.matched = 0
+    s.work.canceled = false
+    s.work.include_globs = search_patterns(s.filter)
+    s.work.exclude_globs = search_patterns(s.work.exclude)
+    s.work.query = editor.Query.compile(s.work.needle, s.work.opts)
+    s.work.opened.clear()
+    s.work.from_tabs = s.work.open_only || s.tree.root.is_empty()
+    if s.work.query.is_none() { return }
+    if s.work.from_tabs {
+        for tab in s.tabs {
+            if tab.path.is_empty() || tab.readonly { continue }
+            s.work.opened.push(tab.path.clone())
+        }
+    } else { s.index_files() }
+}
+
+fn Workspace.scanning(w: Workspace) -> bool {
+    w.query.is_some() && !w.canceled && w.results.len() < RESULT_LIMIT &&
+        (w.outstanding > 0 || (!w.from_tabs && w.walker.is_some()) || w.next < w.source_count())
+}
+
+fn Workbench.index_busy(s: Workbench) -> bool {
+    if s.word_refs.active { return true }
+    if s.mode == .AllSymbols {
+        return s.work.symbols.outstanding != 0 ||
+            (s.work.symbols.items.len() < SYMBOL_LIMIT && (s.work.walker.is_some() || s.work.symbols.next < s.work.files.len()))
+    }
+    if s.mode == .QuickOpen && s.work.walker.is_some() { return true }
+    s.side == .Search && s.side_visible && s.work.scanning()
+}
+
+// Walk emits forward slashes even on Windows, where relative_in returns
+// backslashes. Keep a single spelling for membership checks after edits.
+fn indexed_relative(rel: str) -> str {
+    if std.os.target() is .Windows { std.text.lower(rel.replace("\\", "/")) } else { rel.clone() }
+}
+
+fn Workspace.walk_batch(mut w: Workspace, tree: Explorer) needs { std.sys.Fs } {
+    let .Some(walker) = std.mem.replace(mut w.walker, .None) else { return }
+    for _ in 0..192u64 {
+        let .Some(e) = walker.next() else { w.indexed = true; break }
+        if e.kind != .File { continue }
+        if tree.grouped() {
+            let file = clean(e.path.to_str() ?? continue)
+            if !w.seen.insert(git_key(file)) { continue }
+            w.files.push(tree.relative(file))
+            w.paths.push(move file)
+        } else {
+            let rel = e.rel.to_str() ?? continue
+            let _ = w.seen.insert(indexed_relative(rel))
+            w.files.push(move rel)
+        }
+        if w.files.len() >= INDEX_LIMIT {
+            w.indexed = true
+            w.limited = true
+            break
+        }
+    }
+    if !w.indexed { w.walker = .Some(move walker) }
+}
+
+fn Workspace.search_batch(mut w: Workspace, tree: Explorer, tabs: [Tab]) -> Vec<u64> needs { std.sys.Fs } {
+    let updates: Vec<u64> = []
+    let .Some(query) = std.mem.replace(mut w.query, .None) else { return move updates }
+    let budget = SEARCH_BYTES
+    for _ in 0..24u64 {
+        if w.next >= w.source_count() || w.results.len() >= RESULT_LIMIT || budget == 0 { break }
+        let slot = w.next
+        w.next += 1
+        let file = if w.from_tabs { w.opened[slot].clone() } else { w.path(slot, tree.root) }
+        let rel = if w.from_tabs { join(tree.quick_folder(file), base(file)) } else { w.files[slot].clone() }
+        if !w.matches_source(tree, file, rel) { continue }
+        let text = ""
+        let opened = false
+        for i in 0..tabs.len() {
+            let tab = tabs[i]
+            if same_path(tab.path, file) {
+                text = tab.model.buffer.text()
+                opened = true
+                updates.push(i)
+                break
+            }
+        }
+        if !opened {
+            if w.from_tabs { continue }
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? { w.skipped += 1; continue }
+            let decoded = editor.decode(raw.view_of(), .LF) ?? { w.skipped += 1; continue }
+            text = decoded.text.clone()
+        }
+        budget -= std.num.min(budget, text.len())
+        w.match_file(query, file, rel, text)
+    }
+    w.query = .Some(move query)
+    if !w.scanning() { w.results.sort_by(result_order) }
+    move updates
+}
+
+fn Workbench.advance_index(mut s: Workbench) needs { std.sys.Fs } {
+    if s.word_refs.active { s.advance_references() }
+    if (!s.work.from_tabs || s.mode == .QuickOpen || s.mode == .AllSymbols) && s.work.walker.is_some() {
+        s.work.walk_batch(s.tree)
+        if s.mode == .QuickOpen && (!s.render || s.work.walker.is_none()) { s.filter_choices(false) }
+    }
+    if s.mode == .AllSymbols { if !s.io.active { s.scan_symbols() }; return }
+    if s.side != .Search || !s.side_visible || s.work.canceled || (s.io.active && !s.work.from_tabs) { return }
+    let count = s.work.results.len()
+    let selected = s.work.result_anchor()
+    let updates = s.work.search_batch(s.tree, s.tabs)
+    for i in updates { s.refresh_marks(i) }
+    if count == s.work.results.len() && s.work.scanning() { return }
+    s.work.rebuild_rows()
+    s.restore_result(selected)
+}
+
+// Adapted from Microsoft VS Code, strings.lcut and MatchImpl.preview (MIT).
+// JavaScript's word boundary here uses ASCII word characters. Walk Unicode
+// scalars, measuring the remaining length in UTF-16 code units.
+fn preview_start(line: str, offset: u64) -> u64 {
+    let first = std.num.min(offset, editor.indentation(line))
+    let start = first
+    let pos = first
+    let remaining = editor.utf16_len(line[first..offset])
+    let previous = false
+    while remaining >= 26 && pos < offset {
+        let c = line.byte(pos)
+        let word = c < 128 && editor.word_byte(c)
+        if previous != word { start = pos }
+        previous = word
+        remaining -= if c >= 240 { 2u64 } else { 1u64 }
+        pos += 1
+        while pos < offset && !line.is_char_boundary(pos) { pos += 1 }
+    }
+    start + std.num.min(offset - start, editor.indentation(line[start..offset]))
+}
+
+fn excerpt(line: str, offset: u64, limit: u64) -> (str, u64) {
+    // Match offsets come from the query. Searching the excerpt for the same
+    // word would always highlight its first occurrence on the line.
+    let start = preview_start(line, offset)
+    let end = std.num.min(line.len(), std.num.max(offset, start + limit))
+    while end > start && !line.is_char_boundary(end) { end -= 1 }
+    let clipped = start > editor.indentation(line)
+    let preview = if clipped { "…" } else { "" }
+    let before = preview.len() + offset - start
+    preview.push(line[start..end])
+    (move preview, before)
+}
+
+fn symbol(line: str, markdown: bool) -> Option<(str, str, u64)> {
+    let start = editor.indentation(line)
+    let rest = line[start..].trim().clone()
+    if rest.is_empty() { return .None }
+    if markdown {
+        if !rest.starts_with("#") { return .None }
+        let i: u64 = 0
+        while i < rest.len() && rest.byte(i) == 35 { i += 1 }
+        if i >= rest.len() || rest.byte(i) != 32 { return .None }
+        return .Some((rest[i..].trim().clone(), "heading", start + i + 1))
+    }
+    let offset = start
+    for _ in 0..8u64 {
+        let skip = false
+        for prefix in ["export ", "default ", "async ", "public ", "private ", "protected ", "static ", "pub ", "priv ", "abstract ", "declare ", "final ", "sealed ", "unsafe "] {
+            if rest.starts_with(prefix) {
+                let tail = rest[prefix.len()..].trim().clone()
+                offset += rest.len() - tail.len()
+                rest = move tail
+                skip = true
+                break
+            }
+        }
+        if !skip { break }
+    }
+    for keyword in ["fn", "function", "class", "interface", "type", "struct", "enum", "trait", "def", "impl", "func", "const", "namespace", "mod", "let", "var", "record", "sub"] {
+        let prefix = "$keyword "
+        if !rest.starts_with(prefix) { continue }
+        let tail = rest[prefix.len()..].trim().clone()
+        let end: u64 = 0
+        for j in 0..tail.len() {
+            let b = tail.byte(j)
+            if b <= 32 || b == 40 || b == 60 || b == 58 || b == 61 || b == 123 || b == 59 { break }
+            end += 1
+        }
+        if end == 0 { return .None }
+        let kind = match keyword {
+            "fn" | "function" | "def" | "func" | "sub" => "function"
+            "const" | "let" | "var" => if tail.contains("=>") { "function" } else { keyword.clone() }
+            _ => keyword.clone()
+        }
+        return .Some((tail[0..end].clone(), move kind, offset + rest.len() - tail.len()))
+    }
+    .None
+}
+
+fn Workbench.sync_symbols(mut s: Workbench) {
+    s.symbols.clear()
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    s.symbols = local_symbols(tab.model.buffer, tab.language_file())
+}
+
+fn symbol_choice(line: str, markdown: bool) -> Option<Choice> {
+    let .Some((name, kind, offset)) = symbol(line, markdown) else { return .None }
+    if offset > line.len() || !line.is_char_boundary(offset) { return .None }
+    let column = editor.utf16_len(line[0..offset]) + 1
+    .Some(Choice { title: move name, detail: move kind, pos: editor.Position { column } })
+}
+
+fn Workbench.remember(mut s: Workbench) {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    if tab.path.is_empty() { return }
+    let pos = tab.model.position()
+    let count = s.location.len()
+    if count > 0 && s.location[count - 1].path == tab.path && s.location[count - 1].pos == pos { return }
+    s.location.push(Spot { path: tab.path.clone(), pos })
+    if count >= 200 { s.location.drop_front(1) }
+    s.future.clear()
+}
+
+fn Workbench.history(mut s: Workbench, forward: bool) needs { std.sys.Fs } {
+    loop {
+        let next = if forward { (try s.future.pop()).ok() } else { (try s.location.pop()).ok() }
+        let .Some(spot) = next else { return }
+        let old = if s.has_file() {
+            let tab = s.tabs[s.active]
+            Spot { path: tab.path.clone(), pos: tab.model.position() }
+        } else { Spot { path: "", pos: editor.Position {} } }
+        if old.path == spot.path && old.pos == spot.pos { continue }
+        if s.open_file(spot.path) {
+            s.tabs[s.active].vector_source()
+            s.tabs[s.active].model.goto(spot.pos)
+            if !old.path.is_empty() {
+                if forward { s.location.push(move old) } else { s.future.push(move old) }
+            }
+            s.reveal()
+            return
+        }
+    }
+}

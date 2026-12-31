@@ -1,0 +1,10 @@
+{
+  "name": "bloodedit-language-servers",
+  "private": true,
+  "description": "Optional language servers for the local Bloodedit profile",
+  "dependencies": {
+    "pyright": "1.1.414",
+    "typescript": "5.9.3",
+    "typescript-language-server": "5.1.3"
+  }
+}

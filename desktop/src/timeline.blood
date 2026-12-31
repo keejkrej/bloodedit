@@ -1,0 +1,140 @@
+namespace bloodedit
+
+struct TimelineItem {
+    at: i64
+    local: bool
+    index: u64
+}
+
+struct VersionTarget {
+    file: str
+    entry: FileVersion
+}
+
+struct FileTimeline {
+    options: HistoryOptions = HistoryOptions {}
+    date: str = ""
+    pinned: str = ""
+    path: str = ""
+    show_saved: bool = true
+    show_git: bool = true
+    list: VersionList = VersionList {}
+    rows: Vec<TimelineItem> = []
+    selected: u64 = 0
+    compare: Option<VersionTarget> = .None
+    target: Option<VersionTarget> = .None
+    picker: Vec<Choice> = []
+    destination: str = ""
+    deleting: bool = false
+}
+
+fn history_date(wall: i64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: wall }
+    let dt = std.time.local(stamp) ?? std.time.utc(stamp)
+    let pm = if dt.time.hour >= 12 { "PM" } else { "AM" }
+    let hour = (dt.time.hour + 11) % 12 + 1
+    let minute = if dt.time.minute < 10 { "0${dt.time.minute.to_u64()}" } else { "${dt.time.minute.to_u64()}" }
+    "${std.time.month_long(dt.date.month)} ${dt.date.day.to_u64()}, ${dt.date.year} at $hour:$minute $pm"
+}
+
+fn history_entry(s: Workbench, label: str, automatic: bool) -> FileVersion {
+    FileVersion { id: 0, at: s.wall_seconds, date: s.versions.date.clone(), label: label.clone(), automatic, bytes: 0, checksum: 0 }
+}
+
+fn Workbench.tracks_file(s: Workbench, index: u64) -> bool {
+    if index >= s.tabs.len() || s.render || s.home.is_empty() || s.versions.options.entries == 0 { return false }
+    let tab = s.tabs[index]
+    let path = tab.path
+    if path.is_empty() || tab.readonly || in_folder(path, s.home) ||
+        (tab.picture is .Some(pic) && !pic.vector) { return false }
+    let patterns = s.versions.options.exclude.view_of()
+    !matches_paths(patterns, s.tree.relative(path, false).replace("\\", "/")) &&
+        !matches_paths(patterns, path.replace("\\", "/"))
+}
+
+fn Workbench.keep_version(mut s: Workbench, index: u64, name: str, automatic: bool) -> bool needs { std.sys.Fs } {
+    if (automatic && !s.prefs.local_history) || !s.tracks_file(index) { return false }
+    let path = s.tabs[index].path.clone()
+    let max = s.versions.options.max_bytes
+    if (automatic && s.tabs[index].original.len() > max) || s.tabs[index].model.buffer.len() > max * 3 { return false }
+    if !s.ensure_home() { return false }
+    let meta = history_entry(s, name, automatic)
+    let ok = if automatic {
+        store_version(s.home, path, s.tabs[index].original.view_of(), meta, s.versions.options)
+    } else {
+        let data = s.tabs[index].model.bytes()
+        store_version(s.home, path, data.view_of(), meta, s.versions.options)
+    }
+    if !ok {
+        if automatic { s.notice("The file was saved, but its local history could not be updated.") }
+        return false
+    }
+    if same_path(path, s.versions.path) {
+        s.versions.list = versions_for(s.home, path)
+        s.merge_timeline()
+    }
+    true
+}
+
+fn Workbench.merge_timeline(mut s: Workbench) {
+    let rows: Vec<TimelineItem> = []
+    if s.versions.show_saved {
+        for i in 0..s.versions.list.items.len() {
+            rows.push(TimelineItem { local: true, index: i, at: s.versions.list.items[i].at })
+        }
+    }
+    if s.versions.show_git {
+        for i in 0..s.repo.history.len() {
+            rows.push(TimelineItem { local: false, index: i, at: s.repo.history[i].ordinal.to_i64() })
+        }
+    }
+    rows.sort_by(|a: TimelineItem, b: TimelineItem| -> Ordering {
+        if a.at != b.at { b.at.cmp(a.at) }
+        else if a.local != b.local { if a.local { .Less } else { .Greater } }
+        else { a.index.cmp(b.index) }
+    })
+    s.versions.rows = move rows
+    s.history_top = 0
+    if s.aux.showing(.Timeline) { s.aux.top = 0 }
+}
+
+@derive(Copy, Eq, Show)
+enum HistoryCommand { Create, RestorePicker, FromEditor, Settings, Compare, Previous, Select, Selected, Show, Restore, Reveal, Rename, Delete }
+
+fn Workbench.timeline_path(s: Workbench) -> str {
+    if !s.versions.pinned.is_empty() { return s.versions.pinned.clone() }
+    if !s.has_file() { return "" }
+    let tab = s.tabs[s.active]
+    if !tab.history_source.is_empty() { return tab.history_source.clone() }
+    if tab.comparison is .Some(d) && !d.path.is_empty() { return d.path.clone() }
+    tab.path.clone()
+}
+
+fn Workbench.read_timeline(mut s: Workbench) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = s.timeline_path()
+    if !same_path(s.versions.path, path) { s.versions.selected = 0 }
+    s.versions.path = path.clone()
+    s.versions.list = versions_for(s.home, path)
+    s.repo.history.clear()
+    // A standalone file or a folder without Git still has a local timeline.
+    if !path.is_empty() && s.tree.in_workspace(path) && std.sys.which("git", .BinaryOnly) is .Some(exe) {
+        let local = Repository { root: parent(path) }
+        local.history_for(exe, path)
+        s.repo.history = std.mem.replace(mut local.history, [])
+    }
+    s.merge_timeline()
+}
+
+fn Workbench.timeline_commit(mut s: Workbench, index: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if index >= s.repo.history.len() || s.versions.path.is_empty() { return }
+    let path = s.versions.path.clone()
+    let oid = s.repo.history[index].path.clone()
+    let .Some(exe) = std.sys.which("git", .BinaryOnly) else { s.notice("Git was not found on PATH."); return }
+    let local = Repository { root: parent(path) }
+    let .Some(out) = local.run(exe, ["show", "--no-textconv", "--no-ext-diff", "--format=medium", oid.clone(), "--", path.clone()]) else {
+        s.notice("Unable to read this revision.")
+        return
+    }
+    s.document("${base(path)} (${oid[0..7]})", out, "diff")
+    if s.has_file() && s.tabs[s.active].readonly { s.tabs[s.active].history_source = move path }
+}

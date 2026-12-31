@@ -1,0 +1,605 @@
+namespace bloodedit
+
+const VERSION: str = "0.1.0"
+const HELP: str = """
+Bloodedit — native Blood workbench
+
+Usage: bloodedit [options] [folder] [files...]
+
+  -d, --diff OLD NEW              Compare two files side by side
+  -g, --goto FILE:LINE[:COLUMN]   Open a file at a one-based UTF-16 position
+  -n, --new-window                Open a separate window (the default)
+  --light                         Start in Light 2026
+  --theme NAME                    Start with a named color theme
+  --no-profile                    Skip persisted user settings and session restoration
+  --profile NAME                  Open a named local profile, creating it if needed
+  --size WIDTHxHEIGHT             Initial window size in logical pixels
+  --view NAME                     Open menu, selection-menu, editor-menu, explorer-menu, tab-menu,
+                                  multicursor, accounts, manage, profiles,
+                                  notifications, change, switcher, goto, empty, welcome, walkthrough, recent, image, peek-definition, peek-references, markdown-source, markdown, markdown-side,
+                                  commands, files, find, replace, search, language-mode, resource-language, resource-associate,
+                                  search-details, replace-files, symbols, all-symbols, outline, secondary, problems,
+                                  rename, references, hover, settings, suggest, quick-fix, split, groups,
+                                  themes, snippets, extensions, vsix, keybindings, source, source-history, source-menu, source-diff, branches, debug, terminal,
+                                  merge-conflicts, merge-current, merge-compare, merge-editor, merge-incoming, merge-both, merge-next, merge-resolved,
+                                  pinned, sticky, breadcrumbs, new-file, new-folder or rename-file
+  --terminal-log FILE             Display a VT transcript without starting a shell
+  --query TEXT                    Populate the chosen search field
+  --headless-render PATH          Render a PNG offscreen
+  --frames N                      Limit headless frames
+  -v, --version                   Print the version
+  -h, --help                      Show this help
+"""
+
+fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let theme_name = ""
+    let view = ""
+    let transcripts: Vec<str> = []
+    let query = ""
+    let literal = false
+    let jump = false
+    let i: u64 = 0
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if !literal && !jump {
+            match arg {
+                "-h" | "--help" => { std.sys.Stdio.write_out(HELP) ?? (); return .Some(0) }
+                "-v" | "--version" => { std.sys.Stdio.write_out("Bloodedit $VERSION\n") ?? (); return .Some(0) }
+                "-d" | "--diff" => {
+                    if i + 1 >= args.len { std.sys.Stdio.eprintln("Expected two files after --diff"); return .Some(2) }
+                    if s.tree.root.is_empty() { s.folder(parent(absolute(args[i + 1]))) }
+                    if !s.compare_files(args[i], args[i + 1]) { std.sys.Stdio.eprintln(s.message); return .Some(1) }
+                    i += 2
+                    continue
+                }
+                "-g" | "--goto" => { jump = true; continue }
+                "-n" | "--new-window" => continue
+                "--light" => { theme_name = "Light 2026"; continue }
+                "--no-profile" => continue
+                "--profile" => {
+                    if i >= args.len || !profile_name(args[i]) { std.sys.Stdio.eprintln("Invalid Bloodedit profile name."); return .Some(2) }
+                    i += 1
+                    continue
+                }
+                "--" => { literal = true; continue }
+                "--size" => {
+                    if i >= args.len { std.sys.Stdio.eprintln("Expected WIDTHxHEIGHT"); return .Some(2) }
+                    let fields = args[i].split("x")
+                    if fields.len() != 2 { std.sys.Stdio.eprintln("Expected WIDTHxHEIGHT"); return .Some(2) }
+                    let w = std.num.parse_u64(fields[0]) ?? 0
+                    let h = std.num.parse_u64(fields[1]) ?? 0
+                    if w < 540 || h < 350 || w > 3840 || h > 2160 {
+                        std.sys.Stdio.eprintln("Window size must be between 540x350 and 3840x2160.")
+                        return .Some(2)
+                    }
+                    s.width = w.to_f32()
+                    s.height = h.to_f32()
+                    i += 1
+                    continue
+                }
+                "--view" | "--terminal-log" | "--theme" | "--query" | "--headless-render" | "--frames" => {
+                    if i >= args.len { std.sys.Stdio.eprintln("Missing value after $arg"); return .Some(2) }
+                    if arg == "--headless-render" { s.render = true }
+                    if arg == "--view" { view = args[i].clone() }
+                    if arg == "--terminal-log" { transcripts.push(args[i].clone()) }
+                    if arg == "--theme" { theme_name = args[i].clone() }
+                    if arg == "--query" { query = args[i].clone() }
+                    i += 1
+                    continue
+                }
+                _ => if arg.starts_with("-") { std.sys.Stdio.eprintln("Unknown option: $arg"); return .Some(2) }
+            }
+        }
+        let (path, pos) = if jump { goto_target(arg) } else { (arg.clone(), editor.Position {}) }
+        if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .Dir {
+            if s.tree.root.is_empty() { s.folder(path) } else { let _ = s.add_folder(path) }
+        } else if !jump && ext(path) == "code-workspace" && (std.sys.Fs.exists(path) ?? false) {
+            if !s.open_workspace(path) { std.sys.Stdio.eprintln("Unable to load workspace: $path"); return .Some(1) }
+        } else {
+            if s.tree.root.is_empty() {
+                let folder = parent(absolute(path))
+                if !folder.is_empty() { s.folder(folder) }
+            }
+            if s.open_file(path, false, true) && jump {
+                s.tabs[s.active].vector_source()
+                s.tabs[s.active].model.goto(pos)
+                s.reveal()
+            }
+        }
+        jump = false
+    }
+    if jump { std.sys.Stdio.eprintln("Expected a file after --goto"); return .Some(2) }
+    if !theme_name.is_empty() && !s.use_theme(theme_name) {
+        std.sys.Stdio.eprintln("Unknown or invalid color theme: $theme_name")
+        return .Some(2)
+    }
+    if !transcripts.is_empty() {
+        for file in transcripts {
+            if !s.open_transcript(file) { std.sys.Stdio.eprintln("Cannot open terminal transcript: $file"); return .Some(1) }
+        }
+    }
+    match view {
+        "" => {}
+        "commands" => s.pick(.Commands, query)
+        "menu" => s.pick(.Menu(0))
+        "selection-menu" => s.pick(.Menu(2))
+        "explorer-multiple" | "explorer-multiple-menu" => {
+            s.focus_tree = true
+            for i in 0..s.tree.rows.len() {
+                if s.tree.rows[i].path == s.tree.selected && i + 1 < s.tree.rows.len() { s.tree.choose(i + 1, false, true); break }
+            }
+            if view == "explorer-multiple-menu" {
+                s.anchor_x = 108.0
+                s.anchor_y = 150.0
+                s.pick(.Menu(10))
+                s.focus_tree = true
+            }
+        }
+        "explorer-menu" | "editor-menu" | "tab-menu" => {
+            let index = if view == "explorer-menu" { 10u64 } else if view == "tab-menu" { 11u64 } else { 9u64 }
+            s.anchor_x = if index == 10 { 108.0 } else if index == 11 { 398.0 } else { 507.0 }
+            s.anchor_y = if index == 10 { 127.0 } else if index == 11 { 51.0 } else { 99.0 }
+            if index == 9 && s.has_file() { s.tabs[s.active].model.goto(editor.Position { line: 1, column: 12 }) }
+            s.pick(.Menu(index))
+            s.focus_tree = index == 10
+        }
+        "accounts" => s.pick(.Menu(20))
+        "manage" => s.pick(.Menu(21))
+        "profiles" => s.choose_profile()
+        "multicursor" => if s.has_file() {
+            let i = s.active
+            let end = s.tabs[i].model.buffer.start(6)
+            s.tabs[i].model.select(editor.Selection { caret: end })
+            let _ = s.tabs[i].model.cursors_at_line_ends()
+        }
+        "notifications" => { if !query.is_empty() { s.notice(query) }; s.notification_action(.Notifications) }
+        "change" => { let _ = s.repo.local_status(s.tree.root); s.next_hunk(true, true) }
+        "files" => s.pick(.QuickOpen, query)
+        "file-references" => {
+            let path = if query.is_empty() { s.selected_path() } else { absolute(join(s.tree.root, query)) }
+            s.find_file_refs(path)
+            if s.render { for _ in 0..200u64 { if !s.refs.active { break }; s.file_reference_batch() } }
+        }
+        "breadcrumbs" => s.breadcrumb(0)
+        "new-file" | "new-folder" | "rename-file" => {
+            s.name_prompt(if view == "new-file" { .NewFile } else if view == "new-folder" { .NewFolder } else { .Rename })
+            if !query.is_empty() && is_name(s.mode) {
+                let _ = s.prompt.insert(query)
+                s.prompt_changed()
+            }
+        }
+        "pinned" => if s.has_file() { let index = s.active; s.pin(index) }
+        "find" | "find-next" | "replace" => {
+            s.pick(if view == "replace" { .Replace } else { .Find }, query)
+            s.prompt.navigate(.Bottom, false)
+            if view == "find-next" { s.find_step(true) }
+        }
+        "search" | "search-first" | "search-next" | "search-tree" | "search-editor" => {
+            s.work.as_tree = view == "search-tree"
+            s.pick(.WorkspaceSearch, query)
+            s.prompt.navigate(.Bottom, false)
+        }
+        "search-details" => { s.pick(.WorkspaceSearch, query); s.search_fields(2) }
+        "replace-files" => { s.work.replace = true; s.pick(.WorkspaceSearch, query) }
+        "symbols" => s.pick(.Symbols, query)
+        "all-symbols" => s.pick(.AllSymbols, query)
+        "outline" => { s.outline = true; s.sync_symbols() }
+        "problems" => { s.panel_open(.Problems, false); s.problems.query = query.clone() }
+        "keybindings" => { s.pick(.Keybindings, query); s.prompt.navigate(.Bottom, false) }
+        "themes" => s.pick(.Theme, query)
+        "snippets" => s.pick(.Snippets, query)
+        "vsix" => { s.side = .Extensions; s.side_visible = true; s.preview_vsix(absolute(query)) }
+        "extensions" | "extension" | "extension-features" | "extension-snippets" => {
+            s.side = .Extensions
+            s.pick(.ExtensionFilter, query)
+            s.prompt.navigate(.Bottom, false)
+            if view != "extensions" && !s.addons.matches.is_empty() {
+                let pick = s.addons.matches[0]
+                for i in s.addons.matches {
+                    if s.addons.items[i].name.len() < s.addons.items[pick].name.len() { pick = i }
+                }
+                s.show_extension(pick)
+                if view != "extension" { s.extension_tab(if view == "extension-snippets" { 2u64 } else { 1u64 }) }
+            }
+        }
+        "language-mode" => s.pick(.Language, query)
+        "resource-language" => s.pick(.SettingsLanguage, query)
+        "resource-associate" => s.pick(.AssociateLanguage, query)
+        "settings" => s.pick(.Settings, query)
+        "settings-tab" | "keybindings-tab" => {
+            s.pick(if view == "settings-tab" { .Settings } else { .Keybindings }, query)
+            s.dock_preferences()
+        }
+        "branches" => { let _ = s.repo.local_status(s.tree.root); s.branches(.Switch) }
+        "merge-conflicts" => {}
+        "merge-editor" | "merge-incoming" | "merge-both" | "merge-next" | "merge-resolved" => {
+            s.open_merge()
+            if view != "merge-editor" { s.choose_merge(0, .Incoming) }
+            if view == "merge-both" || view == "merge-next" || view == "merge-resolved" { s.choose_merge(0, .IncomingThenCurrent) }
+            if view == "merge-next" || view == "merge-resolved" { s.next_conflict(true, true) }
+            if view == "merge-resolved" { s.choose_merge(1, .Current) }
+        }
+        "merge-current" | "merge-compare" => {
+            s.conflict_action(if view == "merge-current" { .Current } else { .Compare }, .Some(0))
+        }
+        "source" | "source-history" | "source-menu" | "source-diff" => {
+            s.side = .Source
+            if !s.repo.local_status(s.tree.root) { s.repo.error = "Unable to read the Git repository." }
+            else {
+                s.repo.read_graph()
+                if view == "source" { s.mode = .CommitInput }
+                if view == "source-history" { let root = s.repo.root.clone(); let _ = s.repo.view.graph.toggle(root, 1) }
+                if view == "source-menu" { s.anchor_x = s.dimensions().sidebar.w - 24.0; s.anchor_y = 63.0; s.pick(.Menu(24)) }
+                if view == "source-diff" {
+                    let path = if s.has_file() { s.tabs[s.active].path.clone() } else { "" }
+                    for j in 0..s.repo.changes.len() {
+                        let change = s.repo.changes[j]
+                        if !change.staged && same_path(clean(join(s.repo.root, change.rel)), path) {
+                            s.repo.view.active = change.rel.clone()
+                            let _ = s.local_diff(j)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        "debug" => { s.side = .Run; s.panel = .DebugConsole; s.panel_visible = true; s.pick(.DebugInput) }
+        "terminal" => {
+            s.panel_open(.Terminal, false)
+            if s.render { s.console.create = false }
+            if !query.is_empty() && s.console.active() { s.console.find.needle = query.clone(); s.find_terminal() }
+        }
+        "sticky" => if s.has_file() {
+            let at = s.tabs[s.active].model.position().line
+            s.tabs[s.active].top = at
+        }
+        "secondary" => s.show_auxiliary(if query == "editors" { .OpenEditors } else if query == "timeline" { .Timeline } else if query == "outline" { .Outline } else { .Empty })
+        "split" => s.split_editor()
+        "switcher" => s.switch_recent(true)
+        "goto" => s.pick(.GoLine, query)
+        "peek-references" => s.references_in_file()
+        "peek-definition" => s.local_definition(false, true)
+        "empty" => s.welcome = false
+        "welcome" | "walkthrough" => {
+            s.welcome = true
+            if view == "walkthrough" { s.walkthrough = 1 }
+        }
+        "recent" => s.pick(.OpenRecent, query)
+        "image" => {
+            let percent = std.num.parse_u64(query) ?? 0
+            if percent >= 10 && percent <= 2000 { s.picture_move(false, .ImageScale(percent), 0.0, 0.0) }
+        }
+        "inspect-scopes" => s.inspect_scopes()
+        "svg-source" => s.show_vector(false)
+        "color-picker" => { s.show_vector(false); s.open_color(.Some(0)) }
+        "markdown-source" => {}
+        "markdown" | "markdown-side" => s.open_markdown(view == "markdown-side", (std.num.parse_u64(query) ?? 0).to_f32())
+        "groups" => if s.tabs.len() >= 3 {
+            let last = s.active
+            s.split_editor()
+            s.activate(0)
+            s.activate(last)
+        }
+        "inline" | "inline-word" | "inline-accepted" => {
+            if s.render && s.has_file() && !query.is_empty() && !s.tabs[s.active].readonly {
+                let _ = s.tabs[s.active].model.insert(query)
+                s.changed()
+            }
+            s.trigger_inline()
+            if view == "inline-word" { s.inline_accept(.InlineWord) }
+            else if view == "inline-accepted" { s.inline_accept(.InlineAccept) }
+        }
+        "suggest" => s.suggest(true)
+        "quick-fix" => s.show_fixes(.QuickFix)
+        "rename" => s.begin_rename()
+        "rename-preview" => {
+            if s.has_file() { s.activate(0) }
+            s.begin_rename()
+            if s.mode == .RenameSymbol { s.prompt = editor.Model.new(query); s.rename_in_file(true) }
+        }
+        "references" => s.references_in_file()
+        "hover" => s.local_definition(true)
+        _ => { std.sys.Stdio.eprintln("Unknown view: $view"); return .Some(2) }
+    }
+    if s.render { s.capture_view = move view }
+    .None
+}
+
+fn goto_target(arg: str) -> (str, editor.Position) {
+    let pieces = arg.split(":")
+    let n = pieces.len()
+    if n < 2 { return (arg.clone(), editor.Position {}) }
+    let last = std.num.parse_u64(pieces[n - 1]) ?? return (arg.clone(), editor.Position {})
+    let line = last
+    let column: u64 = 1
+    let cut = arg.len() - pieces[n - 1].len() - 1
+    if n > 2 && (try std.num.parse_u64(pieces[n - 2])).ok() is .Some(number) {
+        line = number
+        column = last
+        cut -= pieces[n - 2].len() + 1
+    }
+    (arg[0..cut].clone(), editor.Position { line, column })
+}
+
+fn shell(s: Workbench, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, s.title(), ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: s.width, h: s.height }
+            min: .Some(ui.Size { w: 540.0, h: 350.0 })
+            toolbar: if std.os.target() is .Windows { .Unified {} } else { .None }
+        }
+        capacity: 512
+    })
+    sh.on_close(.RequestClose)
+    sh.on_quit(.RequestClose)
+    sh.on_change { info => .Resize(info) }
+    if s.save_ticks > 0 { sh.every("autosave", std.time.millis(500), .AutoSave) }
+    if s.console.running() {
+        sh.every("terminal", std.time.millis(if s.panel_visible && s.panel == .Terminal { 28i64 } else { 145i64 }), .TerminalPoll)
+    }
+    if !s.render && (!s.tree.root.is_empty() || s.has_file()) {
+        sh.every("files", std.time.millis(1200), .PollFiles)
+    }
+    if s.history.due != 0 && !s.render { sh.at("history", s.history.due, .HistoryTimeout) }
+    if s.ghost.due != 0 && !s.render { sh.at("inline", s.ghost.due, .InlineTimeout) }
+    if s.auto_scroll_drag() { sh.every("drag", std.time.millis(43), .DragScroll) }
+    if s.hover_due != 0 && !s.render { sh.at("hover", s.hover_due, .HoverTimeout) }
+    if s.active_options().editor.blink && !s.render && s.has_file() && !s.welcome && !s.focus_tree && !s.in_terminal() && s.mode == .Normal {
+        sh.every("blink", std.time.millis(530), .Blink)
+    }
+    if s.debug.active { sh.every("debug", std.time.millis(43), .DebugPoll) }
+    if s.ls.running || !s.services.parked.is_empty() { sh.every("language", std.time.millis(56), .LanguagePoll) }
+    if s.search_due != 0 && !s.render { sh.at("search-edits", s.search_due, .RefreshResults) }
+    if s.lines_due != 0 && !s.render { sh.at("diff", s.lines_due, .RefreshLines) }
+    if s.io.pending > 0 || s.index_busy() || !s.searches.is_empty() || s.refs.active { sh.every("index", std.time.millis(12), .Index) }
+    if s.host == 0 { sh.every("start", std.time.millis(5), .Init) }
+    else if s.message_time > 0 { sh.every("tick", std.time.millis(500), .Tick) }
+}
+
+fn draw(_id: ui.app.Main, s: Workbench, mut v: ui.View<Msg>) {
+    let l = layout(s, v.width(), v.height())
+    let p = render(s, l)
+    v.stack("workbench", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.describe(0u8, s.title())
+        p.show(mut v)
+    }
+    let hover = s.hover
+    let dragging = s.drag != .None
+    let nodes = s.drag is .Node(_) || s.drag == .TextMove
+    let (mx, my) = (s.mouse_x, s.mouse_y)
+    v.on_input { move e =>
+        let (x, y, mods) = (e.x, e.y, e.mods)
+        match e.kind {
+            .Down { button, clicks } => .Send(.Down { action: p.hit(x, y), x, y, clicks, mods, button })
+            .Move => {
+                let action = p.hit(x, y)
+                let moved = action == .Edit && (x - mx > 3.0 || mx - x > 3.0 || y - my > 3.0 || my - y > 3.0)
+                if action != hover || dragging || moved { .Send(.Move { x, y, action }) } else { .Take }
+            }
+            .Leave => .Send(.Move { x, y, action: .None })
+            .Up { .. } => .Send(.PointerUp { x, y, action: p.hit(x, y), copy: mods.cmd })
+            .Cancel => .Send(.CancelDrag)
+            .Wheel { dx, dy, .. } => .Send(.Wheel { x, y, dx, dy, mods })
+            .Key { key, .. } => .Send(.Key { key, mods })
+            .Mods => if nodes { .Send(.CopyDrag(mods.cmd)) } else if !mods.cmd { .Send(.ReleaseCtrl) } else { .Pass }
+            .Text { text } => .Send(.Text(text.clone()))
+            .Composing { text, .. } => .Send(.Compose(text.clone()))
+            _ => .Pass
+        }
+    }
+}
+
+fn render(s: Workbench, l: Layout) -> Surface {
+    let base_theme = s.custom_theme ?? theme(s.light)
+    let t = if s.mode == .Theme { s.preview_colors ?? base_theme } else { base_theme }
+    t.guides = s.active_options().editor.guides
+    t.colorize = s.active_options().editor.brackets
+    let p = Surface { t, hover: s.hover, inputs: s.inputs.clone() }
+    p.box(rect(0.0, 0.0, l.w, l.h), t.chrome)
+    if !s.zen {
+        draw_title(s, l, mut p)
+        draw_activity(s, l, mut p)
+        if s.side_visible { draw_side(s, l, mut p) }
+        draw_auxiliary(s, l, mut p)
+        draw_status(s, l, mut p)
+    }
+    draw_tabs(s, l, mut p)
+    if s.has_file() && s.in_refactor() && s.refactor.preview is .Some(d) {
+        draw_comparison(s, s.tabs[s.active], d, l, mut p)
+    } else if s.has_file() && !s.welcome { draw_editor(s, s.tabs[s.active], l, mut p) }
+    else { draw_welcome(s, l, mut p) }
+    draw_split(s, l, mut p)
+    draw_panel(s, l, mut p)
+    draw_debug_bar(s, l, mut p)
+    draw_overlays(s, l, mut p)
+    draw_tooltip(s, l, mut p)
+    draw_scope_inspector(s, l, mut p)
+    draw_color_picker(s, mut p)
+    draw_inline_actions(s, l, mut p)
+    draw_tab_drag(s, l, mut p)
+    draw_tree_drag(s, l, mut p)
+    draw_view_drag(s, l, mut p)
+    draw_notifications(s, l, mut p)
+    move p
+}
+
+fn update(mut s: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Init { cmds.focus(ui.key("workbench")) }
+    else if msg is .TerminalPoll { s.console.tick = true }
+    else if msg is .PollFiles { s.poll = true }
+    else if msg is .LanguagePoll { s.ls.tick = true }
+    else if msg is .DebugPoll { s.debug.tick = true }
+    else if msg is .ToggleWindow { cmds.fullscreen() }
+    else { s.events.push(move msg) }
+}
+
+fn run(mut s: Workbench) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let requests = std.sync.Channel.new<ScanRequest>(SEARCH_QUEUE)
+    let replies = std.sync.Channel.new<ScanReply>(SEARCH_QUEUE)
+    let code = scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..SEARCH_WORKERS { workers.push(fork { scan_worker(requests, replies) }) }
+        s.io.active = true
+        let result = run_window(mut s, requests, replies)
+        requests.close()
+        replies.close()
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+        result
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+    code
+}
+
+fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies: std.sync.Channel<ScanReply>) -> u8
+    needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock } {
+    if s.render {
+        while s.index_busy() { s.advance_index(); s.io_search(requests, replies, true) }
+        if s.capture_view == "search-first" || s.capture_view == "search-next" { s.next_result(true) }
+        if s.capture_view == "search-next" { s.next_result(true) }
+        if s.capture_view == "search-editor" {
+            s.search_document()
+            while !s.searches.is_empty() { s.pump_searches(); s.io_search(requests, replies, true) }
+        }
+    }
+    let handles: Vec<Option<pty.Pty>> = Vec.new_linear()
+    for _ in 0..s.console.sessions.len() { handles.push_linear(.None) }
+    defer close_terminals(move handles)
+    let server: Option<std.sys.PipeChild> = .None
+    defer end_child(move server)
+    let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+    defer close_language_pipes(move parked)
+    let adapter = DebugHost {}
+    defer adapter.close()
+    let markdown_images = MdTextures {}
+    let primary_picture = PhotoTexture {}
+    let secondary_picture = PhotoTexture {}
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(CODICON, join(s.assets, "codicon.ttf"))
+    r.font(SETI, join(s.assets, "seti.ttf"))
+    r.font(CODE, if std.os.target() is .Windows { "Consolas" } else if std.os.target() is .MacOs { "Menlo" } else { "DejaVu Sans Mono" })
+    if std.os.target() is .Windows {
+        let path = join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Fonts\\consolab.ttf")
+        r.font(BOLD_CODE, if std.sys.Fs.exists(path) ?? false { path.clone() } else { "Consolas" })
+        let italic = join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Fonts\\consolai.ttf")
+        r.font(ITALIC_CODE, if std.sys.Fs.exists(italic) ?? false { italic.clone() } else { "Consolas" })
+    } else { r.font(BOLD_CODE, if std.os.target() is .MacOs { "Menlo Bold" } else { "DejaVu Sans Mono Bold" }) }
+    while r.next(mut s, shell, draw, update) {
+        if r.has_open_error(ui.app.MAIN) { return 2 }
+        s.now_ns = r.now_ns()
+        let wall = std.time.wall_ns()
+        if wall / 1000000000 != s.wall_seconds || s.versions.date.is_empty() {
+            s.wall_seconds = wall / 1000000000
+            s.versions.date = history_date(wall)
+        }
+        if s.host == 0 && r.is_open(ui.app.MAIN) {
+            s.host = r.window_handle(ui.app.MAIN)
+            let _ = r.send(mut s, ui.app.MAIN, .Init, update)
+            caption(s)
+            s.extension_icons.load(mut r, s.assets)
+            r.invalidate_all()
+            if std.os.target() is .Windows && !s.render { let _ = Caption.accept_drop(Caption.hwnd(s.host)) }
+        }
+        if s.shell_files() { caption(s); r.invalidate_all() }
+        if s.poll && s.protect_edits() { r.invalidate_all() }
+        if s.poll && s.load_services() { r.invalidate_all() }
+        if s.poll && s.load_trust() { r.invalidate_all() }
+        if s.poll && s.poll_files() {
+            if s.repo.pending != .Idle { s.git() }
+            r.invalidate_all()
+        }
+        if s.debug.tick && s.pump_debug(mut adapter) { r.invalidate_all() }
+        if s.console.tick {
+            s.console.tick = false
+            if s.pump_terminals(mut handles) { r.invalidate_all() }
+        }
+        if !s.events.is_empty() {
+            let events = std.mem.replace(mut s.events, [])
+            let old_cursor = s.pointer_cursor()
+            let old_mode = s.mode
+            let old_width = s.width
+            let was_zen = s.zen
+            for msg in events { handle(mut s, msg.clone()); if s.quit { return 0 } }
+            s.io_search(requests, replies, false)
+            if s.new_window {
+                s.new_window = false
+                if !s.render && !s.spawn_window() { s.notice("Cannot open a new Bloodedit window.") }
+                s.profiles.next = ""
+                s.window_path = ""
+            }
+            if s.recovery.urgent { let _ = s.protect_edits() }
+            if s.profile_dirty {
+                s.profile_dirty = false
+                if !s.write_profile() { s.notice("Cannot write Bloodedit settings.") }
+            }
+            if s.repo.pending != .Idle { s.git() }
+            if s.debug.start || !s.debug.transport.out.is_empty() { let _ = s.pump_debug(mut adapter) }
+            if s.console.create || s.console.kill.is_some() || s.console.running() { let _ = s.pump_terminals(mut handles) }
+            if s.host != 0 && !s.render && old_cursor != s.pointer_cursor() {
+                let _ = ui.WindowHost.set_cursor(s.host, s.pointer_cursor().raw())
+            }
+            if s.mode != old_mode || s.width != old_width || was_zen != s.zen { caption(s) }
+            if s.fullscreen {
+                s.fullscreen = false
+                let _ = r.send(mut s, ui.app.MAIN, .ToggleWindow, update)
+            }
+            if s.quit { return 0 }
+            r.invalidate_all()
+        }
+        if s.prompt_trust() { r.invalidate_all() }
+        if s.language_frame(mut server, mut parked) { r.invalidate_all() }
+        if s.refresh_comparison() { r.invalidate_all() }
+        if s.refresh_markdown() { r.invalidate_all() }
+        if s.refresh_media(mut r, mut markdown_images) { r.invalidate_all() }
+        if s.refresh_color_image(mut r) { r.invalidate_all() }
+        if s.sync_font(mut r) { r.invalidate_all() }
+        if s.refresh_tokens() { r.invalidate_all() }
+        if s.refresh_folding() { r.invalidate_all() }
+        if s.refresh_rows() { r.invalidate_all() }
+        if s.measure_documentation() { r.invalidate_all() }
+        if s.measure_fields() { r.invalidate_all() }
+        if s.measure_labels() { r.invalidate_all() }
+        if s.refresh_picture(mut r, mut primary_picture, false) { r.invalidate_all() }
+        if s.refresh_picture(mut r, mut secondary_picture, true) { r.invalidate_all() }
+    }
+    if r.has_open_error(ui.app.MAIN) { 2 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, FileMoves, Caption, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = Workbench { wall_seconds: std.time.wall_ns() / 1000000000 }
+        let args = std.os.args()
+        if std.os.target() is .Windows {
+            for arg in args {
+                if arg == "--" { break }
+                if arg == "-h" || arg == "-v" || arg == "--help" || arg == "--version" || arg == "--headless-render" {
+                    Caption.console()
+                    break
+                }
+            }
+        }
+        let previous = s.init_profile(args)
+        if s.profiles.failed {
+            std.sys.Stdio.eprintln("Invalid profile name or inaccessible profile folder.")
+            return 2
+        }
+        let exe = std.sys.Process.self_path() ?? ""
+        s.assets = join(parent(exe), "assets")
+        if !(std.sys.Fs.exists(join(s.assets, "codicon.ttf")) ?? false) { s.assets = absolute("desktop/assets") }
+        s.discover()
+        if startup(mut s, args) is .Some(status) { return status }
+        if !s.render && s.mode == .Normal { s.restore(previous) }
+        s.trust.enabled = !s.render && !s.home.is_empty()
+        let _ = s.load_trust()
+        let _ = s.prompt_trust()
+        if !s.render { s.console.load_profiles() }
+        let slot = s.begin_recovery()
+        defer release_backup(move slot)
+        let status = provide { ui.desktop.Host.Live } { run(mut s) }
+        if !s.snapshot() { std.sys.Stdio.eprintln("Could not save Bloodedit recovery data.") }
+        if status == 0 && !s.write_profile() { std.sys.Stdio.eprintln("Could not save Bloodedit session.") }
+        status
+    }
+}

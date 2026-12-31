@@ -1,0 +1,359 @@
+namespace bloodedit
+
+// Launch programs come from the user's profile. A folder may use automatic
+// startup only when its root is explicitly enabled in that profile.
+struct LanguageClient {
+    transport: Transport = Transport {}
+    start: bool = false
+    stop: bool = false
+    tick: bool = false
+    root: str = ""
+    language: str = ""
+    name: str = ""
+    provider: str = ""
+    work: Vec<LanguageWork> = []
+    automatic: bool = false
+    background: bool = false
+    standalone: bool = false
+    running: bool = false
+    ready: bool = false
+    capabilities: std.json.Value = .Null
+    documents: Vec<SyncedFile> = []
+    semantic: SemanticSession = SemanticSession {}
+    highlights: HighlightSession = HighlightSession {}
+    lookup: SymbolRequest = SymbolRequest {}
+    hints: HintSession = HintSession {}
+    lenses: LensSession = LensSession {}
+    folds: FoldSession = FoldSession {}
+    resolution: CompletionRequest = CompletionRequest {}
+    serial: u64 = 0
+    seq: u64 = 1
+    pending: Action = .None
+    current: Action = .None
+    path: str = ""
+    version: u64 = 0
+    at: u64 = 0
+    new_name: str = ""
+    fix_title: str = ""
+    fix_payload: str = ""
+    reference_file: str = ""
+    original_references: Vec<Choice> = []
+    ticks: u64 = 0
+    warmup: u64 = 0
+    retries: u64 = 0
+    retry_delay: u64 = 0
+}
+
+struct SyncedFile {
+    path: str
+    version: u64
+    sent: u64
+    dirty: bool
+    saved: bool = false
+}
+
+fn language_id(name: str) -> str {
+    match ext(name) {
+        "ts" | "cts" | "mts" => "typescript"
+        "js" | "cjs" | "mjs" => "javascript"
+        "tsx" => "typescriptreact", "jsx" => "javascriptreact"
+        "py" => "python", "rs" => "rust", "cs" => "csharp"
+        "cc" | "hpp" | "cxx" => "cpp", "sh" | "bash" => "shellscript"
+        "rb" => "ruby", "md" => "markdown", "ps1" => "powershell"
+        "yml" => "yaml", "txt" => "plaintext"
+        _ => ext(name)
+    }
+}
+
+fn shares_server(a: str, b: str) -> bool {
+    if a == b { return true }
+    let ids: Vec<str> = ["typescript", "javascript", "typescriptreact", "javascriptreact"]
+    ids.contains(a) && ids.contains(b)
+}
+
+fn in_folder(path: str, root: str) -> bool {
+    if path.is_empty() || root.is_empty() || path.len() < root.len() || !path.is_char_boundary(root.len()) { return false }
+    if !same_path(path[0..root.len()], root) { return false }
+    root.ends_with("/") || root.ends_with("\\") || (path.len() > root.len() && (path.byte(root.len()) == 47 || path.byte(root.len()) == 92))
+}
+
+fn Workbench.language_job(s: Workbench) -> Option<(Program, str)> needs { std.sys.Fs } {
+    if !s.has_file() { return .None }
+    let id = language_id(s.tabs[s.active].language_file())
+    let root = s.language_root()
+    if !s.home.is_empty() && read_config(join(s.home, "language-servers.json")) is .Some(config) &&
+        config.get_view(id) is .Some(spec) {
+        let exe = string_field(spec, "command")
+        if exe.is_empty() { return .None }
+        let job = Program { title: id.clone(), exe: move exe, dir: root.clone() }
+        if spec.get_view("args") is .Some(args) && args.is_array() {
+            for i in 0..args.len() {
+                let .Some(arg) = args.at_view(i) else { return .None }
+                job.args.push(arg.as_str() ?? return .None)
+            }
+        }
+        let options = if spec.get_view("initializationOptions") is .Some(value) { value.encode() } else { "null" }
+        return .Some((move job, move options))
+    }
+    if id == "blood" { return .Some((Program { title: id.clone(), exe: "blood", args: ["lsp", "--stdio"], dir: root.clone() }, "null")) }
+    .None
+}
+
+fn LanguageClient.supports(c: LanguageClient, a: Action) -> bool {
+    if a == .FileReferences { return c.tsserver_request() }
+    if a == .ResolveSuggestion {
+        return field(field(c.capabilities, "completionProvider"), "resolveProvider").as_bool() ?? false
+    }
+    let name = match a {
+        .InlineTrigger | .InlineAuto => "inlineCompletionProvider"
+        .Suggest => "completionProvider", .References | .PeekReferences => "referencesProvider"
+        .GoImplementation => "implementationProvider", .GoType => "typeDefinitionProvider", .GoDeclaration => "declarationProvider"
+        .GoDefinition | .PeekDefinition => "definitionProvider", .ShowHover | .Inspect => "hoverProvider"
+        .Format => "documentFormattingProvider", .RenameSymbol => "renameProvider"
+        .QuickFix | .OrganizeImports => "codeActionProvider"
+        .Symbols => "documentSymbolProvider", .AllSymbols => "workspaceSymbolProvider", .Signature => "signatureHelpProvider"
+        _ => return false
+    }
+    let .Some(opt) = c.capabilities.get_view(name) else { return false }
+    opt.is_object() || (opt.as_bool() ?? false)
+}
+
+fn LanguageClient.includes(c: LanguageClient, tab: Tab) -> bool {
+    c.running && !tab.readonly && !tab.path.is_empty() && in_folder(tab.path, c.root)
+        && tab.model.buffer.len() <= SEARCH_BYTES && shares_server(language_id(tab.language_file()), c.language)
+}
+
+fn Workbench.can_request(s: Workbench, a: Action) -> bool {
+    s.has_file() && s.ls.ready && s.ls.includes(s.tabs[s.active]) && s.ls.supports(a)
+}
+
+fn Workbench.request_language(mut s: Workbench, a: Action) -> bool {
+    let starting = reading_action(a) && !s.ls.ready && s.has_file() && s.ls.includes(s.tabs[s.active])
+    if (!starting && !s.can_request(a)) || (a == .Inspect && (s.ls.current != .None || s.ls.pending != .None)) { return false }
+    s.ls.original_references.clear()
+    s.ls.retries = 0
+    s.ls.retry_delay = 0
+    s.ls.pending = a
+    s.ls.path = s.tabs[s.active].path.clone()
+    s.ls.version = s.tabs[s.active].model.version
+    s.ls.at = s.tabs[s.active].model.caret()
+    s.ls.ticks = 0
+    true
+}
+
+fn LanguageClient.notify(mut c: LanguageClient, method: str, params: str) {
+    c.transport.out.push("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")
+}
+
+fn LanguageClient.request(mut c: LanguageClient, method: str, params: str) {
+    c.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${c.seq},\"method\":\"$method\",\"params\":$params}")
+}
+
+fn LanguageClient.initialize(mut c: LanguageClient, options: str = "null") {
+    let root = std.json.encode(file_uri(c.root))
+    let name = std.json.encode(base(c.root))
+    let caps = """
+    {"window":{"workDoneProgress":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{
+        "hover":{"contentFormat":["markdown","plaintext"]},
+        "inlineCompletion":{"dynamicRegistration":false},
+        "inlayHint":{"dynamicRegistration":false},
+        "codeLens":{"dynamicRegistration":false},
+        "documentHighlight":{"dynamicRegistration":false},
+        "foldingRange":{"dynamicRegistration":false,"lineFoldingOnly":true,"rangeLimit":50000,"foldingRangeKind":{"valueSet":["comment","imports","region"]}},
+        "semanticTokens":{"dynamicRegistration":false,"requests":{"full":true},
+            "tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable",
+                "property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number",
+                "regexp","operator","decorator","member"],
+            "tokenModifiers":["declaration","definition","readonly","static","deprecated","abstract","async",
+                "modification","documentation","defaultLibrary","local"],
+            "formats":["relative"],"overlappingTokenSupport":false,"multilineTokenSupport":false,"augmentsSyntaxTokens":true},
+        "completion":{"completionItem":{"snippetSupport":true,"documentationFormat":["plaintext","markdown"],
+            "resolveSupport":{"properties":["documentation","detail","additionalTextEdits"]},"labelDetailsSupport":true}},
+        "signatureHelp":{"signatureInformation":{"documentationFormat":["plaintext"]}},
+        "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
+        "publishDiagnostics":{"versionSupport":true,"relatedInformation":true},
+        "codeAction":{"dataSupport":true,"resolveSupport":{"properties":["edit"]},
+            "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","refactor.extract","refactor.inline","refactor.rewrite","source","source.organizeImports","source.fixAll"]}}}
+    },"workspace":{"workspaceFolders":true,"symbol":{"dynamicRegistration":false,"symbolKind":{"valueSet":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26]}},"foldingRange":{"refreshSupport":true},"codeLens":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"semanticTokens":{"refreshSupport":true},"applyEdit":false,"workspaceEdit":{"documentChanges":true}}}
+    """
+    c.request("initialize", "{\"processId\":null,\"clientInfo\":{\"name\":\"Bloodedit\",\"version\":\"$VERSION\"},\"rootUri\":$root,\"workspaceFolders\":[{\"uri\":$root,\"name\":$name}],\"capabilities\":$caps,\"initializationOptions\":$options}")
+}
+
+fn LanguageClient.sync(mut c: LanguageClient, tabs: [Tab]) {
+    if !c.ready { return }
+    let total = c.documents.len()
+    for j in 0..total {
+        let i = total - 1 - j
+        let path = c.documents[i].path
+        let keep = for tab in tabs { if tab.path == path && c.includes(tab) { break true } } else { false }
+        if !keep {
+            let uri = std.json.encode(file_uri(path))
+            c.notify("textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")
+            let _ = c.documents.try_remove(i)
+        }
+    }
+    for tab in tabs {
+        if !c.includes(tab) { continue }
+        let i = c.documents.len()
+        for j in 0..i { if c.documents[j].path == tab.path { i = j; break } }
+        let version = tab.model.version
+        let dirty = tab.model.dirty()
+        let opening = i == c.documents.len()
+        if !opening && version == c.documents[i].version && dirty == c.documents[i].dirty && !c.documents[i].saved { continue }
+        let uri = std.json.encode(file_uri(tab.path))
+        let save = !opening && (c.documents[i].saved || (c.documents[i].dirty && !dirty))
+        if opening || version != c.documents[i].version {
+            c.serial += 1
+            let text = std.json.encode(tab.model.buffer.text())
+            let doc = "{\"uri\":$uri,\"version\":${c.serial}"
+            if opening {
+                let id = std.json.encode(language_id(tab.language_file()))
+                c.notify("textDocument/didOpen", "{\"textDocument\":$doc,\"languageId\":$id,\"text\":$text}}")
+                c.documents.push(SyncedFile { path: tab.path.clone(), version, dirty, sent: c.serial })
+            } else {
+                c.notify("textDocument/didChange", "{\"textDocument\":$doc},\"contentChanges\":[{\"text\":$text}]}")
+                c.documents[i].version = version
+                c.documents[i].sent = c.serial
+            }
+        }
+        c.documents[i].dirty = dirty
+        c.documents[i].saved = false
+        if save {
+            let opts = field(field(c.capabilities, "textDocumentSync"), "save")
+            let mut_text = if field(opts, "includeText").as_bool() ?? false {
+                ",\"text\":${std.json.encode(tab.model.buffer.text())}"
+            } else { "" }
+            c.notify("textDocument/didSave", "{\"textDocument\":{\"uri\":$uri}$mut_text}")
+        }
+    }
+}
+
+fn LanguageClient.dispatch(mut c: LanguageClient, tab: Tab) {
+    let action = c.pending
+    c.pending = .None
+    if !c.ready || action == .None || c.path != tab.path || c.version != tab.model.version || (action != .Inspect && c.at != tab.model.caret()) { return }
+    if c.current != .None { c.notify("\x24/cancelRequest", "{\"id\":${c.seq}}") }
+    c.seq += 1
+    c.current = action
+    let pos = wire_position(tab.model.buffer.position(c.at))
+    let file = std.json.encode(file_uri(tab.path))
+    let doc = "{\"textDocument\":{\"uri\":$file}"
+    let params = "$doc,\"position\":$pos"
+    match action {
+        .QuickFix | .OrganizeImports => c.request("textDocument/codeAction", action_request(tab, file, action))
+        .ResolveSuggestion => c.request("completionItem/resolve", c.resolution.wire)
+        .ResolveFix => c.request("codeAction/resolve", c.fix_payload)
+        .RunRefactor | .FileReferences => c.request("workspace/executeCommand", c.fix_payload)
+        .GoDefinition | .PeekDefinition => c.request("textDocument/definition", "$params}")
+        .GoType => c.request("textDocument/typeDefinition", "$params}")
+        .GoImplementation => c.request("textDocument/implementation", "$params}")
+        .GoDeclaration => c.request("textDocument/declaration", "$params}")
+        .ShowHover | .Inspect => c.request("textDocument/hover", "$params}")
+        .InlineTrigger | .InlineAuto => {
+            let trigger = if action == .InlineAuto { 2u64 } else { 1u64 }
+            c.request("textDocument/inlineCompletion", "$params,\"context\":{\"triggerKind\":$trigger}}")
+        }
+        .Suggest => c.request("textDocument/completion", "$params,\"context\":{\"triggerKind\":1}}")
+        .Signature => c.request("textDocument/signatureHelp", "$params}")
+        .References | .PeekReferences => c.request("textDocument/references", "$params,\"context\":{\"includeDeclaration\":true}}")
+        .RenameSymbol => c.request("textDocument/rename", "$params,\"newName\":${std.json.encode(c.new_name)}}")
+        .Symbols => c.request("textDocument/documentSymbol", "$doc}")
+        .Format => c.request("textDocument/formatting", "$doc,\"options\":{\"tabSize\":${tab.model.tab_size},\"insertSpaces\":${tab.model.spaces}}}")
+        _ => {}
+    }
+}
+
+fn Workbench.start_language(mut s: Workbench, move job: Program, options: str, mut slot: Option<std.sys.PipeChild>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if s.restricted() { s.manage_trust(); return }
+    if !s.has_file() || s.tabs[s.active].path.is_empty() || job.dir.is_empty() || !s.tabs[s.active].editable_source() {
+        s.notice("Open a saved source file first.")
+        return
+    }
+    let exe = if std.path.is_abs_in(std.path.host_flavor(), job.exe) { job.exe.clone() }
+        else { std.sys.which(job.exe, .BinaryOnly) ?? { s.notice("Cannot locate ${job.exe} on PATH."); return } }
+    let cmd = std.sys.command(exe)
+    cmd.cwd = job.dir.clone()
+    cmd.args = job.args.clone()
+    let child = std.sys.spawn_stdin(cmd) ?? { s.notice("Cannot start ${job.title} language server."); return }
+    end_child(std.mem.replace(mut slot, .Some(move child)))
+    let previous = std.mem.replace(mut s.ls, LanguageClient {})
+    s.discard_server_data(previous)
+    s.ls = LanguageClient { name: job.title.clone(), root: job.dir.clone(), running: true,
+        standalone: !s.tree.is_root(job.dir),
+        language: language_id(s.tabs[s.active].language_file()) }
+    s.ls.initialize(options)
+}
+
+fn Workbench.stop_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    end_child(std.mem.replace(mut slot, .None))
+    let previous = std.mem.replace(mut s.ls, LanguageClient {})
+    s.discard_server_data(previous)
+    if !previous.background && s.assist.origin != 0 { s.assist = Assist {} }
+}
+
+fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>, timeout_ns: u64 = 0) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.ls.tick = false
+    let stale = s.ls.running && !s.retain_language(s.ls)
+    if s.ls.start || s.ls.stop || stale { let _ = s.expire_formats(true) }
+    if s.ls.stop || stale {
+        s.stop_language(mut slot)
+        return true
+    }
+    if s.ls.start {
+        s.ls.start = false
+        let .Some((job, options)) = s.language_job() else { s.notice("No language server configured for this file. See language-servers.json."); return true }
+        s.start_language(move job, options, mut slot)
+    }
+    let .Some(child) = std.mem.replace(mut slot, .None) else { return false }
+    if !s.ls.reference_file.is_empty() && (s.ls.current != .FileReferences || s.peek_tab(s.ls.reference_file).is_some()) {
+        s.ls.close_reference()
+    }
+    let redraw = false
+    if s.ls.ready && s.ls.warmup < 70 { s.ls.warmup += 1 }
+    s.ls.sync(s.tabs.view_of())
+    s.workspace_symbol_step()
+    let split_visible = s.split is .Some(other) && other < s.tabs.len() && s.ls.includes(s.tabs[other])
+    if !s.ls.background || split_visible {
+        s.semantic_step()
+        s.inlay_step()
+        s.lens_step()
+        s.folding_step()
+    }
+    if !s.ls.background {
+        s.highlight_step()
+        if s.ls.pending == .FileReferences { s.sync_reference() }
+        if s.dispatch_language() { redraw = true }
+    }
+    s.ls.transport.flush(mut child)
+    s.ls.transport.receive(mut child, timeout_ns)
+    for _ in 0..48u64 {
+        let .Some(packet) = s.ls.transport.packet() else { break }
+        if s.receive_language(packet) { redraw = true }
+    }
+    if !s.ls.ready || s.ls.current != .None {
+        s.ls.ticks += 1
+        if s.ls.ticks == 5 && reading_action(s.ls.current) { redraw = true }
+        let limit = if reading_action(s.ls.current) || !s.ls.ready { 1600u64 } else { 600u64 }
+        if s.ls.current == .ResolveSuggestion && s.ls.ticks > 24 {
+            s.ls.notify("\x24/cancelRequest", "{\"id\":${s.ls.seq}}")
+            s.ls.current = .None
+            s.resolved_suggestion(.Null)
+            redraw = true
+        } else if s.ls.ticks > limit {
+            if !s.ls.ready { s.ls.transport.failed = true }
+            else { s.ls.current = .None; s.notice("Language server request timed out."); redraw = true }
+        }
+    }
+    if !s.ls.reference_file.is_empty() && s.ls.current != .FileReferences { s.ls.close_reference() }
+    if !s.ls.background && s.expire_formats(s.ls.transport.failed) { redraw = true }
+    if s.ls.transport.failed {
+        child.abort()
+        s.stop_language(mut slot)
+        s.notice("Language server stopped responding.")
+        return true
+    }
+    end_child(std.mem.replace(mut slot, .Some(move child)))
+    redraw
+}

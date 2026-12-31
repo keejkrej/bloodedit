@@ -1,0 +1,127 @@
+namespace bloodedit
+
+// Identity is independent of the order in which the contributing extensions
+// are discovered. A single named snippet may have multiple trigger words.
+fn Snippet.identity(item: Snippet) -> str {
+    "${item.source}\x00${item.scope}\x00${item.label}"
+}
+
+fn Workbench.snippet_hidden(s: Workbench, item: Snippet) -> bool {
+    !s.prefs.hidden_snippets.is_empty() && s.prefs.hidden_snippets.contains(item.identity())
+}
+
+fn Workbench.toggle_snippet(mut s: Workbench, index: u64) {
+    if index >= s.addons.snippets.len() { return }
+    let id = s.addons.snippets[index].identity()
+    for i in 0..s.prefs.hidden_snippets.len() {
+        if s.prefs.hidden_snippets[i] == id {
+            let _ = s.prefs.hidden_snippets.try_remove(i)
+            s.profile_dirty = true
+            return
+        }
+    }
+    s.prefs.hidden_snippets.push(move id)
+    s.profile_dirty = true
+}
+
+fn Workbench.used_snippet(mut s: Workbench, index: u64) {
+    if index >= s.addons.snippets.len() { return }
+    let id = s.addons.snippets[index].identity()
+    let recent: Vec<str> = [id.clone()]
+    for saved in s.prefs.recent_snippets {
+        if saved != id { recent.push(saved.clone()) }
+        if recent.len() >= 64 { break }
+    }
+    s.prefs.recent_snippets = move recent
+    s.profile_dirty = true
+}
+
+// Code OSS snippetsService.ts orders by use, source and name. The picker
+// keeps user snippets first while displaying each trigger as its main label.
+fn by_snippet(a: Choice, b: Choice) -> Ordering {
+    if a.group == "User" && b.group != "User" { return .Less }
+    if b.group == "User" && a.group != "User" { return .Greater }
+    if a.ordinal < b.ordinal { return .Less }
+    if a.ordinal > b.ordinal { return .Greater }
+    if a.container != b.container { return a.container.cmp(b.container) }
+    if a.path == b.path { return a.title.cmp(b.title) }
+    a.path.cmp(b.path)
+}
+
+fn Workbench.snippet_choices(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    if !s.has_file() { return move list }
+    let lang = language_id(s.tabs[s.active].language_file())
+    for i in 0..s.addons.snippets.len() {
+        let snippet = s.addons.snippets[i]
+        if !snippet.applies(lang) { continue }
+        let name = if snippet.prefix.is_empty() { snippet.label.clone() } else { snippet.prefix.clone() }
+        let source = if snippet.source == "User" { "User Snippets" } else { snippet.source.clone() }
+        for item in s.addons.items {
+            if item.id == snippet.source { source = item.name.clone(); break }
+        }
+        let detail = limited(if snippet.detail.is_empty() { snippet.body } else { snippet.detail }, 256)
+        let ordinal = s.prefs.recent_snippets.len()
+        if ordinal > 0 {
+            let id = snippet.identity()
+            for n in 0..ordinal { if s.prefs.recent_snippets[n] == id { ordinal = n; break } }
+        }
+        list.push(Choice { title: move name, group: snippet.source.clone(), container: move source, ordinal,
+            detail: detail.replace("\n", " "), path: snippet.label.clone(), action: .InsertSnippet(i) })
+    }
+    list.sort_by(by_snippet)
+    move list
+}
+
+fn draw_snippets(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let field = field_box(l, .Snippets, 0)
+    let n = s.choices.len()
+    let h = ROW * 2.0
+    let limit = s.max_choices()
+    let visible = std.num.min(limit, n)
+    let more = n > limit
+    let height = visible.to_f32() * h
+    let box = rect(field.x - 7.0, field.y - 7.0, field.w + 14.0, height + if more { 53.0 } else { 46.0 })
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    shadow(mut p, box)
+    draw_field(mut p, field, s.prompt, placeholder(s.mode), "", true, false, 0)
+    let y = box.y + 40.0
+    for j in 0..visible {
+        let i = s.first + j
+        if i >= n { break }
+        let entry = s.choices[i]
+        let .InsertSnippet(index) = entry.action else { continue }
+        if index >= s.addons.snippets.len() { continue }
+        let row = rect(field.x, y + j.to_f32() * h, field.w, h)
+        let active = i == s.selected
+        let hot = p.hover == .Command(i) || p.hover == .ToggleSnippet(index)
+        let fg = if active { 0xffffffu32 } else { t.text }
+        let detail = if active { fg } else { t.secondary }
+        let hidden = s.snippet_hidden(s.addons.snippets[index])
+        if hot || active { p.box(row, if active { t.accent } else { t.hover }, 4.0) }
+        p.target(row, .Command(i))
+        let right = row.x + row.w - 6.0
+        if active || hot || hidden {
+            right -= 22.0
+            let eye = rect(right, row.y + ROW * 0.5, 22.0, ROW)
+            if p.hover == .ToggleSnippet(index) { p.box(eye, t.focus, 4.0) }
+            p.icon(eye, if hidden { "eye" } else { "eye-closed" }, fg)
+            p.target(eye, .ToggleSnippet(index))
+        }
+        if i == 0 || s.choices[i - 1].group != entry.group {
+            let w = std.f32.min(row.w * 0.46, 5.9 * entry.container.len().to_f32() + 10.0)
+            p.text(rect(right - w, row.y, w, h), entry.container, detail, 11.0, ui.FACE_REGULAR, .Right)
+            right -= w + 4.0
+        }
+        let x = row.x + 9.0
+        p.text(rect(x, row.y, right - x, ROW), entry.title, fg)
+        p.text(rect(x, row.y + ROW - 1.0, right - x, ROW), entry.detail, detail)
+    }
+    if more {
+        let thumb = std.f32.max(18.0, height * visible.to_f32() / n.to_f32())
+        let top = y + (height - thumb) * s.first.to_f32() / (n - visible).to_f32()
+        p.box(rect(box.x + box.w - 8.0, top, 7.0, thumb), t.secondary, 3.0, 0, 0.58)
+    }
+}

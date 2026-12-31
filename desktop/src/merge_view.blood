@@ -1,0 +1,325 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum MergeSide { Incoming, Current, Base, Result }
+
+fn MergeSide.line(side: MergeSide, pos: MergePosition) -> u64 {
+    match side { .Incoming => pos.incoming, .Current => pos.current, _ => pos.base }
+}
+fn MergeSide.size(side: MergeSide, pos: MergePosition) -> u64 {
+    match side { .Incoming => pos.incoming_count, .Current => pos.current_count, _ => pos.base_count }
+}
+fn MergeSide.label(side: MergeSide) -> str {
+    match side { .Incoming => "Incoming", .Current => "Current", .Base => "Base", .Result => "Result" }
+}
+
+fn merge_lens_height(l: Layout) -> f32 { std.f32.max(14.0, l.line_h - 1.0) }
+
+fn merge_border(at: ui.Rect, current: bool, open: bool, first: bool, last: bool, mut p: Surface) {
+    let color = if !open { if current { p.t.secondary } else { p.t.guide } }
+        else if current { if p.t.light { 0xab6700u32 } else { 0xffa600u32 } }
+        else { mix_rgb(0xffa600, p.t.editor, 110) }
+    let size = if open && current { 2.0f32 } else { 1.0f32 }
+    if first { p.box(rect(at.x, at.y, at.w, size), color) }
+    if last { p.box(rect(at.x, at.y + at.h - size, at.w, size), color) }
+    p.box(rect(at.x, at.y, size, at.h), color)
+    p.box(rect(at.x + at.w - size, at.y, size, at.h), color)
+}
+
+fn merge_label(a: editor.Answer) -> str {
+    match a {
+        .Open | .IgnoredCurrent | .IgnoredIncoming => "No Changes Accepted", .Incoming => "Incoming", .Current => "Current"
+        .IncomingThenCurrent => "Incoming + Current", .CurrentThenIncoming => "Current + Incoming"
+        .Ignored => "Both Changes Ignored", .Manual => "Manual Resolution"
+    }
+}
+
+fn Surface.merge_link(mut p: Surface, at: ui.Rect, title: str, action: Action, width: f32, separate: bool) -> f32 {
+    let x = at.x
+    if separate {
+        p.text(rect(x, at.y, 8.0, at.h), "|", p.t.secondary, 12.0, ui.FACE_REGULAR, .Center)
+        x += 8.0
+    }
+    let w = std.f32.min(at.w - (x - at.x), width)
+    p.lens_link(rect(x, at.y, w, at.h), title, action, 12.0)
+    x + width
+}
+
+fn merge_input_lens(at: ui.Rect, n: u64, side: MergeSide, answer: editor.Answer, mut p: Surface) {
+    if side == .Base { return }
+    let incoming = side == .Incoming
+    if answer.has(incoming) || answer == .Manual { return }
+    let command = Action.MergeChoose(n, answer.toggle(incoming))
+    let label = if incoming { "Accept Incoming" } else { "Accept Current" }
+    let x = p.merge_link(at, label, command, if incoming { 90.0 } else { 81.0 }, false)
+    if answer.pending() && !answer.ignored(incoming) && x + 47.0 < at.x + at.w {
+        let _ = p.merge_link(rect(x, at.y, 52.0, at.h), "Ignore", .MergeChoose(n, answer.ignore(incoming)), 41.0, true)
+    }
+}
+
+fn merge_result_lens(at: ui.Rect, n: u64, answer: editor.Answer, mut p: Surface) {
+    let label = merge_label(answer)
+    let w = match answer {
+        .Open | .IgnoredCurrent | .IgnoredIncoming => 119.0f32, .Incoming => 53.0, .Current => 43.0
+        .CurrentThenIncoming | .IncomingThenCurrent => 112.0
+        .Manual => 100.0, .Ignored => 121.0
+    }
+    let x = p.merge_link(at, label, .MergeJump(n), w, false)
+    let edge = at.x + at.w
+    if answer.pending() { return }
+    if answer == .Manual || answer == .Ignored {
+        let _ = p.merge_link(rect(x, at.y, edge - x, at.h), "Reset", .MergeChoose(n, .Open), 36.0, true)
+        return
+    }
+    for i in 0..2u64 {
+        let incoming = (i == 0) == (answer != .CurrentThenIncoming)
+        if !answer.has(incoming) || x >= edge { continue }
+        let title = if incoming { "Remove Incoming" } else { "Remove Current" }
+        x = p.merge_link(rect(x, at.y, edge - x, at.h), title, .MergeChoose(n, answer.toggle(incoming)),
+            if incoming { 97.0 } else { 87.0 }, true)
+    }
+}
+
+fn MergeSession.input_start(m: MergeSession, side: MergeSide) -> u64 {
+    if side == .Incoming || m.active >= m.positions.len() { return m.top }
+    let pos = m.positions[m.active]
+    let line = side.line(pos)
+    if line >= pos.incoming { m.top + line - pos.incoming }
+    else { std.num.max(1u64, m.top.saturating_sub(pos.incoming - line)) }
+}
+
+fn paint_merge_input(s: Workbench, tab: Tab, merge: MergeSession, side: MergeSide, buffer: editor.Buffer, area: ui.Rect, l: Layout, mut p: Surface) {
+    let t = p.t
+    let x = area.x
+    let right = x + area.w
+    let bottom = area.y + area.h
+    let buttons = side != .Base && area.w > 165.0
+    let w = if side == .Incoming { 62.0f32 } else if side == .Base { 36.0f32 } else { 50.0f32 }
+    p.target(area, .MergeInput)
+    p.text(rect(x + 10.0, area.y, w, 30.0), side.label(), t.active)
+    let detail = if side == .Incoming { merge.inputs.incoming_label.clone() } else if side == .Current { merge.inputs.current_label.clone() } else { "" }
+    if !detail.is_empty() && area.w > w + 110.0 {
+        p.icon(rect(x + w + 9.0, area.y, 16.0, 30.0), "git-commit", t.secondary, 14.0)
+        p.text(rect(x + w + 25.0, area.y, area.w - w - 80.0, 30.0), detail, t.secondary, 12.0)
+    }
+    if buttons {
+        let answer: editor.Answer = if side == .Incoming { .Incoming } else { .Current }
+        p.button(rect(right - 69.0, area.y + 4.0, 22.0, 22.0), "check-all", .MergeAll(answer))
+        p.button(rect(right - 46.0, area.y + 4.0, 22.0, 22.0), "git-merge", .MergeBase)
+    }
+    let half = l
+    let gutter = if area.w > 270.0 { 65.0f32 } else { 39.0f32 }
+    let body = rect(x + gutter, area.y + 31.0, area.w - gutter, area.h - 31.0)
+    half.content = body
+    half.area = area
+    half.columns = std.num.max(1u64, (body.w / l.cell).to_u64())
+    let first = std.num.min(buffer.lines(), merge.input_start(side))
+    let lens = merge_lens_height(l)
+    let y = body.y - merge.input_offset
+    let file = tab.language_file()
+    let lexer = syntax.start(language(file))
+    let colors = ColorState.new(file)
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let n = 0u64
+    let count = buffer.lines()
+    let start = std.num.max(1u64, first.saturating_sub(100))
+    for line in start..=count {
+        if y + l.line_h > bottom + 1.0 { break }
+        let text = buffer.line(line)
+        if text.len() > 16384 { text = limited(text, 16384) }
+        spans.clear()
+        syntax.lex_line(mut lexer, text, mut spans)
+        color_runs(text, spans, t, mut colors, mut runs)
+        if line < first { continue }
+        let clipped = y < body.y
+        if clipped {
+            // Do not paint the clipped part over the input header.
+            for at in merge.positions { if side.line(at) == line { y += lens } }
+            if y < body.y { y += l.line_h; continue }
+        }
+        while n < merge.positions.len() {
+            let at = merge.positions[n]
+            let a = side.line(at)
+            let size = side.size(at)
+            if a > line { break }
+            if a + size < line || a + size == line && a < line { n += 1; continue }
+            let answer = tab.model.regions[n].answer
+            let current = merge.active == n
+            let pending = answer.pending()
+            let edge = right - 13.0
+            let top = y
+            let area_w = edge - body.x + 2.0
+            let show = a == line && !clipped
+            if show {
+                let button = rect(body.x + 3.0, y, area_w - 6.0, lens)
+                merge_input_lens(button, n, side, answer, mut p)
+                y += lens
+            }
+            if size > 0 && y + l.line_h <= bottom + 1.0 {
+                let fill = if t.light { 0xe9f0dau32 } else { 0x2d3421u32 }
+                p.box(rect(body.x, y, body.w, l.line_h), fill)
+                if side != .Base {
+                    let before = merge.blocks[n].base
+                    let relative = line - a
+                    let original = if relative == 0 && size == 1 { before.trim_end().clone() } else { "" }
+                    let (lo, hi) = changed_span(text, original)
+                    let begin = std.num.max(merge.left, editor.display_width(text[0..lo], tab.model.tab_size))
+                    let end = std.num.min(merge.left + half.columns, editor.display_width(text[0..hi], tab.model.tab_size))
+                    if end > begin {
+                        p.box(rect(body.x + (begin - merge.left).to_f32() * l.cell, y, (end - begin).to_f32() * l.cell, l.line_h),
+                            if t.light { 0xd4e7b6u32 } else { 0x435223u32 })
+                    }
+                }
+                p.target(rect(body.x, y, body.w, l.line_h), .MergeJump(n))
+            }
+            let h = std.f32.min(bottom - top, y - top + if size > 0 { l.line_h } else { 0.0f32 })
+            if h > 0.0 { merge_border(rect(body.x - 2.0, top, area_w, h), current, pending, show, line + 1 >= a + size, mut p) }
+            if size > 0 { break }
+            n += 1
+        }
+        if y + l.line_h > bottom + 1.0 { break }
+        p.text(rect(x + 3.0, y, gutter - 22.0, l.line_h), "$line", t.line_number, l.font, l.face, .Right)
+        let row = ViewRow { line, sub: 0, band: editor.Band { left: merge.left, right: merge.left + half.columns, final_row: true } }
+        paint_line(mut p, half, tab, text, runs, row, y, l.font, false)
+        y += l.line_h
+    }
+    if s.document_options(tab).editor.sticky && first > 1 {
+        let headers = sticky_buffer(buffer, tab.model.tab_size, first, (body.h / l.line_h).to_u64(),
+            s.document_options(tab).editor.sticky_count, s.document_options(tab).editor.sticky_model == 2, tab, false)
+        if !headers.is_empty() {
+            p.next()
+            let left = area.x
+            let h = l.line_h * headers.len().to_f32()
+            let cap = rect(left, body.y - 1.0, area.w - 14.0, h)
+            p.box(cap, t.editor)
+            p.box(rect(cap.x, cap.y + h, cap.w, 1.0), t.border)
+            p.target(cap, .MergeInput)
+            let sticky_lexer = syntax.start(language(file))
+            let sticky_colors = ColorState.new(file)
+            for k in 0..headers.len() {
+                let line = headers[k]
+                let sy = cap.y + l.line_h * k.to_f32()
+                let text = buffer.line(line)
+                spans.clear()
+                syntax.lex_line(mut sticky_lexer, text, mut spans)
+                color_runs(text, spans, t, mut sticky_colors, mut runs)
+                p.text(rect(left + 3.0, sy, gutter - 22.0, l.line_h), "$line", t.line_number, l.font, l.face, .Right)
+                let row = ViewRow { line, sub: 0, band: editor.Band { left: merge.left, right: merge.left + half.columns, final_row: true } }
+                paint_line(mut p, half, tab, text, runs, row, sy, l.font, false)
+            }
+        }
+    }
+    let scale = body.h / (count.to_f32() + body.h / l.line_h - 1.0)
+    for j in 0..merge.positions.len() {
+        let pos = side.line(merge.positions[j])
+        let color = if tab.model.regions[j].answer.pending() { 0xffb400u32 } else { t.secondary }
+        let marker = rect(right - 10.0, body.y + (pos - 1).to_f32() * scale, 5.0, std.f32.max(3.0, scale))
+        p.box(marker, color)
+        p.target(marker, .MergeJump(j))
+    }
+}
+
+fn Tab.result_lens(tab: Tab, l: Layout, line: u64) -> f32 {
+    let b = tab.model.buffer
+    let at = b.start(line)
+    let end = b.end(line)
+    let height = 0.0f32
+    for r in tab.model.regions {
+        if r.start > end { break }
+        if r.start >= at { height += merge_lens_height(l) }
+    }
+    height
+}
+
+fn paint_merge_result(tab: Tab, row: ViewRow, l: Layout, y: f32, mut p: Surface) {
+    let .Some(merge) = tab.merge else { return }
+    let b = tab.model.buffer
+    let a = b.start(row.line)
+    let z = b.end(row.line)
+    let x = l.content.x - 2.0
+    let width = l.content.w + 4.0
+    let top = y - row.lens
+    let lens = merge_lens_height(l)
+    for n in 0..tab.model.regions.len() {
+        let r = tab.model.regions[n]
+        if r.start > z { break }
+        if r.end < a || r.end == a && r.start < a { continue }
+        let open = r.answer.pending()
+        let first = r.start >= a && row.sub == 0
+        let filled = r.start < r.end
+        if filled && !open && r.answer != .Ignored {
+            p.box(rect(x, y, width, l.line_h), if p.t.light { 0xe9f0dau32 } else { 0x2d3421u32 })
+            let block = merge.blocks[n]
+            let text = b.line(row.line)
+            let (lo, hi) = changed_span(text, block.base.trim_end())
+            let left = std.num.max(row.band.left, editor.display_width(text[0..lo], tab.model.tab_size))
+            let right = std.num.min(row.band.left + l.columns, editor.display_width(text[0..hi], tab.model.tab_size))
+            if right > left {
+                p.box(rect(l.content.x + (left - row.band.left).to_f32() * l.cell, y, (right - left).to_f32() * l.cell, l.line_h),
+                    if p.t.light { 0xd4e7b6u32 } else { 0x435223u32 })
+            }
+        }
+        if first {
+            let at = rect(x + 5.0, top, width - 8.0, lens)
+            merge_result_lens(at, n, r.answer, mut p)
+        }
+        let edge = if filled { y + l.line_h } else { top + lens }
+        let last = !filled || r.end <= z + 1 && row.band.final_row
+        let h = std.f32.min(l.content.y + l.content.h, edge) - top
+        if h > 0.0 { merge_border(rect(x, top, width, h), n == merge.active, open, first, last, mut p) }
+        if first { top += lens }
+    }
+}
+
+fn draw_merge_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface) {
+    let .Some(m) = tab.merge else { return }
+    let t = p.t
+    let y = l.area.y + TABS + CRUMBS
+    let x = l.area.x + 1.0
+    let right = l.area.x + l.area.w - 1.0
+    let base = m.show_base && l.area.w >= 600.0
+    let each = std.f32.round((l.area.w - 2.0) / if base { 3.0f32 } else { 2.0f32 })
+    paint_merge_input(s, tab, m, .Incoming, m.incoming, rect(x, y, each, l.merge_h), l, mut p)
+    if base {
+        paint_merge_input(s, tab, m, .Base, m.base, rect(x + each, y, each, l.merge_h), l, mut p)
+        p.box(rect(x + each, y, 1.0, l.merge_h), t.border)
+    }
+    paint_merge_input(s, tab, m, .Current, m.current, rect(right - each, y, each, l.merge_h), l, mut p)
+    p.box(rect(right - each, y, 1.0, l.merge_h), t.border)
+    let header = rect(x, y + l.merge_h, right - x, 30.0)
+    p.box(rect(header.x, header.y, header.w, 1.0), if s.hover == .MergeResize || s.drag == .MergeResize { t.focus } else { t.border })
+    p.target(rect(header.x, header.y - 2.0, header.w, 5.0), .MergeResize)
+    p.text(rect(x + 10.0, header.y, 48.0, 30.0), "Result", t.active)
+    p.text(rect(x + 57.0, header.y, header.w - 233.0, 30.0), m.inputs.rel.replace("/", "\\"), t.secondary, 12.0)
+    let n = tab.model.remaining()
+    let count = if n == 1 { "1 Conflict Remaining" } else { "$n Conflicts Remaining" }
+    let pending = rect(right - 190.0, header.y + 3.0, 144.0, 24.0)
+    p.text(pending, count, if n == 0 { t.line_number } else if s.hover == .MergePending { t.link } else { t.secondary }, 12.0, ui.FACE_REGULAR, .Right)
+    if n > 0 { p.target(pending, .MergePending) }
+    p.button(rect(right - 38.0, header.y + 4.0, 22.0, 22.0), "discard", .Undo)
+    for i in 0..tab.model.regions.len() {
+        let piece = tab.model.regions[i]
+        let line = tab.model.buffer.line_at(piece.start)
+        let h = l.content.h / (tab.model.buffer.lines() + l.rows - 1).to_f32()
+        let marker = rect(right - 10.0, l.content.y + (line - 1).to_f32() * h, 5.0, std.f32.max(3.0, h))
+        p.box(marker, if piece.answer.pending() { 0xffb400u32 } else { t.secondary })
+        p.target(marker, .MergeJump(i))
+    }
+    let button = rect(right - 126.0, l.area.y + l.area.h - 53.0, 98.0, 28.0)
+    p.next()
+    merge_button(mut p, button, "Complete Merge", .MergeComplete)
+}
+
+fn draw_merge_button(s: Workbench, tab: Tab, l: Layout, mut p: Surface) {
+    if !tab.has_conflicts() || s.repo.decoration(tab.path) != "!" || l.area.w < 200.0 { return }
+    let at = rect(l.content.x + l.content.w - 144.0, l.area.y + l.area.h - 52.0, 131.0, 28.0)
+    p.next()
+    merge_button(mut p, at, "Resolve in Merge Editor", .MergeEditor)
+}
+
+fn merge_button(mut p: Surface, at: ui.Rect, label: str, action: Action) {
+    p.box(at, if p.hover == action { p.t.focus } else { p.t.accent }, 5.0)
+    p.text(at, label, 0xffffff, 11.5, ui.FACE_SEMIBOLD, .Center)
+    p.target(at, action)
+}

@@ -1,0 +1,69 @@
+namespace bloodedit
+
+// Adapted from Code OSS zoneWidget.ts and viewLines.ts (MIT, Microsoft).
+// The zone occupies whole view lines, including its arrow and frame. Revealing
+// the line below can put the first visible row partway above the viewport.
+@derive(Copy)
+struct ViewZone {
+    box: ui.Rect = rect(0.0, 0.0, 0.0, 0.0)
+    space: f32 = 0.0
+    shift: f32 = 0.0
+    header: f32 = 0.0
+    arrow: f32 = 0.0
+}
+
+fn zone_room(l: Layout, rows: u64, options: Options) -> f32 {
+    let line = l.line_h
+    let context = if options.sticky { 1.0 + std.f32.min(options.sticky_count.to_f32(), l.rows.to_f32() * 0.5) } else { 2.0f32 }
+    std.f32.max(line, l.content.h - (rows.to_f32() + 2.0 + context) * line)
+}
+
+fn Workbench.make_zone(s: Workbench, l: Layout, anchor: u64, count: u64) -> ViewZone {
+    if !s.has_file() { return ViewZone {} }
+    let tab = s.tabs[s.active]
+    let c = l.content
+    let h = l.line_h
+    let arrow = std.f32.round(h / 3.0)
+    let line = tab.model.buffer.line_at(std.num.min(anchor, tab.model.buffer.len()))
+    let col = tab.model.visual(std.num.min(anchor, tab.model.buffer.len()))
+    let rows = viewport(tab, tab.view(), l, s.wrapped(tab))
+    let used = 0.0f32
+    for row in rows {
+        used += h + row.lens
+        if row.line >= line && (row.line != line || col_in_band(row.band, col, l.columns)) { break }
+    }
+    let height = std.f32.min(c.h, (count + 2).to_f32() * h)
+    let room = zone_room(l, count, s.active_options().editor)
+    let shift = std.f32.clamp(used - room, 0.0, h - 1.0)
+    let y = c.y + std.f32.min(used - shift, c.h - height) + arrow
+    let header = std.f32.round(h * 1.2 + 0.4) + 2.0
+    let box = rect(l.area.x + 1.0, y, c.w + l.gutter, std.f32.max(0.0, height - 2.0 * arrow + 2.0))
+    ViewZone { box, shift, space: height, header, arrow }
+}
+
+fn Workbench.place_zone(mut s: Workbench, l: Layout, anchor: u64, count: u64) {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    let wrap = s.wrapped(tab)
+    let room = zone_room(l, count, s.active_options().editor)
+    let before = std.f32.max(0.0, (room - 1.0) / l.line_h).to_u64()
+    let v = tab.view()
+    v.top = tab.model.buffer.line_at(anchor)
+    v.sub = if wrap { row_for(tab.lines_at(v.top, l, true, 0), tab.model.visual(anchor)) } else { 0u64 }
+    let view = scroll_view(tab, v, l, wrap, before, false)
+    if view.top > tab.top || (view.top == tab.top && view.sub > tab.sub) { s.tabs[s.active].set_view(view) }
+}
+
+fn Workbench.location_zone(s: Workbench, l: Layout) -> ViewZone {
+    if s.marker_visible() { return s.make_zone(l, s.marker.anchor, s.tabs[s.active].issues[s.marker.local].widget_rows()) }
+    if s.mode == .References { return s.make_zone(l, s.peek.anchor, s.peek_capacity(l)) }
+    if s.mode != .Change || !s.has_file() { return ViewZone {} }
+    let tab = s.tabs[s.active]
+    if s.selected >= tab.lines.hunks.len() || tab.lines.version != tab.model.version { return ViewZone {} }
+    let h = tab.lines.hunks[s.selected]
+    let anchor = tab.model.buffer.end(h.anchor(tab.model.buffer.lines()))
+    s.make_zone(l, anchor, hunk_rows(l, h))
+}
+
+fn Workbench.peek_area(s: Workbench, l: Layout) -> ui.Rect { s.location_zone(l).box }
+fn Workbench.hunk_area(s: Workbench, l: Layout) -> ui.Rect { s.location_zone(l).box }

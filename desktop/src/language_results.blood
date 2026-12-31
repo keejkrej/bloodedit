@@ -1,0 +1,341 @@
+namespace bloodedit
+
+fn limited(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let i = max
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    "${text[0..i]}…"
+}
+
+fn wire_text(value: std.json.Value) -> str {
+    let source = ""
+    if value.is_str() { source = value.as_str() ?? "" }
+    else if value.is_array() {
+        for i in 0..std.num.min(7u64, value.len()) {
+            let item = value.at(i) ?? continue
+            if !source.is_empty() { source.push("\n") }
+            if item.is_str() { source.push(item.as_str() ?? "") } else { source.push(string_field(item, "value")) }
+        }
+    } else { source = string_field(value, "value") }
+    let result = ""
+    for line in limited(source, 4096).split("\n") {
+        if line.starts_with("\x60\x60\x60") { continue }
+        if !result.is_empty() { result.push("\n") }
+        result.push(line.trim())
+    }
+    result.trim().clone()
+}
+
+fn Workbench.diagnostics(mut s: Workbench, params: std.json.Value) -> bool {
+    let path = uri_file(string_field(params, "uri")) ?? return false
+    let ver = number_field(params, "version")
+    let .Some(list) = params.get_view("diagnostics") else { return false }
+    if !list.is_array() { return false }
+    for doc in s.ls.documents {
+        if !same_path(doc.path, path) || (ver.is_some() && ver != .Some(doc.sent)) { continue }
+        for i in 0..s.tabs.len() {
+            if s.tabs[i].path != doc.path || doc.version != s.tabs[i].model.version { continue }
+            let items: Vec<Issue> = []
+            for j in 0..std.num.min(500u64, list.len()) {
+                let .Some(item) = list.at_view(j) else { continue }
+                let severity = number_field(item, "severity") ?? 1
+                if severity > 3 { continue }
+                let range = field(item, "range")
+                let pos = parse_wire_position(field(range, "start")) ?? continue
+                let end = parse_wire_position(field(range, "end")) ?? pos
+                let message = limited(string_field(item, "message"), 1024)
+                let b = s.tabs[i].model.buffer
+                if end.before(pos) || b.position(b.offset(pos)) != pos || b.position(b.offset(end)) != end { continue }
+                let issue = Issue { text: move message, pos, end, warning: severity == 2, info: severity == 3, diagnostic: limited_diagnostic(item) }
+                issue.load_details(item)
+                items.push(move issue)
+            }
+            s.tabs[i].issues = move items
+            s.tabs[i].server_version = doc.version
+            if s.active == i {
+                s.issue_hover = IssueHover {}
+                if s.mode == .Marker { s.update_marker() }
+            }
+            s.problem_top = 0
+            return true
+        }
+    }
+    false
+}
+
+fn location_choice(item: std.json.Value) -> Option<Choice> {
+    let link = item.get_view("targetUri").is_some()
+    let path = uri_file(string_field(item, if link { "targetUri" } else { "uri" })) ?? return .None
+    let range = field(item, if link { "targetSelectionRange" } else { "range" })
+    let pos = parse_wire_position(field(range, "start")) ?? return .None
+    let end = parse_wire_position(field(range, "end")) ?? pos
+    let highlight = if end.line == pos.line { end.column.saturating_sub(pos.column) } else { 0u64 }
+    .Some(Choice { title: "${base(path)}:${pos.line}:${pos.column}", detail: parent(path), pos, highlight, path: move path })
+}
+
+fn Workbench.locations(mut s: Workbench, value: std.json.Value, action: Action) needs { std.sys.Fs } {
+    let definition = action != .References && action != .PeekReferences
+    let entries: Vec<Choice> = []
+    if value.is_array() {
+        for i in 0..std.num.min(5000u64, value.len()) {
+            if value.at_view(i) is .Some(item) && location_choice(item) is .Some(choice) { entries.push(move choice) }
+        }
+    } else if location_choice(value) is .Some(choice) { entries.push(move choice) }
+    if action == .References {
+        if !s.ls.original_references.is_empty() {
+            let original = std.mem.replace(mut s.ls.original_references, [])
+            if entries.len() != 1 { entries = move original }
+        } else if entries.len() == 2 {
+            // Code OSS asks the provider a second time without declarations.
+            // If that leaves a single use, go directly to that use.
+            let file = std.json.encode(file_uri(s.ls.path))
+            let pos = wire_position(s.tabs[s.active].model.buffer.position(s.ls.at))
+            s.ls.original_references = move entries
+            s.ls.current = .References
+            s.ls.seq += 1
+            s.ls.ticks = 0
+            s.ls.request("textDocument/references", "{\"textDocument\":{\"uri\":$file},\"position\":$pos,\"context\":{\"includeDeclaration\":false}}")
+            return
+        }
+    }
+    if entries.is_empty() { s.notice(if definition { "No definition found." } else { "No references found." }); return }
+    if action != .PeekDefinition && action != .PeekReferences && entries.len() == 1 { s.jump(entries[0]); return }
+    let heading = match action {
+        .References | .PeekReferences => "References", .GoImplementation => "Implementations", .GoDeclaration => "Declarations"
+        .GoType => "Type Definitions", _ => "Definitions"
+    }
+    s.begin_peek(move entries, heading)
+}
+
+fn symbol_kind(n: u64) -> str {
+    match n {
+        2 | 3 | 4 => "namespace", 5 => "class", 6 | 9 | 12 => "function", 7 | 8 => "property",
+        10 => "enum", 11 => "interface", 14 => "const", 23 => "struct", _ => "variable"
+    }
+}
+
+fn collect_symbols(list: std.json.Value, mut out: Vec<Choice>, depth: u64, parent_name: str = "") {
+    if !list.is_array() || depth > 32 { return }
+    for i in 0..list.len() {
+        if out.len() >= 5000 { return }
+        let .Some(item) = list.at_view(i) else { continue }
+        let range = if item.get_view("selectionRange").is_some() { field(item, "selectionRange") }
+            else { field(field(item, "location"), "range") }
+        let pos = parse_wire_position(field(range, "start")) ?? continue
+        let title = string_field(item, "name")
+        let container = if parent_name.is_empty() { string_field(item, "containerName") } else { parent_name.clone() }
+        out.push(Choice { title: title.clone(), detail: symbol_kind(number_field(item, "kind") ?? 0), pos, container: move container, level: depth })
+        if item.get_view("children") is .Some(children) { collect_symbols(children, mut out, depth + 1, title) }
+    }
+}
+
+fn list_icon(kind: u64) -> str {
+    match kind {
+        2 | 3 | 4 => "symbol-method", 5 => "symbol-field", 6 => "symbol-variable", 7 => "symbol-class"
+        8 => "symbol-interface", 9 => "symbol-namespace", 10 => "symbol-property", 13 => "symbol-enum"
+        14 => "symbol-keyword", 15 => "symbol-snippet", 22 => "symbol-structure", 21 => "symbol-constant"
+        _ => "symbol-string"
+    }
+}
+
+fn Workbench.language_suggestions(mut s: Workbench, list: std.json.Value) {
+    if !list.is_array() { return }
+    let m = s.tabs[s.active].model
+    let prefix = m.completion_prefix()
+    let lower = std.text.lower(prefix)
+    let items: Vec<Suggestion> = []
+    let resolve = s.ls.supports(.ResolveSuggestion)
+    let size: u64 = 0
+    for i in 0..std.num.min(20000u64, list.len()) {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name = string_field(item, "label")
+        let snippet = number_field(item, "insertTextFormat") == .Some(2)
+        if name.is_empty() || name.len() > 256 { continue }
+        if !lower.is_empty() && !std.text.lower(name).starts_with(lower) && !std.text.lower(string_field(item, "filterText")).starts_with(lower) { continue }
+        let edit = field(item, "textEdit")
+        let insert = string_field(item, "insertText")
+        let range: Option<editor.Selection> = .None
+        if edit.is_object() {
+            insert = field(edit, "newText").as_str() ?? continue
+            let raw = if edit.get_view("range").is_some() { field(edit, "range") } else { field(edit, "insert") }
+            let r = wire_range(m, raw) ?? continue
+            if r.lo() > m.caret() || r.hi() < m.caret() || m.buffer.line_at(r.lo()) != m.buffer.line_at(r.hi()) { continue }
+            range = .Some(r)
+        }
+        let icon = list_icon(number_field(item, "kind") ?? 0)
+        let detail = limited(string_field(item, "detail"), 256)
+        if detail.is_empty() { detail = limited(string_field(field(item, "labelDetails"), "description"), 128) }
+        let extra = completion_edits(m, item) ?? continue
+        let wire = if resolve { item.encode() } else { "" }
+        if wire.len() > 131072 || insert.len() > 131072 { continue }
+        size += insert.len() + wire.len()
+        if size > 2097152 { break }
+        let docs = wire_text(field(item, "documentation"))
+        items.push(Suggestion { label: move name, detail: move detail, documentation: move docs, icon: move icon, range, snippet, extra: move extra, wire: move wire, insert: editor.normalized(insert) })
+        if items.len() >= 200 { break }
+    }
+    if items.is_empty() { return }
+    let anchor = m.caret() - prefix.len()
+    let version = m.version
+    let i = s.active
+    let document = s.doc_key(i)
+    s.assist = Assist { origin: s.ls.seq, document, version, anchor, items: move items, prefix: move prefix }
+    let _ = s.resolve_suggestion(0, false)
+}
+
+fn language_edits(m: editor.Model, list: std.json.Value) -> Option<Vec<editor.Edit>> {
+    if !list.is_array() || list.len() > 50000 { return .None }
+    let edits: Vec<editor.Edit> = []
+    for i in 0..list.len() {
+        let .Some(edit) = list.at_view(i) else { return .None }
+        let range = wire_range(m, field(edit, "range")) ?? return .None
+        let text = field(edit, "newText").as_str() ?? return .None
+        edits.push(editor.Edit { lo: range.lo(), hi: range.hi(), text: editor.normalized(text) })
+    }
+    .Some(move edits)
+}
+
+fn Workbench.formatted(mut s: Workbench, list: std.json.Value) {
+    if !s.has_file() || s.tabs[s.active].readonly || list.is_null() || list.len() == 0 { return }
+    let i = s.active
+    let edits = language_edits(s.tabs[i].model, list) ?? { s.notice("The server returned invalid edits."); return }
+    let pos = s.tabs[i].model.position()
+    if s.tabs[i].model.apply(move edits) {
+        let at = s.tabs[i].model.buffer.offset(pos)
+        s.tabs[i].model.finish_edit(editor.Selection.at(at))
+        s.changed()
+    }
+}
+
+fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool needs { std.sys.Fs } {
+    let method = string_field(message, "method")
+    if !method.is_empty() {
+        let params = field(message, "params")
+        if message.get_view("id") is .Some(id) {
+            if method == "window/workDoneProgress/create" {
+                s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}")
+                return false
+            }
+            // Changes can only come from responses to user-requested actions.
+            if method == "workspace/foldingRange/refresh" || method == "workspace/codeLens/refresh" || method == "workspace/semanticTokens/refresh" || method == "workspace/inlayHint/refresh" {
+                if method == "workspace/inlayHint/refresh" { s.clear_inlays() }
+                else if method == "workspace/codeLens/refresh" { s.clear_lenses() }
+                else if method == "workspace/foldingRange/refresh" { s.clear_server_folds() }
+                else { s.ls.semantic.jobs.clear() }
+                s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}")
+                return true
+            }
+            if method == "workspace/applyEdit" {
+                s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":{\"applied\":false}}")
+                return false
+            }
+            let reply = if method == "workspace/configuration" {
+                let count = std.num.min(1000u64, field(params, "items").len())
+                if count == 0 { "\"result\":[]" } else { "\"result\":[null${",null".repeat(count - 1)}]" }
+            } else if method == "workspace/workspaceFolders" {
+                "\"result\":[{\"uri\":${std.json.encode(file_uri(s.ls.root))},\"name\":${std.json.encode(base(s.ls.root))}}]"
+            } else { "\"error\":{\"code\":-32601,\"message\":\"Unsupported client method\"}" }
+            s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},$reply}")
+            return false
+        }
+        if method == "\x24/progress" { return s.ls.progress(params) }
+        if method == "textDocument/publishDiagnostics" { return s.diagnostics(params) }
+        if method == "window/showMessage" {
+            s.notice(limited(string_field(params, "message"), 220))
+            return true
+        }
+        return false
+    }
+    let id = number_field(message, "id") ?? return false
+    if id >= FIRST_SAVE_REQUEST { return s.finish_format(id, field(message, "result"), message.get_view("error").is_some()) }
+    if id >= FIRST_HIGHLIGHT_REQUEST { return s.receive_highlights(id, message) }
+    if id >= FIRST_SEMANTIC_REQUEST { return s.receive_semantic(id, message) }
+    if id >= FIRST_HINT_REQUEST { return s.receive_hints(id, message) }
+    if id >= FIRST_LENS_REQUEST { return s.receive_lens(id, message) }
+    if id >= FIRST_FOLD_REQUEST { return s.receive_folds(id, message) }
+    if id >= FIRST_SYMBOL_REQUEST { return s.receive_workspace_symbols(id, message) }
+    if id != s.ls.seq { return false }
+    let result = field(message, "result")
+    if id == 1 && !s.ls.ready {
+        if result.is_null() || message.get_view("error").is_some() {
+            s.ls.transport.failed = true
+            return true
+        }
+        let caps = field(result, "capabilities")
+        let encoding = string_field(caps, "positionEncoding")
+        if !encoding.is_empty() && encoding != "utf-16" { s.ls.transport.failed = true; return true }
+        s.ls.semantic.configure(caps)
+        if caps.get_view("documentHighlightProvider") is .Some(opt) {
+            s.ls.highlights.enabled = opt.is_object() || (opt.as_bool() ?? false)
+        }
+        if caps.get_view("inlayHintProvider") is .Some(opt) {
+            s.ls.hints.enabled = opt.is_object() || (opt.as_bool() ?? false)
+        }
+        if caps.get_view("foldingRangeProvider") is .Some(opt) {
+            s.ls.folds.enabled = opt.is_object() || (opt.as_bool() ?? false)
+        }
+        if caps.get_view("codeLensProvider") is .Some(opt) {
+            s.ls.lenses.enabled = opt.is_object() || (opt.as_bool() ?? false)
+            s.ls.lenses.resolve = read_bool(opt, "resolveProvider", false)
+        }
+        let server = field(result, "serverInfo")
+        s.ls.provider = single_line(limited(string_field(server, "name"), 128))
+        s.ls.capabilities = move caps
+        s.ls.lenses.typescript = s.ls.tsserver_request()
+        s.ls.notify("initialized", "{}")
+        s.ls.ready = true
+        if !s.ls.automatic && !s.ls.background { s.notice("${s.ls.name} language server is ready.") }
+        return true
+    }
+    let action = std.mem.replace(mut s.ls.current, .None)
+    if action == .FileReferences { s.server_file_references(result); return true }
+    if action == .None || !s.has_file() || s.mode != .Normal { return false }
+    let i = s.active
+    if s.ls.path != s.tabs[i].path || s.ls.version != s.tabs[i].model.version || (action != .Inspect && s.ls.at != s.tabs[i].model.caret()) { return false }
+    if action == .References && !s.ls.original_references.is_empty() {
+        s.locations(result, action)
+        return true
+    }
+    if s.ls.defer_read(action, message) { return true }
+    if action == .ResolveSuggestion {
+        if message.get_view("error").is_some() { s.resolved_suggestion(.Null) }
+        else { s.resolved_suggestion(result) }
+        return true
+    }
+    if message.get_view("error") is .Some(err) {
+        if action != .Suggest && action != .Inspect && action != .InlineAuto { s.notice(limited(string_field(err, "message"), 250)) }
+        return true
+    }
+    match action {
+        .PeekDefinition | .GoDefinition | .GoType | .GoImplementation | .GoDeclaration | .References | .PeekReferences => s.locations(result, action)
+        .Inspect => if s.issue_hover.visible { s.issue_hover.extra = wire_text(field(result, "contents")) }
+        else if s.hover == .Edit { s.document_hover(field(result, "contents"), false) }
+        .ShowHover => s.document_hover(field(result, "contents"), true)
+        .Signature => {
+            let tip = {
+                    let signatures = field(result, "signatures")
+                    let index = number_field(result, "activeSignature") ?? 0
+                    let sig = signatures.at(index) ?? .Null
+                    string_field(sig, "label")
+                }
+            if !tip.is_empty() {
+                s.assist = Assist { anchor: s.ls.at, tip: move tip }
+            }
+        }
+        .Symbols => {
+            s.symbols.clear()
+            collect_symbols(result, mut s.symbols, 0)
+            s.pick(.Symbols)
+        }
+        .InlineTrigger | .InlineAuto => s.server_inline(result)
+        .Suggest => if result.is_array() { s.language_suggestions(result) }
+            else if result.get_view("items") is .Some(items) { s.language_suggestions(items) }
+        .Format => s.formatted(result)
+        .RenameSymbol => s.rename_result(result)
+        .QuickFix | .OrganizeImports => s.action_results(result, action)
+        .ResolveFix => s.resolved_fix(result)
+        .RunRefactor => s.refactor_result(result)
+        _ => {}
+    }
+    true
+}

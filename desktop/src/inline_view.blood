@@ -1,0 +1,97 @@
+namespace bloodedit
+
+fn inline_rows(text: str, limit: u64) -> u64 {
+    let n = 0u64
+    for i in 0..text.len() {
+        if n == limit { break }
+        if text.byte(i) == 10 { n += 1 }
+    }
+    n
+}
+
+// The majority of completions are one line. Keep the extra rows as paint
+// space immediately below the caret, never as lines in the text model.
+fn draw_inline(s: Workbench, tab: Tab, l: Layout, row: ViewRow, y: f32, mut p: Surface) -> f32 {
+    let text = s.ghost.items[s.ghost.selected]
+    let lines = text.split("\n")
+    let col = tab.model.visual(s.ghost.at)
+    let x = tab.column_x(l, row, col)
+    let face = if l.face == CODE && std.os.target() is .Windows { ITALIC_CODE } else { l.face }
+    let right = l.content.x + l.content.w
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let lexer = syntax.start(language(tab.language_file()))
+    let state = ColorState.new(tab.language_file())
+    let extra = 0.0f32
+    for k in 0..std.num.min(lines.len(), 12u64) {
+        let top = y + k.to_f32() * l.line_h
+        if top + l.line_h > l.content.y + l.content.h { break }
+        let line = lines[k]
+        if k != 0 { x = l.content.x; col = 0; extra += l.line_h }
+        let origin = x
+        let prefix = if k == 0 { tab.model.buffer.line(row.line) } else { "" }
+        let source = "$prefix$line"
+        spans.clear()
+        syntax.lex_line(mut lexer, source, mut spans)
+        color_runs(source, spans, p.t, mut state, mut runs)
+        let background = if k == 0 && s.active_options().editor.highlight { p.t.current } else { p.t.editor }
+        for span in runs {
+            if x >= right { break }
+            let start = std.num.max(prefix.len(), span.lo)
+            if span.hi <= start { continue }
+            let token = source[start..span.hi]
+            let before = col
+            if span.kind == .Space {
+                for j in 0..token.len() { col += if token.byte(j) == 9 { tab.model.tab_size - col % tab.model.tab_size } else { 1 } }
+            } else {
+                let ink = mix_rgb(span.ink, background, 179)
+                p.owned_text(rect(x, top, right - x, l.line_h), token.clone(), ink, l.font, face)
+                col += editor.display_width(token, tab.model.tab_size)
+            }
+            x += (col - before).to_f32() * l.cell
+        }
+        let width = if k == 0 { std.f32.min(x, right) - origin } else { l.content.w }
+        p.target(rect(origin, top, width, l.line_h), .InlineGhost)
+    }
+    extra
+}
+
+fn Workbench.inline_region(s: Workbench, l: Layout) -> ui.Rect {
+    if !s.inline_visible() { return rect(0.0, 0.0, 0.0, 0.0) }
+    let tab = s.tabs[s.active]
+    let line = tab.model.buffer.line_at(s.ghost.at)
+    let rows = viewport(tab, tab.view(), l, s.wrapped(tab))
+    for k in 0..rows.len() {
+        let row = rows[k]
+        if row.line != line || !row.band.final_row { continue }
+        let top = l.content.y + (k + 1).to_f32() * l.line_h + row.extra
+        let x = tab.column_x(l, row, tab.model.visual(s.ghost.at))
+        let count = inline_rows(s.ghost.items[s.ghost.selected], 11)
+        return rect(x, top, l.content.w, count.to_f32() * l.line_h)
+    }
+    rect(0.0, 0.0, 0.0, 0.0)
+}
+
+fn draw_inline_actions(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.ghost.toolbar || !s.inline_visible() { return }
+    let area = s.inline_region(l)
+    if area.w == 0.0 { return }
+    let x = std.f32.clamp(area.x - 6.0, 8.0, l.w - 278.0)
+    let y = if area.y >= l.content.y + l.line_h + 34.0 { area.y - l.line_h - 34.0 } else { area.y + area.h + 2.0 }
+    let t = p.t
+    p.next()
+    shadow(mut p, rect(x, y, 270.0, 32.0))
+    p.button(rect(x + 4.0, y + 4.0, 22.0, 24.0), "chevron-left", .InlinePrev)
+    let n = s.ghost.selected + 1
+    let total = s.ghost.items.len()
+    p.text(rect(x + 26.0, y + 4.0, 46.0, 24.0), "$n/$total", t.text, 12.0, ui.FACE_REGULAR, .Center)
+    p.button(rect(x + 72.0, y + 4.0, 22.0, 24.0), "chevron-right", .InlineNext)
+    p.box(rect(x + 98.0, y + 6.0, 1.0, 20.0), t.guide)
+    for k in 0..2u64 {
+        let a: Action = if k == 0 { .InlineAccept } else { .InlineWord }
+        let r = rect(x + 102.0 + k.to_f32() * 82.0, y + 4.0, 82.0, 24.0)
+        if p.hover == a { p.box(r, t.hover, 4.0) }
+        p.text(r, if k == 0 { "Accept  Tab" } else { "Accept Word" }, t.text, 12.0, ui.FACE_REGULAR, .Center)
+        p.target(r, a)
+    }
+}

@@ -1,0 +1,131 @@
+namespace bloodedit
+
+@derive(Copy)
+struct ScopeInk {
+    color: u32
+    kind: syntax.Tone = .Plain
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    angle: bool = false
+    script: bool = false
+    foreground_rule: u64 = 0
+}
+
+struct ScopeSelector {
+    target: str
+    ancestors: Vec<str> = []
+    rank: u64
+    style: ScopeInk
+    font: bool
+}
+
+struct ScopeTheme {
+    key: str = ""
+    base: ScopeInk = ScopeInk { color: 0xbbbebf }
+    selectors: Vec<ScopeSelector> = []
+}
+
+fn scope_prefix(name: str, prefix: str) -> bool {
+    name.starts_with(prefix) && (name.len() == prefix.len() || name.byte(prefix.len()) == 46)
+}
+
+fn ScopeTheme.rule(mut t: ScopeTheme, choice: str, style: ScopeInk, font: bool) {
+    if choice.is_empty() || choice.len() > 512 || t.selectors.len() > 16384 { return }
+    let parts: Vec<str> = []
+    let specificity: u64 = 0
+    for part in choice.split(" ") {
+        if part.is_empty() { continue }
+        specificity += part.len()
+        parts.push(part.clone())
+    }
+    let target = parts.pop() ?? return
+    let rank = target.len() * 1048576 + parts.len() * 1024 + specificity
+    parts.reverse()
+    t.selectors.push(ScopeSelector { target: move target, ancestors: move parts, rank, style, font })
+}
+
+fn ScopeTheme.read(mut t: ScopeTheme, file: str, root: str, bg: u32, depth: u64) needs { std.sys.Fs } {
+    if depth >= 8 { return }
+    let doc = read_config(file) ?? return
+    let include = string_field(doc, "include")
+    if !include.is_empty() && contribution_path(root, parent(file), include) is .Some(other) {
+        t.read(other, root, bg, depth + 1)
+    }
+    let .Some(tokens) = doc.get_view("tokenColors") else { return }
+    for i in 0..std.num.min(10000u64, tokens.len()) {
+        let .Some(item) = tokens.at_view(i) else { continue }
+        let .Some(settings) = item.get_view("settings") else { continue }
+        let color = css_rgb(string_field(settings, "foreground"), bg) ?? UNSET_RGB
+        let font = settings.get_view("fontStyle").is_some()
+        if color == UNSET_RGB && !font { continue }
+        let style = string_field(settings, "fontStyle")
+        let ink = ScopeInk { color, bold: style.contains("bold"), italic: style.contains("italic"),
+            underline: style.contains("underline"), strike: style.contains("strikethrough") }
+        let scopes = joined_strings(field(item, "scope"), ",")
+        for spec in scopes.split(",") { t.rule(spec.trim(), ink, font) }
+    }
+}
+
+fn ScopeSelector.applies(rule: ScopeSelector, scopes: [textmate.Scope], i: u64) -> bool {
+    if !scope_prefix(scopes[i].name, rule.target) { return false }
+    let at = scopes[i].parent
+    let direct = false
+    for name in rule.ancestors {
+        if name == ">" { direct = true; continue }
+        while at != 0 && !scope_prefix(scopes[at].name, name) {
+            if direct { return false }
+            at = scopes[at].parent
+        }
+        if at == 0 { return false }
+        at = scopes[at].parent
+        direct = false
+    }
+    true
+}
+
+fn scope_kind(name: str, parent: syntax.Tone) -> syntax.Tone {
+    if scope_prefix(name, "comment") { return .Comment }
+    if scope_prefix(name, "string") { return .StringLit }
+    if scope_prefix(name, "source") || scope_prefix(name, "meta.embedded") || scope_prefix(name, "meta.interpolation") { return .Plain }
+    if parent == .Comment || parent == .StringLit { return parent }
+    if name.starts_with("keyword.operator") { return .Operator }
+    if name.starts_with("storage.") || name.starts_with("keyword.") { return .Keyword }
+    if name.starts_with("constant.numeric") { return .Number }
+    if name.starts_with("constant.") { return .Constant }
+    if name.starts_with("entity.name.function") || name.starts_with("support.function") { return .Function }
+    if name.starts_with("entity.name.type") || name.starts_with("support.type") { return .Type }
+    if name.starts_with("variable.parameter") { return .Parameter }
+    if name.starts_with("variable.") { return .Variable }
+    if name.starts_with("punctuation.") { return .Punctuation }
+    parent
+}
+
+fn ScopeTheme.resolve(t: ScopeTheme, scopes: [textmate.Scope], i: u64, inherited: ScopeInk) -> ScopeInk {
+    let ink = inherited
+    let foreground: u64 = 0
+    let font: u64 = 0
+    let name = scopes[i].name
+    ink.kind = scope_kind(name, inherited.kind)
+    ink.angle = name.contains("typeparameter") || name.contains("type-parameter") || name.contains("typeargument") ||
+        name.contains("type-argument") || name.contains("template-argument") || name.contains("generic")
+    if scope_prefix(name, "source.js") || scope_prefix(name, "source.ts") { ink.script = true }
+    for n in 0..t.selectors.len() {
+        let rule = t.selectors[n]
+        if !rule.applies(scopes, i) { continue }
+        if rule.rank >= foreground && rule.style.color != UNSET_RGB {
+            ink.color = rule.style.color
+            ink.foreground_rule = n + 1
+            foreground = rule.rank
+        }
+        if rule.rank >= font && rule.font {
+            ink.bold = rule.style.bold
+            ink.italic = rule.style.italic
+            ink.underline = rule.style.underline
+            ink.strike = rule.style.strike
+            font = rule.rank
+        }
+    }
+    ink
+}

@@ -1,0 +1,208 @@
+namespace bloodedit
+
+struct Issue {
+    text: str
+    pos: editor.Position
+    warning: bool = false
+    info: bool = false
+    source: str = ""
+    code: str = ""
+    related: Vec<IssueLink> = []
+    hide_related: bool = false
+    message_width: f32 = 0.0
+    diagnostic: str = ""
+    end: editor.Position = editor.Position {}
+}
+
+@derive(Copy)
+struct Delimiter { close: u8, at: u64 }
+
+fn Tab.diagnose(mut tab: Tab) {
+    if tab.conflicts.version != tab.model.version {
+        tab.conflicts = if !tab.readonly && tab.model.buffer.len() <= MAX_COMPARE { tab.model.conflicts() }
+            else { editor.ConflictSet { version: tab.model.version } }
+    }
+    if tab.inlays.version != tab.model.version { tab.inlays = InlayPage {} }
+    if !tab.readonly { tab.colors.scan(tab.model) }
+    if tab.server_version == tab.model.version { return }
+    tab.server_version = 0
+    tab.issues.clear()
+    tab.pairs.clear()
+    if tab.readonly || tab.model.buffer.len() > 262144 { return }
+    let file = tab.language_file()
+    if !tab.conflicts.conflicts.is_empty() {
+        // While a draft is open its diagnostics describe the merge result.
+        if tab.merge_open { return }
+        for conflict in tab.conflicts.conflicts {
+            for line in [conflict.first, conflict.divider, conflict.last] {
+                tab.issues.push(Issue { text: "Merge conflict marker encountered.", pos: editor.Position { line, column: 1 },
+                    end: editor.Position { line, column: 8 } })
+            }
+            if tab.issues.len() > 200 { break }
+        }
+        return
+    }
+    if ext(file) == "json" || ext(file) == "jsonc" {
+        let text = tab.model.buffer.text()
+        if ext(file) == "jsonc" && jsonc(text).is_some() { return }
+        if (try std.json.Value.parse(text)) is .Err(err) {
+            let at = std.num.min(err.at, text.len())
+            while at > 0 && !tab.model.buffer.boundary(at) { at -= 1 }
+            tab.issues.push(Issue { text: "JSON: expected ${err.expected}", pos: tab.model.buffer.position(at) })
+        }
+        return
+    }
+    let lang = language(file)
+    if lang == "text" || lang == "diff" || lang == "html" || lang == "xml" || lang == "generic" { return }
+    let lexer = syntax.start(lang)
+    let stack: Vec<Delimiter> = []
+    let spans: Vec<syntax.Span> = []
+    for i in 0..tab.model.buffer.lines() {
+        let start = tab.model.buffer.start(i + 1)
+        let line = tab.model.buffer.line(i + 1)
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        for span in spans {
+            if span.tone == .Comment || span.tone == .StringLit { continue }
+            for j in span.start..span.end {
+                let b = line.byte(j)
+                if b == 40 || b == 91 || b == 123 {
+                    stack.push(Delimiter { close: if b == 40 { 41 } else { b + 2 }, at: start + j })
+                } else if b == 41 || b == 93 || b == 125 {
+                    if stack.is_empty() || stack[stack.len() - 1].close != b {
+                        tab.issues.push(Issue { text: "Unexpected '${glyph(b.to_u32())}'.", pos: tab.model.buffer.position(start + j) })
+                        if tab.issues.len() == 100 { return }
+                    } else if (try stack.pop()).ok() is .Some(open) {
+                        tab.pairs.push(Pair { open: open.at, close: start + j })
+                    }
+                }
+            }
+        }
+    }
+    for entry in stack {
+        if tab.issues.len() >= 100 { break }
+        tab.issues.push(Issue {
+            text: "Missing closing '${glyph(entry.close.to_u32())}'."
+            pos: tab.model.buffer.position(entry.at)
+        })
+    }
+}
+
+fn Workbench.count_issues(s: Workbench) -> (u64, u64) {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for tab in s.tabs {
+        for issue in tab.issues { if issue.warning { warnings += 1 } else if !issue.info { errors += 1 } }
+    }
+    (errors, warnings)
+}
+
+fn Workbench.show_problem(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let k = index
+    for i in 0..s.tabs.len() {
+        if k < s.tabs[i].issues.len() {
+            let pos = s.tabs[i].issues[k].pos
+            s.remember()
+            s.activate(i)
+            s.tabs[i].model.goto(pos)
+            s.reveal()
+            return
+        }
+        k -= s.tabs[i].issues.len()
+    }
+}
+
+fn draw_problems(s: Workbench, l: Layout, r: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let rows = s.problem_rows()
+    let page = problem_page(l, s.problems.table)
+    let top = std.num.min(s.problem_top, rows.len() - std.num.min(rows.len(), page))
+    if rows.is_empty() {
+        let any = for tab in s.tabs { if !tab.issues.is_empty() { break true } } else { false }
+        let note = if !any { "No problems have been detected in the open editors." } else { "No problems match the current filters." }
+        p.text(rect(r.x + 20.0, r.y + 1.0, r.w - 40.0, ROW), note, t.text)
+        return
+    }
+    let y = r.y
+    let file_x = r.x + r.w * 0.59
+    let line_x = r.x + r.w * 0.83
+    if s.problems.table {
+        p.text(rect(r.x + 39.0, y, file_x - r.x - 39.0, ROW), "Message", t.text, 12.0, ui.FACE_SEMIBOLD)
+        p.text(rect(file_x, y, line_x - file_x, ROW), "File", t.text, 12.0, ui.FACE_SEMIBOLD)
+        p.text(rect(line_x, y, r.x + r.w - line_x, ROW), "Location", t.text, 12.0, ui.FACE_SEMIBOLD)
+        p.box(rect(r.x, y + ROW - 1.0, r.w, 1.0), t.key)
+        y += ROW
+    }
+    for i in top..std.num.min(top + page, rows.len()) {
+        let row = rows[i]
+        let tab = s.tabs[row.tab]
+        let at = rect(r.x + 4.0, y, r.w - 8.0, ROW)
+        let selected = s.mode == .ProblemList && i == s.problems.selected
+        let target = if row.count > 0 { Action.ProblemGroup(row.tab) }
+            else if row.related > 0 { Action.RelatedProblem(row.tab, row.local, row.related - 1) }
+            else { Action.Problem(row.global) }
+        if selected { p.box(at, if t.light { t.selection } else { 0x343638u32 }, 4.0, t.focus) }
+        else if s.hover == target { p.box(at, t.hover, 4.0) }
+        p.target(at, target)
+        if row.count > 0 {
+            p.icon(rect(r.x + 15.0, y, 16.0, ROW), if tab.issues_collapsed { "chevron-right" } else { "chevron-down" }, t.text, 14.0)
+            p.file(r.x + 36.0, y, ROW, tab.name)
+            let measured = if tab.label_width > 0.0 { tab.label_width } else { 6.4 * editor.display_width(tab.name, 4).to_f32() }
+            let width = std.f32.min(r.w * 0.48, measured)
+            p.text(rect(r.x + 56.0, y, width + 2.0, ROW), tab.name, t.text)
+            let folder = s.quick_folder(tab.path)
+            let detail = std.f32.min(r.w * 0.34, 6.3 * editor.display_width(folder, 4).to_f32())
+            p.text(rect(r.x + 62.0 + width, y, detail + 2.0, ROW), folder, t.secondary, 12.0)
+            let badge = rect(r.x + 68.0 + width + detail, y + 2.0, if row.count >= 10 { 26.0f32 } else { 19.0f32 }, ROW - 4.0)
+            p.box(badge, if t.light { t.accent } else { 0x4d7b99u32 }, 9.0)
+            p.text(badge, "${row.count}", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+        } else if row.related > 0 {
+            let item = tab.issues[row.local].related[row.related - 1]
+            p.box(rect(r.x + 28.0, y, 1.0, ROW), t.guide)
+            let detail = "${base(item.path)}[Ln ${item.pos.line}, Col ${item.pos.column}]:"
+            let width = std.f32.min(r.w * 0.48, editor.display_width(detail, 4).to_f32() * 5.7 + 4.0)
+            p.text(rect(r.x + 50.0, y, width, ROW), detail, t.secondary)
+            p.text(rect(r.x + 52.0 + width, y, r.w - 63.0 - width, ROW), single_line(item.text), t.code)
+        } else {
+            let item = tab.issues[row.local]
+            let x = r.x + if s.problems.table { 14.0f32 } else { 47.0f32 }
+            if !s.problems.table && !item.related.is_empty() {
+                p.button(rect(x - 25.0, y, 18.0, ROW), if item.hide_related { "chevron-right" } else { "chevron-down" }, .ToggleRelated(row.tab, row.local), 14.0)
+            }
+            p.icon(rect(x, y, 18.0, ROW), item.icon(), if selected { t.active } else { item.ink(t) })
+            if s.problems.table {
+                p.text(rect(x + 25.0, y, file_x - x - 30.0, ROW), single_line(item.text), t.code)
+                p.text(rect(file_x, y, line_x - file_x - 8.0, ROW), tab.name, t.text)
+                p.text(rect(line_x, y, r.x + r.w - line_x, ROW), "${item.pos.line}:${item.pos.column}", t.text)
+            } else {
+                let w = if item.message_width > 0.0 { item.message_width } else { editor.display_width(item.text, 4).to_f32() * 6.4 }
+                let more = "${item.detail()}  [Ln ${item.pos.line}, Col ${item.pos.column}]"
+                p.text(rect(x + 23.0, y, r.w - 82.0, ROW), single_line(item.text), if selected { t.active } else { t.code })
+                p.text(rect(x + 29.0 + w, y, r.w - (x - r.x) - 38.0 - w, ROW), more, if selected { t.text } else { t.secondary })
+            }
+        }
+        y += ROW
+    }
+}
+
+fn draw_squiggles(tab: Tab, row: ViewRow, l: Layout, y: f32, mut p: Surface) {
+    let t = p.t
+    for issue in tab.issues {
+        let last = if issue.end.before(issue.pos) { issue.pos } else { issue.end }
+        if issue.pos.line > row.line || last.line < row.line { continue }
+        let first = if issue.pos.line == row.line { tab.model.visual(tab.model.buffer.offset(issue.pos)) } else { 0u64 }
+        let end = if last.line == row.line { tab.model.visual(tab.model.buffer.offset(last)) }
+            else { tab.model.visual(tab.model.buffer.end(row.line)) }
+        let limit = if row.band.final_row { row.band.left + l.columns } else { row.band.right }
+        let lo = std.num.max(first, row.band.left)
+        let hi = std.num.min(limit, std.num.max(first + 1, end))
+        if hi <= lo { continue }
+        let x = tab.column_x(l, row, lo)
+        let right = std.f32.min(l.content.x + l.content.w, tab.column_x(l, row, hi))
+        if right <= x { continue }
+        let color = issue.ink(t)
+        for i in 0..(right - x).to_u64() {
+            p.box(rect(x + i.to_f32(), y + l.line_h - 2.0 - (i / 2 % 2).to_f32(), 1.0, 1.2), color)
+        }
+    }
+}

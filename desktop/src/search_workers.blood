@@ -1,0 +1,181 @@
+namespace bloodedit
+
+// The UI owns the walker, open documents and grouped results. Disk reads,
+// decoding and matching run in the Blood worker pool. The queue bounds both
+// outstanding I/O and work left over when someone changes the search term.
+const SEARCH_WORKERS: u64 = 8
+const SEARCH_QUEUE: u64 = 16
+const SEARCH_CHUNK: u64 = 6
+
+struct ScanFile { path: str, rel: str, skipped: bool = false, matches: Vec<Choice> = [] }
+
+struct ScanRequest {
+    epoch: u64
+    term: str
+    options: editor.FindOptions
+    symbols: bool = false
+    files: Vec<ScanFile> = []
+}
+
+struct ScanReply { epoch: u64, files: Vec<ScanFile> }
+
+struct SearchQueue {
+    active: bool = false
+    epoch: u64 = 0
+    pending: u64 = 0
+}
+
+fn read_matches(mut file: ScanFile, query: editor.Query, mut scratch: Workspace) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file.path, SEARCH_BYTES) ?? { file.skipped = true; return }
+    let decoded = editor.decode(raw.view_of(), .LF) ?? { file.skipped = true; return }
+    scratch.match_file(query, file.path, file.rel, decoded.text)
+    file.matches = std.mem.replace(mut scratch.results, [])
+}
+
+fn scan_worker(requests: std.sync.Channel<ScanRequest>, replies: std.sync.Channel<ScanReply>) needs { std.sys.Fs } {
+    let matcher: Option<editor.Query> = .None
+    let epoch = 0u64
+    let scratch = Workspace {}
+    loop {
+        let job = requests.recv() ?? break
+        if replies.is_closed() { break }
+        if epoch != job.epoch {
+            matcher = if job.symbols { .None } else { editor.Query.compile(job.term, job.options) }
+            epoch = job.epoch
+        }
+        let count = 0u64
+        if job.symbols {
+            for i in 0..job.files.len() {
+                if replies.is_closed() { return }
+                read_symbols(mut job.files[i])
+            }
+        } else if matcher is .Some(query) {
+            for i in 0..job.files.len() {
+                if replies.is_closed() { return }
+                if count >= RESULT_LIMIT { break }
+                read_matches(mut job.files[i], query, mut scratch)
+                count += job.files[i].matches.len()
+            }
+        }
+        let _ = replies.send(ScanReply { epoch, files: move job.files })
+    }
+}
+
+fn Workspace.matches_source(w: Workspace, tree: Explorer, path: str, rel: str) -> bool {
+    if w.changed_only && !w.changes.contains(git_key(clean(path))) { return false }
+    if tree.grouped() { w.includes_project(rel, tree.relative(path, false)) } else { w.includes(rel) }
+}
+
+fn Workspace.queue_scan(mut w: Workspace, tree: Explorer, mut state: SearchQueue,
+    requests: std.sync.Channel<ScanRequest>, capacity: u64) {
+    if w.from_tabs || !w.scanning() || w.next >= w.files.len() { return }
+    if w.epoch == 0 { state.epoch += 1; w.epoch = state.epoch }
+    let stop = std.num.min(w.next + 512, w.files.len())
+    while state.pending < capacity && w.next < stop {
+        let files: Vec<ScanFile> = []
+        while files.len() < SEARCH_CHUNK && w.next < stop {
+            let slot = w.next
+            w.next += 1
+            let path = w.path(slot, tree.root)
+            if !w.matches_source(tree, path, w.files[slot]) { continue }
+            files.push(ScanFile { path: move path, rel: w.files[slot].clone() })
+        }
+        if files.is_empty() { break }
+        let _ = requests.send(ScanRequest { epoch: w.epoch, term: w.needle.clone(), options: w.opts, files: move files })
+        state.pending += 1
+        w.outstanding += 1
+    }
+}
+
+fn Workspace.receive_scan(mut w: Workspace, move reply: ScanReply, tabs: [Tab]) -> Vec<u64> {
+    let opened: Vec<u64> = []
+    if w.epoch == 0 || w.epoch != reply.epoch || w.outstanding == 0 { return move opened }
+    w.outstanding -= 1
+    if w.canceled || w.results.len() >= RESULT_LIMIT { return move opened }
+    let .Some(query) = std.mem.replace(mut w.query, .None) else { return move opened }
+    for file in move reply.files {
+        if w.results.len() >= RESULT_LIMIT { break }
+        let live = false
+        // A tab may have been opened, edited or closed during the read.
+        // Match against its current model if it is now open.
+        for i in 0..tabs.len {
+            if tabs[i].path.is_empty() || !same_path(tabs[i].path, file.path) { continue }
+            w.match_file(query, file.path, file.rel, tabs[i].model.buffer.text())
+            opened.push(i)
+            live = true
+            break
+        }
+        if live { continue }
+        if file.skipped { w.skipped += 1; continue }
+        if file.matches.is_empty() { continue }
+        let take = std.num.min(file.matches.len(), RESULT_LIMIT - w.results.len())
+        w.matched += 1
+        for item in move file.matches {
+            if w.results.len() >= RESULT_LIMIT { break }
+            item.group_size = take
+            w.results.push(move item)
+        }
+    }
+    w.query = .Some(move query)
+    w.needs_sort = true
+    move opened
+}
+
+fn Workspace.order_results(mut w: Workspace) -> bool {
+    if !w.needs_sort || w.scanning() { return false }
+    w.needs_sort = false
+    w.results.sort_by(result_order)
+    true
+}
+
+fn Workbench.distribute_scan(mut s: Workbench, move answer: ScanReply) {
+    s.io.pending = s.io.pending.saturating_sub(1)
+    if s.mode == .AllSymbols && s.work.symbols.epoch == answer.epoch {
+        s.receive_symbols(move answer)
+        return
+    }
+    if s.word_refs.active && s.word_refs.search.epoch == answer.epoch {
+        let _ = s.word_refs.search.receive_scan(move answer, s.tabs)
+        return
+    }
+    if s.work.epoch == answer.epoch {
+        let updates = s.work.receive_scan(move answer, s.tabs)
+        for i in updates { s.refresh_marks(i) }
+        return
+    }
+    for i in 0..s.searches.len() {
+        if s.searches[i].search.epoch == answer.epoch {
+            let _ = s.searches[i].search.receive_scan(move answer, s.tabs)
+            return
+        }
+    }
+}
+
+fn Workbench.io_search(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies: std.sync.Channel<ScanReply>, wait: bool) {
+    let selected = s.work.result_anchor()
+    let count = s.work.results.len()
+    let limit = if s.searches.is_empty() { SEARCH_QUEUE } else { SEARCH_QUEUE / 2 }
+    if s.word_refs.active { s.word_refs.search.queue_scan(s.tree, mut s.io, requests, limit) }
+    if s.mode == .AllSymbols { s.queue_symbols(requests) }
+    if s.side == .Search && s.side_visible { s.work.queue_scan(s.tree, mut s.io, requests, limit) }
+    for i in 0..s.searches.len() { s.searches[i].search.queue_scan(s.tree, mut s.io, requests, SEARCH_QUEUE) }
+    if wait && s.io.pending != 0 {
+        let answer = replies.recv() ?? return
+        s.distribute_scan(move answer)
+    }
+    while s.io.pending != 0 {
+        let .Ok { value } = replies.try_recv() else { break }
+        s.distribute_scan(move value)
+    }
+    if s.mode == .AllSymbols { s.refresh_symbols(wait) }
+    for i in 0..s.searches.len() { let _ = s.searches[i].search.order_results() }
+    let sorted = s.work.order_results()
+    if sorted || (!wait && count != s.work.results.len()) {
+        s.work.rebuild_rows()
+        s.restore_result(selected)
+    }
+    // Refill before the renderer sleeps, so the pool keeps making progress.
+    if !wait && s.word_refs.active { s.word_refs.search.queue_scan(s.tree, mut s.io, requests, limit) }
+    if !wait && s.mode == .AllSymbols { s.queue_symbols(requests) }
+    if !wait && s.side == .Search && s.side_visible { s.work.queue_scan(s.tree, mut s.io, requests, limit) }
+}

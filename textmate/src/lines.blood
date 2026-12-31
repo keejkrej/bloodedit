@@ -1,0 +1,52 @@
+namespace textmate
+
+// A movable window of logical lines. Unchanged rows may be reused only
+// when their incoming grammar state also matches. A changed delimiter thus
+// retokenizes following rows until both versions reach the same state.
+pub struct Line {
+    pub source: str = ""
+    pub tokens: Vec<Token> = []
+    pub limited: bool = false
+    after: State = State {}
+}
+
+pub struct Window {
+    pub first: u64 = 1
+    pub rows: Vec<Line> = []
+    before: State = State {}
+}
+
+pub fn Window.new() -> Window { Window {} }
+
+pub fn Window.update(mut w: Window, mut tm: Tokenizer, start: u64, move input: Vec<str>) -> u64 {
+    let count = input.len()
+    let old = std.mem.replace(mut w.rows, [])
+    let before = State { first: start == 1 }
+    if start == w.first { before = w.before.clone() }
+    else if start > w.first && start - w.first <= old.len() { before = old[start - w.first - 1].after.clone() }
+    let previous = before.clone()
+    let work: u64 = 0
+    let valid = false
+    for j in 0..count {
+        let line = start + j
+        if line >= w.first && line - w.first < old.len() {
+            let at = line - w.first
+            if !valid {
+                valid = if at == 0 { previous.same(w.before) } else { previous.same(old[at - 1].after) }
+            }
+            if valid && input[j] == old[at].source {
+                w.rows.push(std.mem.replace(mut old[at], Line {}))
+                continue
+            }
+        }
+        if j != 0 { previous = w.rows[j - 1].after.clone() }
+        let source = std.mem.replace(mut input[j], "")
+        let tokens = tm.line(source, mut previous)
+        w.rows.push(Line { source: move source, tokens: move tokens, limited: tm.limited, after: previous.clone() })
+        valid = false
+        work += 1
+    }
+    w.first = start
+    w.before = move before
+    work
+}

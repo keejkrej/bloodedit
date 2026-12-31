@@ -1,0 +1,189 @@
+namespace bloodedit
+
+fn DebugSession.parse_frames(mut d: DebugSession, list: std.json.Value) {
+    d.frames.clear()
+    d.frame = 0
+    for i in 0..std.num.min(list.len(), 100u64) {
+        let .Some(item) = list.at_view(i) else { continue }
+        let source = field(item, "source")
+        d.frames.push(DebugFrame {
+            id: number_field(item, "id") ?? continue, name: string_field(item, "name")
+            file: string_field(source, "path"), line: number_field(item, "line") ?? 1
+            column: number_field(item, "column") ?? 1
+        })
+    }
+}
+
+fn DebugSession.parse_variables(mut d: DebugSession, list: std.json.Value, parent_id: u64) {
+    let at = d.variables.len()
+    let depth: u64 = 0
+    if parent_id == 0 { d.variables.clear(); at = 0 }
+    else {
+        for i in 0..d.variables.len() {
+            if d.variables[i].ref_id == parent_id && d.variables[i].expanded {
+                at = i + 1
+                depth = d.variables[i].depth + 1
+                break
+            }
+        }
+        if depth == 0 { return }
+    }
+    let count = std.num.min(list.len(), 500u64)
+    for i in 0..count {
+        let .Some(v) = list.at_view(i) else { continue }
+        let name = string_field(v, "name")
+        let value = single_line(limited(string_field(v, "value"), 1024))
+        let ref_id = number_field(v, "variablesReference") ?? 0
+        d.variables.insert(at, Variable { name: move name, value: move value, depth, ref_id }) ?? break
+        at += 1
+    }
+    if parent_id == 0 && !d.variables.is_empty() { d.expand(0) }
+}
+
+fn Workbench.debug_event(mut s: Workbench, event: str, body: std.json.Value) {
+    match event {
+        "initialized" => {
+            s.debug.initialized = true
+            s.send_all_breaks(false)
+            s.debug.set_exceptions()
+            s.debug.request("configurationDone", "{}")
+            s.debug.status = "Running"
+        }
+        "loadedSource" => s.debug.add_source(body)
+        "thread" => if string_field(body, "reason") == "started" && !s.debug.paused {
+            s.debug.thread = number_field(body, "threadId") ?? 0
+        }
+        "stopped" => {
+            s.debug.resume()
+            s.debug.paused = true
+            let reason = string_field(body, "reason")
+            s.debug.status = "Paused on $reason"
+            s.debug.thread = number_field(body, "threadId") ?? 0
+            if s.debug.thread > 0 { s.debug.stack() } else { s.debug.request("threads", "{}") }
+        }
+        "continued" => s.debug.resume()
+        "output" => if string_field(body, "category") != "telemetry" {
+            s.debug.log(string_field(body, "output"))
+        }
+        "exited" => {
+            let code = field(body, "exitCode").as_i64() ?? 0
+            s.debug.log("Process exited with code $code.")
+        }
+        "terminated" => { s.debug.done = true }
+        _ => {}
+    }
+}
+
+fn Workbench.debug_response(mut s: Workbench, packet: std.json.Value, body: std.json.Value) needs { std.sys.Fs } {
+    let id = number_field(packet, "request_seq") ?? return
+    let pos = s.debug.requests.len()
+    for i in 0..pos { if s.debug.requests[i].seq == id { pos = i; break } }
+    let request = s.debug.requests.remove(pos) ?? return
+    let cmd = request.command
+    if cmd == "evaluate" && request.ref_id > 0 {
+        let n = request.ref_id - 1
+        if n < s.debug.watches.len() && request.epoch == s.debug.epoch && s.debug.watches[n].text == request.path {
+            s.debug.watches[n].value = if field(packet, "success").as_bool() ?? false {
+                limited(single_line(string_field(body, "result")), 2048)
+            } else { "not available" }
+        }
+        return
+    }
+    if !(field(packet, "success").as_bool() ?? false) {
+        let reason = string_field(packet, "message")
+        s.debug.log("$cmd failed: $reason")
+        if cmd == "launch" || cmd == "initialize" { s.debug.done = true; s.notice("The debugger could not start. See Debug Console.") }
+        return
+    }
+    if (cmd == "stackTrace" || cmd == "scopes" || cmd == "variables" || cmd == "threads") && request.epoch != s.debug.epoch { return }
+    match cmd {
+        "initialize" => s.debug.launch()
+        "setBreakpoints" => {
+            let list = field(body, "breakpoints")
+            let j: u64 = 0
+            for i in 0..s.breaks.len() {
+                if s.breaks[i].disabled || !same_path(s.breaks[i].path, request.path) { continue }
+                if list.at_view(j) is .Some(bp) {
+                    s.breaks[i].verified = field(bp, "verified").as_bool() ?? false
+                }
+                j += 1
+            }
+        }
+        "threads" => {
+            let threads = field(body, "threads")
+            let first = threads.at(0) ?? return
+            s.debug.thread = number_field(first, "id") ?? return
+            s.debug.stack()
+        }
+        "stackTrace" => {
+            s.debug.parse_frames(field(body, "stackFrames"))
+            s.debug_frame(0)
+        }
+        "scopes" => s.debug.parse_variables(field(body, "scopes"), 0)
+        "variables" => s.debug.parse_variables(field(body, "variables"), request.ref_id)
+        "evaluate" => s.debug.log(string_field(body, "result"))
+        "continue" | "next" | "stepIn" | "stepOut" => if request.epoch == s.debug.epoch { s.debug.resume() }
+        "disconnect" => s.debug.done = true
+        _ => {}
+    }
+}
+
+fn Workbench.receive_debug(mut s: Workbench, packet: std.json.Value) needs { std.sys.Fs } {
+    let body = field(packet, "body")
+    match string_field(packet, "type") {
+        "response" => s.debug_response(packet, body)
+        "event" => s.debug_event(string_field(packet, "event"), body)
+        "request" => {
+            let id = number_field(packet, "seq") ?? return
+            let cmd = std.json.encode(string_field(packet, "command"))
+            s.debug.seq += 1
+            s.debug.transport.out.push("{\"type\":\"response\",\"success\":false,\"seq\":${s.debug.seq},\"request_seq\":$id,\"command\":$cmd,\"message\":\"Unsupported adapter request\"}")
+        }
+        _ => {}
+    }
+}
+
+fn Workbench.debug_spawn(mut s: Workbench, mut slot: Option<std.sys.PipeChild>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.debug.start = false
+    let .Some(plan) = s.debug.plan else { return }
+    let job = plan.adapter
+    let exe = if std.path.is_abs_in(std.path.host_flavor(), job.exe) { job.exe.clone() }
+        else { std.sys.which(job.exe, .BinaryOnly) ?? { s.notice("Cannot locate ${job.exe} on PATH."); return } }
+    let kind = plan.kind.clone()
+    let cmd = std.sys.command(exe)
+    cmd.cwd = job.dir.clone()
+    cmd.args = job.args.clone()
+    let child = std.sys.spawn_stdin(cmd) ?? { s.notice("Cannot launch the debug adapter."); return }
+    end_child(std.mem.replace(mut slot, .Some(move child)))
+    for i in 0..s.breaks.len() { s.breaks[i].verified = false }
+    s.debug.active = true
+    s.debug.initialize(kind)
+}
+
+fn Workbench.pump_stdio_debug(mut s: Workbench, mut slot: Option<std.sys.PipeChild>, timeout_ns: u64 = 0) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    s.debug.tick = false
+    if s.debug.start { s.debug_spawn(mut slot) }
+    let .Some(child) = std.mem.replace(mut slot, .None) else { return false }
+    let redraw = false
+    s.debug.transport.flush(mut child)
+    s.debug.transport.receive(mut child, timeout_ns)
+    for _ in 0..48u64 {
+        let .Some(packet) = s.debug.transport.packet() else { break }
+        s.receive_debug(packet)
+        redraw = true
+    }
+    if !s.debug.initialized || s.debug.finishing {
+        s.debug.ticks += 1
+        if s.debug.ticks > (if s.debug.finishing { 60u64 } else { 700u64 }) { s.debug.done = true }
+    }
+    if s.debug.done || s.debug.transport.failed {
+        child.abort()
+        if !s.debug.done { s.debug.log("Adapter closed its pipe. Check the configured interpreter and debugger.") }
+        s.finish_debug()
+        return true
+    }
+    end_child(std.mem.replace(mut slot, .Some(move child)))
+    redraw
+}

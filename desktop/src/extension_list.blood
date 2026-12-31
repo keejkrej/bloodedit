@@ -1,0 +1,123 @@
+namespace bloodedit
+
+fn TextMeter.abbreviate(mut meter: TextMeter, text: str, face: u8, width: f32) -> str needs { ui.WindowHost } {
+    if text.is_empty() || width < 7.0 { return "" }
+    if meter.measure(text, 13.0, face) <= width { return text.clone() }
+    let low = 0u64
+    let high = text.len()
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        while mid > low && !text.is_char_boundary(mid) { mid -= 1 }
+        if mid == low { break }
+        if meter.measure("${text[..mid]}...", 13.0, face) > width { high = mid }
+        else { low = mid }
+    }
+    "${text[..low]}..."
+}
+
+fn Extension.measure_extension(mut e: Extension, mut meter: TextMeter, width: f32) -> bool needs { ui.WindowHost } {
+    if e.list_width == width && e.title_width > 0.0 { return false }
+    e.list_width = width
+    e.title_width = std.f32.max(1.0, meter.measure(e.name, 26.0, ui.FACE_SEMIBOLD))
+    e.list_name = meter.abbreviate(e.name, ui.FACE_SEMIBOLD, width)
+    e.summary = meter.abbreviate(e.description, ui.FACE_REGULAR, width)
+    true
+}
+
+fn ExtensionIcons.draw(icons: ExtensionIcons, entry: Extension, at: ui.Rect, mut p: Surface) {
+    let id = if entry.themes > 0 { icons.theme } else { icons.language }
+    if id.is_none() {
+        p.icon(at, if entry.themes > 0 { "symbol-color" } else { "symbol-snippet" }, p.t.secondary, at.w * 0.8)
+        return
+    }
+    let layer = p.layers.len() - 1
+    p.layers[layer].images.push(PictureMark { at, id, name: entry.name.clone() })
+}
+
+fn draw_extension_group(s: Workbench, side: ui.Rect, group: u64, y: f32, mut p: Surface) {
+    let x = side.x
+    let w = side.w
+    let t = p.t
+    let count = s.addons.counts[group]
+    let name = match group { 0 => "Installed", 1 => "Themes", _ => "Programming Languages" }
+    let row = rect(x + 5.0, y, w - 10.0, 27.0)
+    if p.hover == .ExtensionGroup(group) { p.box(row, t.hover, 4.0) }
+    p.target(row, .ExtensionGroup(group))
+    p.icon(rect(x + 10.0, y + 1.0, 17.0, 26.0), if s.addons.collapsed[group] { "chevron-right" } else { "chevron-down" }, t.text)
+    p.text(rect(x + 29.0, y, w - 67.0, 27.0), name, t.text, 12.0, ui.FACE_SEMIBOLD)
+    let size = if count >= 10 { 23.0f32 } else { 19.0f32 }
+    let badge = rect(x + w - size - 12.0, y + 4.0, size, 19.0)
+    p.box(badge, t.accent, 10.0)
+    p.text(badge, "$count", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+}
+
+fn draw_extension_row(s: Workbench, side: ui.Rect, i: u64, y: f32, mut p: Surface) {
+    let t = p.t
+    let index = s.addons.matches[i]
+    let e = s.addons.items[index]
+    let x = side.x
+    let w = side.w
+    let row = rect(x + 5.0, y, w - 11.0, 72.0)
+    let current = s.has_file() && s.tabs[s.active].extension is .Some(page) && page.root == e.root
+    let selected = current || (s.mode == .ExtensionFilter && s.extension_selected && i == s.selected)
+    if selected { p.box(row, if t.light { t.selected } else { 0x363738 }, 4.0, t.focus) }
+    else if p.hover == .Extension(index) || p.hover == .ExtensionGear(index) { p.box(row, t.hover, 4.0) }
+    p.target(row, .Extension(index))
+    s.extension_icons.draw(e, rect(x + 21.0, y + 18.0, 36.0, 36.0), mut p)
+    let name = if e.list_width == 0.0 { e.name.clone() } else { e.list_name.clone() }
+    let summary = if e.list_width == 0.0 { e.description.clone() } else { e.summary.clone() }
+    let color = if e.disabled { t.secondary } else if selected { t.active } else { t.text }
+    let publisher = if e.disabled { "${e.publisher}   ·   Disabled" } else { e.publisher.clone() }
+    p.text(rect(x + 73.0, y + 3.0, w - 88.0, 20.0), name, color, 13.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x + 73.0, y + 23.0, w - 88.0, 20.0), summary, color)
+    p.text(rect(x + 73.0, y + 45.0, w - 110.0, 20.0), publisher, if selected { t.active } else { t.secondary }, 12.0)
+    p.button(rect(x + w - 34.0, y + 43.0, 22.0, 22.0), "settings-gear", .ExtensionGear(index))
+}
+
+fn draw_extensions(s: Workbench, side: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let x = side.x
+    let top = side.y
+    let w = side.w
+    let focused = s.mode == .ExtensionFilter
+    let title = if s.addons.filter.starts_with("@builtin ") { "Extensions: Builtin" }
+        else if s.addons.filter == "@installed" { "Extensions: Installed" } else { "Extensions" }
+    p.text(rect(x + 13.0, top, w - 80.0, 34.0), title, t.text, 13.0, ui.FACE_SEMIBOLD)
+    p.button(rect(x + w - 55.0, top + 6.0, 22.0, 22.0), "refresh", .ReloadExtensions)
+    p.button(rect(x + w - 29.0, top + 6.0, 22.0, 22.0), "ellipsis", .Menu(27))
+    let at = field_box(s.dimensions(), .ExtensionFilter, 0)
+    let hint = "Search Extensions"
+    if focused { draw_field(mut p, at, s.prompt, hint, "", true, false, 4, 45.0) }
+    else { draw_field(mut p, at, editor.Model.new(s.addons.filter), hint, "", false, false, 4, 45.0) }
+    p.button(rect(at.x + at.w - 44.0, at.y + 2.0, 21.0, 22.0), "clear-all", .ExtensionSearch(0))
+    p.button(rect(at.x + at.w - 22.0, at.y + 2.0, 21.0, 22.0), "filter", .Menu(28))
+    let count = s.addons.matches.len()
+    let y = top + 74.0
+    let bottom = top + side.h - 3.0
+    if !s.addons.grouped() {
+        if count == 0 { p.text(rect(x + 15.0, y, w - 25.0, ROW), "No extensions found.", t.secondary, 12.0) }
+        for i in s.language_top..count {
+            if y + 62.0 > bottom { break }
+            draw_extension_row(s, side, i, y, mut p)
+            y += 72.0
+        }
+        return
+    }
+    let before = 0u64
+    for group in 0..3u64 {
+        if group == 0 && !s.addons.filter.trim().is_empty() { continue }
+        let size = if s.addons.collapsed[group] { 0u64 } else { s.addons.counts[group] }
+        let end = before + size
+        if y + 27.0 > bottom { break }
+        if y > top + 74.0 { p.box(rect(x + 9.0, y, w - 20.0, 1.0), t.border) }
+        draw_extension_group(s, side, group, y, mut p)
+        y += 28.0
+        let reserved = if group == 0 { 56.0f32 } else if group == 1 { 28.0f32 } else { 0.0f32 }
+        for i in std.num.max(before, s.language_top)..end {
+            if y + 72.0 > bottom - reserved { break }
+            draw_extension_row(s, side, i, y, mut p)
+            y += 72.0
+        }
+        before = end
+    }
+}

@@ -1,0 +1,106 @@
+namespace bloodedit
+
+fn Workbench.ask_merge(mut s: Workbench) {
+    if !s.in_merge() { return }
+    let i = s.active
+    let count = s.tabs[i].model.remaining()
+    if count > 0 {
+        if s.mode == .Unsaved { s.cancel() }
+        s.next_conflict(true, true)
+        s.notice("Resolve the remaining conflicts before completing the merge.")
+        return
+    }
+    if s.tabs[i].has_conflicts() || s.tabs[i].conflicts.malformed {
+        s.notice("The result still contains conflict markers.")
+        return
+    }
+    s.mode = .ConfirmMerge
+}
+
+fn Workbench.merge_source(s: Workbench, merge: MergeSession) -> Option<u64> needs { std.sys.Fs } {
+    let source = s.doc_index(merge.document, "") ?? return .None
+    let file = s.tabs[source]
+    if file.readonly || !file.existed || file.external || !same_path(merge.path, file.path) ||
+        file.model.version != merge.version || file.stamp != merge.stamp || file_stamp(file.path) != merge.stamp ||
+        !same_path(s.repo.root, merge.inputs.root) || !merge.inputs.matches(file.path) { return .None }
+    .Some(source)
+}
+
+fn Workbench.complete_merge(mut s: Workbench, stage: bool) needs { std.sys.Fs } {
+    if s.mode != .ConfirmMerge || !s.in_merge() || s.render { return }
+    let draft = s.active
+    let .Some(merge) = s.tabs[draft].merge else { return }
+    let result = s.tabs[draft].model
+    let markers = result.conflicts()
+    if result.remaining() != 0 || result.buffer.len() > MAX_FILE || markers.malformed || !markers.conflicts.is_empty() {
+        s.cancel()
+        s.notice("The result contains conflicts or exceeds the file size limit.")
+        return
+    }
+    let .Some(source) = s.merge_source(merge) else {
+        s.cancel()
+        s.notice("The file or its Git versions changed. Your draft is still open. Use Save As to keep a copy.")
+        return
+    }
+    let path = merge.path.clone()
+    let working = s.tabs[source].model.clone()
+    // Publish a single undoable replacement only after validating both the
+    // file on disk and the index. Save still performs its normal byte check.
+    let snapshot = s.tabs[draft].model.clone()
+    if !s.tabs[source].model.restore_contents(snapshot) {
+        s.cancel()
+        s.notice("The merge result did not change.")
+        return
+    }
+    if !s.save_to(source, path, false) {
+        s.tabs[source].model = move working
+        s.activate(draft)
+        s.cancel()
+        s.notice("Could not save the merge. The draft and source are still open.")
+        return
+    }
+    let verify = if s.tabs[draft].merge is .Some(m) { m.inputs.matches(path) } else { false }
+    let keep_closing = s.closing || s.closing_all
+    s.close_tab(draft, true)
+    let target = if source > draft { source - 1 } else { source }
+    s.activate(target)
+    s.changed()
+    let root = s.repo.root.clone()
+    if stage && verify && s.repo.local_status(root) {
+        for j in 0..s.repo.changes.len() {
+            if s.repo.changes[j].code == "!" && same_path(path, clean(join(s.repo.root, s.repo.changes[j].rel))) && s.resolved_file(j) {
+                s.repo.pending = .Stage(j)
+                break
+            }
+        }
+    }
+    if stage && !(s.repo.pending is .Stage(_)) { s.notice("Saved the result. Review the Git status before staging.") }
+    s.after_save_close = false
+    if keep_closing { s.close_remaining() }
+}
+
+fn Workbench.save_merge_copy(mut s: Workbench, index: u64) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let .Some(merge) = s.tabs[index].merge else { return false }
+    let result = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        title: .Some("Save a Copy of Merge Result"), directory: .Some(parent(merge.path)), default_name: .Some("Merged-${base(merge.path)}")
+    }) ?? return false
+    let .Some(file) = result else { return false }
+    let dest = absolute(file)
+    if same_path(dest, merge.path) || (try std.sys.Fs.lstat(dest)).is_ok() {
+        s.notice("Choose a new file to save a copy of the draft.")
+        return false
+    }
+    let bytes = s.tabs[index].model.bytes()
+    let fd = std.sys.Fs.open(dest, .CreateNew) ?? {
+        s.notice("Could not create a new copy. Check that the name is available.")
+        return false
+    }
+    let complete = (try std.sys.Fs.write_all(fd, bytes.view_of())).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !complete || !closed {
+        s.notice("The result copy may be incomplete. The merge is still open.")
+        return false
+    }
+    s.notice("Saved a copy of the result. The merge is still open.")
+    true
+}

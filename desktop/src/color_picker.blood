@@ -1,0 +1,174 @@
+namespace bloodedit
+
+// The picker tracks the literal it opened on independently of the caret.
+// Changes stay local during a drag and produce a single edit on release.
+struct ColorPicker {
+    document: u64 = 0
+    revision: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    original: str = ""
+    current: str = ""
+    initial: u32 = 0
+    notation: ColorNotation = .Hex
+    initial_format: ColorNotation = .Hex
+    value: Pigment = Pigment {}
+    control: u64 = 1
+    keyboard: bool = false
+    standalone: bool = false
+    decorated: bool = false
+    at: ui.Rect = rect(0.0, 0.0, 0.0, 0.0)
+    image: ui.ImageId = ui.ImageId.none()
+    tint: u32 = 0
+    hue: f32 = -1.0
+}
+
+fn Workbench.has_picker(s: Workbench) -> bool {
+    if s.color.document == 0 || !s.has_file() || s.mode != .Normal || s.welcome { return false }
+    let tab = s.tabs[s.active]
+    !tab.readonly && tab.picture.is_none() && tab.markdown.is_none() && tab.document_id == s.color.document &&
+        tab.model.version == s.color.revision && s.color.last <= tab.model.buffer.len()
+}
+
+fn Workbench.dismiss_color(mut s: Workbench) {
+    s.color.document = 0
+    s.color.keyboard = false
+    if s.drag is .ColorControl(_) { s.drag = .None }
+}
+
+fn Workbench.open_color(mut s: Workbench, selected: Option<u64>) {
+    if !s.has_file() || s.mode != .Normal || s.welcome { return }
+    let i = s.active
+    if s.tabs[i].readonly || s.tabs[i].picture.is_some() || s.tabs[i].markdown.is_some() { return }
+    let id = s.doc_key(i)
+    let tab = s.tabs[i]
+    let sel = tab.model.primary()
+    let n = selected
+    if n.is_none() {
+        for j in 0..tab.colors.entries.len() {
+            let item = tab.colors.entries[j]
+            if item.first <= sel.caret && sel.caret <= item.last { n = .Some(j); break }
+        }
+    }
+    let first = sel.lo()
+    let last = sel.hi()
+    let code = 0x000000ffu32
+    let format = ColorNotation.Hex
+    if n is .Some(k) {
+        if k >= tab.colors.entries.len() { return }
+        let mark = tab.colors.entries[k]
+        if selected.is_some() && s.has_picker() && mark.first == s.color.first { return }
+        first = mark.first
+        last = mark.last
+        format = mark.notation
+        code = mark.code
+    }
+    if last - first > 8192 { return }
+    let literal = tab.model.buffer.slice(first, last)
+    let standalone = selected.is_none()
+    let decorated = n.is_some() && s.active_options().editor.swatches
+    let l = s.dimensions()
+    let height = if standalone { 226.0f32 } else { 192.0f32 }
+    let at = cursor_popup(s, l, first, 318.0, height, false)
+    if decorated { at.x = std.f32.max(4.0, at.x - l.swatch * 5.0 / 6.0 + 1.0) }
+    at.y -= 2.0
+    s.color = ColorPicker {
+        document: id, revision: tab.model.version, first, last, original: literal.clone(), current: move literal
+        initial: code, notation: format, initial_format: format, value: Pigment.from_rgba(code)
+        keyboard: standalone, standalone, decorated, at, image: s.color.image, hue: s.color.hue, tint: s.color.tint
+    }
+    s.assist = Assist {}
+    s.focus_tree = false
+    s.tooltip = ""
+    s.hover_due = 0
+}
+
+fn Workbench.apply_color(mut s: Workbench, restore: bool = false) {
+    if !s.has_picker() { s.dismiss_color(); return }
+    let i = s.active
+    let start = s.color.first
+    let end = s.color.last
+    let value = if restore { s.color.original.clone() } else { s.color.value.label(s.color.notation) }
+    if value == s.color.current { return }
+    if s.tabs[i].model.buffer.slice(start, end) != s.color.current { s.dismiss_color(); return }
+    if s.tabs[i].model.replace(start, end, value) {
+        s.color.current = move value
+        s.color.last = start + s.color.current.len()
+        s.color.revision = s.tabs[i].model.version
+        s.changed()
+    }
+}
+
+fn ColorPicker.control_box(c: ColorPicker, n: u64) -> ui.Rect {
+    let a = c.at
+    let w = a.w - 84.0
+    match n {
+        1 => rect(a.x + 9.0, a.y + 33.0, w, 150.0)
+        2 => rect(a.x + w + 17.0, a.y + 33.0, 25.0, 150.0)
+        3 => rect(a.x + w + 50.0, a.y + 33.0, 25.0, 150.0)
+        4 => rect(a.x + 1.0, a.y + 1.0, a.w - 76.0, 24.0)
+        5 => rect(a.x + a.w - 75.0, a.y + 1.0, 74.0, 24.0)
+        _ => rect(a.x + 9.0, a.y + 191.0, a.w - 18.0, 26.0)
+    }
+}
+
+fn Workbench.color_drag(mut s: Workbench, n: u64, x: f32, y: f32) {
+    if !s.has_picker() { return }
+    let r = s.color.control_box(n)
+    let dx = std.f32.clamp((x - r.x) / r.w, 0.0, 1.0)
+    let dy = std.f32.clamp((y - r.y) / r.h, 0.0, 1.0)
+    if n == 1 { s.color.value.saturation = dx; s.color.value.value = 1.0 - dy }
+    if n == 2 { s.color.value.alpha = 1.0 - dy }
+    if n == 3 { s.color.value.hue = dy }
+}
+
+fn Workbench.color_click(mut s: Workbench, n: u64, x: f32, y: f32) {
+    if !s.has_picker() || n == 0 { return }
+    if n <= 3 {
+        s.drag = .ColorControl(n)
+        s.color.control = n
+        s.color_drag(n, x, y)
+        return
+    }
+    if n == 4 {
+        s.color.notation = match s.color.notation { .Hex => .Rgb, .Rgb => .Hsl, .Hsl => .Hex }
+    } else if n == 5 {
+        s.color.notation = s.color.initial_format
+        s.color.value = Pigment.from_rgba(s.color.initial)
+    }
+    if !s.color.standalone || n == 6 { s.apply_color(n == 5) }
+    if n == 6 { s.dismiss_color() }
+}
+
+fn Workbench.color_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !s.has_picker() { return false }
+    if key == .Escape { s.dismiss_color(); return true }
+    if !mods.opt && !mods.cmd && (s.color.keyboard || key == .Tab) {
+        if key == .Enter { s.apply_color(); s.dismiss_color(); return true }
+        if key == .Space { s.color_click(4, 0.0, 0.0); return true }
+        if key == .Tab {
+            s.color.keyboard = true
+            s.color.control = (s.color.control + if mods.shift { 1u64 } else { 0u64 }) % 3 + 1
+            return true
+        }
+        let direction = if key == .Down || key == .Right { 1.0f32 } else { -1.0f32 }
+        if key == .Left || key == .Right || key == .Up || key == .Down {
+            let step = direction * if mods.shift { 0.1f32 } else { 0.01f32 }
+            let v = s.color.value
+            if s.color.control == 3 { v.hue = std.f32.clamp(v.hue + step, 0.0, 1.0) }
+            else if s.color.control == 2 { v.alpha = std.f32.clamp(v.alpha - step, 0.0, 1.0) }
+            else if key == .Left || key == .Right { v.saturation = std.f32.clamp(v.saturation + step, 0.0, 1.0) }
+            else { v.value = std.f32.clamp(v.value - step, 0.0, 1.0) }
+            s.color.value = v
+            return true
+        }
+    }
+    s.dismiss_color()
+    false
+}
+
+fn Workbench.color_move(mut s: Workbench, x: f32, y: f32, action: Action) {
+    if !s.has_picker() || s.color.keyboard || s.drag != .None || action is .Swatch(_) { return }
+    let a = s.color.at
+    if !inside(rect(a.x - 6.0, a.y - 6.0, a.w + 12.0, a.h + 12.0), x, y) { s.dismiss_color() }
+}

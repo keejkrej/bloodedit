@@ -1,0 +1,142 @@
+namespace bloodedit
+
+const FIRST_HINT_REQUEST: u64 = 400000000
+
+// A split can show two distant ranges of the same model. Keep a little
+// overscan, reuse overlapping jobs, and cancel work that has left the screen.
+struct HintJob {
+    document: u64
+    synced: u64
+    first: u64
+    last: u64
+    maximum: u64
+    id: u64 = 0
+    age: u64 = 0
+    visible: bool = true
+    finished: bool = false
+    hints: Vec<InlayHint> = []
+}
+
+struct HintSession {
+    enabled: bool = false
+    next: u64 = FIRST_HINT_REQUEST
+    jobs: Vec<HintJob> = []
+}
+
+fn Workbench.clear_inlays(mut s: Workbench) {
+    for job in s.ls.hints.jobs {
+        if job.id != 0 && !job.finished { s.ls.notify("\x24/cancelRequest", "{\"id\":${job.id}}") }
+    }
+    s.ls.hints.jobs.clear()
+    for i in 0..s.tabs.len() { if s.ls.includes(s.tabs[i]) { s.tabs[i].inlays = InlayPage {} } }
+}
+
+fn Workbench.request_inlays(mut s: Workbench, index: u64, view: ViewState, l: Layout) {
+    if index >= s.tabs.len() || !s.ls.includes(s.tabs[index]) || !s.tabs[index].editable_source() { return }
+    let sent = s.ls.synced(s.tabs[index])
+    if sent == 0 { return }
+    let document = s.doc_key(index)
+    let top = std.num.max(1u64, view.top)
+    let lines = s.tabs[index].model.buffer.lines()
+    if top > lines { return }
+    let height = std.num.min(256u64, std.num.max(l.rows, 12u64))
+    let bottom = std.num.min(lines, top + height)
+    let opts = s.document_options(s.tabs[index]).editor
+    if !opts.inlay { return }
+    let maximum = opts.inlay_maximum
+    for i in 0..s.ls.hints.jobs.len() {
+        let job = s.ls.hints.jobs[i]
+        if job.document == document && job.synced == sent && job.maximum == maximum &&
+            top >= job.first && bottom <= job.last {
+            s.ls.hints.jobs[i].visible = true
+            return
+        }
+    }
+    let first = std.num.max(1u64, top.saturating_sub(height * 2))
+    let last = std.num.min(lines, bottom + height * 2)
+    s.ls.hints.jobs.push(HintJob { document, synced: sent, first, last, maximum })
+}
+
+fn Workbench.publish_inlays(mut s: Workbench, doc: u64) {
+    let index = s.doc_index(doc, "") ?? return
+    let sent = s.ls.synced(s.tabs[index])
+    let page = InlayPage { version: s.tabs[index].model.version, serial: s.tabs[index].inlays.serial + 1 }
+    let covered: Option<(u64, u64)> = .None
+    for job in s.ls.hints.jobs {
+        if job.document != doc || !job.finished || job.synced != sent || !job.visible { continue }
+        for item in job.hints {
+            if covered is .Some((a, b)) && item.line >= a && item.line <= b { continue }
+            page.hints.push(item.clone())
+        }
+        if !job.hints.is_empty() { covered = .Some((job.first, job.last)) }
+    }
+    page.hints.sort_by(inlay_order)
+    s.tabs[index].inlays = move page
+}
+
+fn Workbench.inlay_step(mut s: Workbench) {
+    if !s.ls.ready || !s.ls.hints.enabled { return }
+    if s.welcome || !s.has_file() {
+        if !s.ls.hints.jobs.is_empty() { s.clear_inlays() }
+        return
+    }
+    for i in 0..s.ls.hints.jobs.len() { s.ls.hints.jobs[i].visible = false }
+    let l = s.dimensions()
+    let active = s.active
+    let view = s.tabs[active].view()
+    s.request_inlays(active, view, l)
+    if s.split is .Some(passive) && l.other.w > 0.0 {
+        let other = s.other
+        let box = s.inactive_layout(l)
+        s.request_inlays(passive, other, box)
+    }
+    let count = s.ls.hints.jobs.len()
+    for j in 0..count {
+        let k = count - j - 1
+        if !s.ls.hints.jobs[k].visible {
+            let stale = s.ls.hints.jobs.try_remove(k) ?? continue
+            if !stale.finished && stale.id != 0 { s.ls.notify("\x24/cancelRequest", "{\"id\":${stale.id}}") }
+            s.publish_inlays(stale.document)
+            continue
+        }
+        if s.ls.hints.jobs[k].finished { continue }
+        s.ls.hints.jobs[k].age += 1
+        let age = s.ls.hints.jobs[k].age
+        if age == 4 {
+            let job = s.ls.hints.jobs[k]
+            let i = s.doc_index(job.document, "") ?? continue
+            let id = s.ls.hints.next
+            let uri = std.json.encode(file_uri(s.tabs[i].path))
+            let start = wire_position(editor.Position { line: job.first, column: 1 })
+            let end = wire_position(s.tabs[i].model.buffer.position(s.tabs[i].model.buffer.end(job.last)))
+            let request = """
+                {"jsonrpc":"2.0","id":$id,"method":"textDocument/inlayHint",
+                 "params":{"textDocument":{"uri":$uri},"range":{"start":$start,"end":$end}}}
+                """
+            s.ls.hints.next = if id + 1 >= FIRST_SEMANTIC_REQUEST { FIRST_HINT_REQUEST } else { id + 1 }
+            s.ls.hints.jobs[k].id = id
+            s.ls.transport.out.push(move request)
+        } else if age >= 600 {
+            let id = s.ls.hints.jobs[k].id
+            s.ls.hints.jobs[k].finished = true
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$id}")
+        }
+    }
+}
+
+fn Workbench.receive_hints(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    for k in 0..s.ls.hints.jobs.len() {
+        if s.ls.hints.jobs[k].id != id || s.ls.hints.jobs[k].finished { continue }
+        s.ls.hints.jobs[k].finished = true
+        let job = s.ls.hints.jobs[k]
+        let document = job.document
+        let i = s.doc_index(document, "") ?? return false
+        if s.ls.synced(s.tabs[i]) != job.synced || !job.visible { return false }
+        let .Some(result) = message.get_view("result") else { return false }
+        let hints = parse_inlays(s.tabs[i].model, result, job.first, job.last, job.maximum)
+        s.ls.hints.jobs[k].hints = move hints
+        s.publish_inlays(document)
+        return true
+    }
+    false
+}

@@ -1,0 +1,136 @@
+namespace bloodedit
+
+// Trust belongs to the local profile. Neither workspace settings nor a
+// .code-workspace file can grant it. Test and render workbenches have no
+// profile unless a test explicitly enables one.
+struct WorkspaceTrust {
+    enabled: bool = false
+    loaded: bool = false
+    stamp: Option<FileMark> = .None
+    allowed: Vec<str> = []
+    denied: Vec<str> = []
+    shown: Set<str> = Set.new()
+    target: str = ""
+    accept: bool = false
+}
+
+fn has_root(list: [str], path: str) -> bool {
+    for entry in list { if same_path(entry, path) { return true } }
+    false
+}
+
+fn trust_list(json: std.json.Value, field_name: str) -> Option<Vec<str>> {
+    let list: Vec<str> = []
+    let values = field(json, field_name)
+    if values.is_null() { return .Some(move list) }
+    if !values.is_array() || values.len() > 4096 { return .None }
+    for i in 0..values.len() {
+        let .Some(child) = values.at_view(i) else { return .None }
+        let .Some(path) = child.as_str() else { return .None }
+        if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\x00") { return .None }
+        list.push(clean(path))
+    }
+    .Some(move list)
+}
+
+fn Workbench.load_trust(mut s: Workbench, force: bool = false) -> bool needs { std.sys.Fs } {
+    if !s.trust.enabled { return false }
+    let file = join(s.home, "workspace-trust.json")
+    let stamp = file_stamp(file)
+    if !force && s.trust.loaded && stamp == s.trust.stamp { return false }
+    s.trust.stamp = stamp
+    s.trust.loaded = true
+    s.trust.allowed.clear()
+    s.trust.denied.clear()
+    s.services.previous = ""
+    if stamp.is_some() && read_config(file) is .Some(cfg) {
+        let .Some(no) = trust_list(cfg, "restrictedFolders") else { return true }
+        let .Some(yes) = trust_list(cfg, "trustedFolders") else { return true }
+        s.trust.denied = no.clone()
+        s.trust.allowed = yes.clone()
+    }
+    true
+}
+
+fn WorkspaceTrust.allows(t: WorkspaceTrust, path: str) -> bool {
+    !t.enabled || has_root(t.allowed.view_of(), path) && !has_root(t.denied.view_of(), path)
+}
+
+fn Workbench.restricted(s: Workbench) -> bool {
+    if !s.trust.enabled || s.tree.root.is_empty() { return false }
+    if !s.trust.allows(s.tree.root) { return true }
+    for project in s.tree.projects { if !s.trust.allows(project.path) { return true } }
+    false
+}
+
+fn Workbench.show_trust(mut s: Workbench, path: str) {
+    if !s.trust.enabled || !s.tree.is_root(path) { s.notice("Open a folder with a profile to manage trust."); return }
+    let target = path.clone()
+    s.cancel()
+    s.console.focus = false
+    s.mode = .WorkspaceTrust
+    s.trust.target = move target
+    s.trust.accept = s.trust.allows(s.trust.target)
+    let _ = s.trust.shown.insert(git_key(s.trust.target))
+}
+
+fn Workbench.prompt_trust(mut s: Workbench) -> bool {
+    if !s.restricted() || s.mode != .Normal { return false }
+    for path in s.tree.roots() {
+        if s.trust.allows(path) || has_root(s.trust.denied.view_of(), path) || s.trust.shown.contains(git_key(path)) { continue }
+        s.show_trust(path)
+        return true
+    }
+    false
+}
+
+fn Workbench.manage_trust(mut s: Workbench) {
+    for path in s.tree.roots() {
+        if !s.trust.allows(path) { s.show_trust(path); return }
+    }
+    let root = s.resource_root()
+    s.show_trust(root)
+}
+
+fn Workbench.store_trust(mut s: Workbench, allow: bool) -> bool needs { std.sys.Fs } {
+    let target = s.trust.target.clone()
+    if !s.trust.enabled || !s.tree.is_root(target) || !s.ensure_home() { return false }
+    let file = join(s.home, "workspace-trust.json")
+    for tab in s.tabs {
+        if same_path(file, tab.path) && (tab.model.dirty() || tab.external) { return false }
+    }
+    let stamp = file_stamp(file)
+    let before = "{}"
+    if stamp.is_some() {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? return false
+        before = bytes.to_str() ?? return false
+    }
+    let cfg = jsonc(before) ?? return false
+    let .Some(trusted) = trust_list(cfg, "trustedFolders") else { return false }
+    let .Some(restricted) = trust_list(cfg, "restrictedFolders") else { return false }
+    let yes: Vec<str> = []
+    let no: Vec<str> = []
+    for path in trusted { if !same_path(target, path) { yes.push(path.clone()) } }
+    for path in restricted { if !same_path(target, path) { no.push(path.clone()) } }
+    if allow { yes.push(target.clone()) } else { no.push(target.clone()) }
+    if yes.len() > 4096 || no.len() > 4096 { return false }
+    let step = update_settings(before, ["trustedFolders"], std.json.encode(yes)) ?? return false
+    let next = update_settings(step, ["restrictedFolders"], std.json.encode(no)) ?? return false
+    if !save_settings_file(file, stamp, before, next, true) { return false }
+    let _ = s.load_trust(true)
+    s.trust.allows(target) == allow
+}
+
+fn Workbench.choose_trust(mut s: Workbench, allow: bool) needs { std.sys.Fs } {
+    if s.mode != .WorkspaceTrust { return }
+    let ok = s.store_trust(allow)
+    s.cancel()
+    if !ok { s.notice("Could not save your choice. Check workspace-trust.json in your profile."); return }
+    if !allow { s.notice("Restricted Mode is on. Click the shield in the status bar to manage trust.") }
+}
+
+fn Workbench.trust_key(mut s: Workbench, key: ui.KeyIn) needs { std.sys.Fs } {
+    if key == .Left || key == .Right || key == .Tab { s.trust.accept = !s.trust.accept }
+    if key == .Enter || key == .Space { let accept = s.trust.accept; s.choose_trust(accept) }
+    if key == .Escape { s.cancel() }
+}

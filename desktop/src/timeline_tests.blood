@@ -1,0 +1,212 @@
+namespace bloodedit
+
+test "local history publishes immutable versions, merges automatic saves and retains named entries" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let home = join(root, "profile")
+        let path = join(root, "café Ω.ts")
+        std.sys.Fs.write(path, b"start")?
+        let s = Workbench { home: home.clone(), wall_seconds: 900 }
+        s.versions.date = history_date(std.time.wall_ns())
+        s.folder(root)
+        assert s.open_file(path)
+        assert s.tabs[0].model.insert("first ")
+        assert s.save_to(0, path, false)
+        assert !std.sys.Fs.exists(home)?
+        assert s.read_user_settings(true)
+        s.command(.ToggleHistory)
+        assert s.prefs.local_history && s.write_profile()
+        let other = Workbench { home: home.clone() }
+        assert other.read_user_settings(true) && other.prefs.local_history
+        s.versions.options.entries = 3
+        assert s.tabs[0].model.insert("second ")
+        assert s.save_to(0, path, false)
+        let list = versions_for(home, path)
+        assert list.items.len() == 1 && list.items[0].label == "File Saved" && list.items[0].date.contains(" at ")
+        let dir = history_folder(home, path)
+        let old = history_blob(dir, list.items[0].id)
+        assert std.sys.Fs.exists(old)?
+        s.wall_seconds += 3
+        assert s.tabs[0].model.insert("third ")
+        assert s.save_to(0, path, false)
+        assert !std.sys.Fs.exists(old)?
+        list = versions_for(home, path)
+        assert list.items.len() == 1 && list.items[0].at == 903
+        assert list.items[0].read(home, path) is .Some(m) && m.buffer.text() == "first second third start"
+        assert s.tabs[0].model.insert("🍋 ")
+        assert s.keep_version(0, "Draft", false)
+        assert s.tabs[0].model.dirty()
+        assert s.tabs[0].model.insert("next ")
+        assert s.save_to(0, path, false)
+        s.wall_seconds += 11
+        assert s.tabs[0].model.insert("last ")
+        assert s.save_to(0, path, false)
+        list = versions_for(home, path)
+        assert list.items.len() == 3 && list.items[2].label == "Draft" && list.items[0].at == 914
+        assert list.items[2].read(home, path) is .Some(m) && m.buffer.text().contains("third 🍋 start")
+        assert edit_version(home, path, list.items[2], .Some("Named"))
+        assert !edit_version(home, path, list.items[2], .None)
+        assert edit_version(home, path, list.items[0], .None)
+        let remaining = versions_for(home, path)
+        assert remaining.items.len() == 2 && remaining.items[1].label == "Named"
+        let blob = history_blob(dir, remaining.items[1].id)
+        std.sys.Fs.write(blob, b"broken")?
+        assert remaining.items[1].read(home, path).is_none()
+        let manifest = join(dir, "entries.json")
+        let .Some(guard) = std.sys.Fs.try_lock_path(manifest)? else { assert false; return }
+        assert !s.keep_version(0, "Locked", false)
+        guard.release()
+        std.sys.Fs.write(manifest, b"{}")?
+        assert !s.keep_version(0, "Invalid manifest", false)
+        assert std.sys.Fs.read_regular_bounded_nofollow(manifest, 2)?.to_str()? == "{}"
+    }
+}
+
+test "local history respects profile consent, ignored paths, byte limits and failed saves" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history-opt-in")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let home = join(root, "profile")
+        let project = join(root, "project")
+        std.sys.Fs.create_dir(home)?
+        std.sys.Fs.create_dir(project)?
+        std.sys.Fs.create_dir(join(project, ".vscode"))?
+        let settings = "{\"workbench.localHistory.enabled\":true,\"workbench.localHistory.maxFileSize\":1,\"workbench.localHistory.mergeWindow\":0,\"workbench.localHistory.exclude\":{\"**/*.private\":true}}"
+        std.sys.Fs.write(join(project, ".vscode/settings.json"), std.bytes.of_str(settings))?
+        let s = Workbench { home: home.clone() }
+        s.folder(project)
+        assert !s.prefs.local_history
+        std.sys.Fs.write(join(home, "settings.json"), std.bytes.of_str(settings))?
+        assert s.read_user_settings(true)
+        assert s.prefs.local_history && s.versions.options.max_bytes == 1024 && s.versions.options.merge_seconds == 0
+        let first = join(project, "account.private")
+        assert s.open_file(first, false, true)
+        assert s.tabs[0].model.insert("password")
+        assert s.save_to(0, first, false)
+        let path = join(project, "source.ts")
+        assert s.open_file(path, false, true)
+        assert s.tabs[1].model.insert("a".repeat(1030))
+        assert s.save_to(1, path, false)
+        std.sys.Fs.write(path, b"newer")?
+        assert s.tabs[1].model.replace(0, 1030, "short")
+        assert !s.save_to(1, path, false)
+        assert !std.sys.Fs.exists(history_root(home))?
+        s.render = true
+        assert !s.keep_version(1, "render", false)
+        s.home = ""
+        s.render = false
+        assert !s.keep_version(1, "no profile", false)
+    }
+}
+
+test "local history file and entry pickers compare against a shared editor and restore without autosaving" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history-picker")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let home = join(root, "profile")
+        let path = join(root, "ledger.txt")
+        std.sys.Fs.write(path, b"old\nsecond\n")?
+        let s = Workbench { home: home.clone(), wall_seconds: 812, width: 1280.0, height: 800.0 }
+        assert s.open_file(path)
+        // Manual entries do not turn on automatic history.
+        s.command(.HistoryAction(.Create))
+        assert s.mode == .NameVersion
+        s.on_text("Ready")
+        s.accept(0)
+        assert !s.prefs.local_history
+        assert s.tabs[0].model.replace(0, 3, "new")
+        assert s.save_to(0, path, false)
+        s.command(.ToggleTimeline)
+        s.git()
+        assert s.versions.rows.len() == 1 && s.versions.rows[0].local && s.versions.list.items[0].label == "Ready"
+        let l = s.dimensions()
+        let screen = render(s, l)
+        assert screen.hit(142.0, 659.0) == .LocalEntry(0)
+        s.command(.TimelinePin)
+        s.new_file()
+        s.git()
+        assert same_path(s.versions.path, path)
+        s.command(.TimelinePin)
+        s.activate(0)
+        s.git()
+        s.command(.HistoryAction(.RestorePicker))
+        assert s.mode == .HistoryFiles && s.choices.len() == 1 && s.choices[0].title == "ledger.txt"
+        s.accept(0)
+        assert s.mode == .HistoryEntries && s.choices.len() == 1 && s.choices[0].title == "Ready"
+        s.accept(0)
+        assert s.in_diff() && s.live_index() == .Some(0)
+        assert s.tabs[s.active].comparison is .Some(d) && d.live && d.fixed_base && d.old.text() == "old\nsecond\n"
+        s.git()
+        assert s.versions.rows.len() == 1
+        s.command(.DiffStage(0))
+        assert s.repo.pending == .Idle && !s.tabs[0].model.dirty()
+        s.prefs.auto_save = true
+        s.command(.DiffRestore(0))
+        assert s.tabs[0].model.buffer.text() == "old\nsecond\n" && s.tabs[0].restored_version
+        for _ in 0..3u64 { s.auto_save() }
+        assert std.sys.Fs.read(path)? == b"new\nsecond\n"
+        s.command(.HistoryAction(.FromEditor))
+        s.command(.ConfirmHistory)
+        assert s.in_diff() && s.tabs[0].model.dirty() && s.message.contains("discard")
+        s.command(.Undo)
+        assert !s.tabs[0].model.dirty() && s.tabs[0].model.buffer.text() == "new\nsecond\n"
+        s.command(.HistoryAction(.FromEditor))
+        s.command(.ConfirmHistory)
+        assert s.active == 0 && s.tabs[0].model.dirty()
+        assert std.sys.Fs.read(path)? == b"new\nsecond\n"
+        s.command(.Undo)
+        assert !s.tabs[0].model.dirty()
+        s.command(.Redo)
+        s.command(.Save)
+        assert !s.tabs[0].restored_version && !s.tabs[0].model.dirty()
+        assert std.sys.Fs.read(path)? == b"old\nsecond\n"
+    }
+}
+
+test "local history restores an absent file and keeps selected versions independent from Git changes" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history-removed")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let home = join(root, "profile")
+        let path = join(root, "document.txt")
+        let s = Workbench { home: home.clone(), wall_seconds: 902 }
+        assert s.open_file(path, false, true)
+        assert s.tabs[0].model.insert("orphaned\n")
+        let original = s.tabs[0].model.bytes()
+        assert s.keep_version(0, "Original", false)
+        s.wall_seconds = 912
+        assert s.tabs[0].model.insert("secret\n")
+        assert s.keep_version(0, "New", false)
+        let next = Workbench { home: home.clone(), wall_seconds: 941 }
+        next.browse_history()
+        next.accept(0)
+        assert next.choices.len() == 2 && next.choices[1].title == "Original"
+        next.accept(1)
+        assert !next.in_diff() && next.tabs[0].snapshot.is_some() && next.tabs[0].model.buffer.text() == "orphaned\n"
+        next.command(.HistoryAction(.FromEditor))
+        next.command(.ConfirmHistory)
+        assert !std.sys.Fs.exists(path)? && next.active == 1 && next.tabs[1].model.dirty()
+        next.command(.Save)
+        assert std.sys.Fs.read(path)? == original.view_of()
+        next.command(.ToggleTimeline)
+        next.git()
+        next.repo.history.push(Choice { title: "change", ordinal: 910 })
+        next.merge_timeline()
+        assert next.versions.rows.len() == 3 && !next.versions.rows[1].local
+        next.command(.TimelineGit)
+        assert next.versions.rows.len() == 2
+        assert next.entry_context(1)
+        next.command(.HistoryAction(.Select))
+        assert next.entry_context(0)
+        next.command(.HistoryAction(.Selected))
+        assert next.in_diff() && !next.editing_comparison()
+        assert next.tabs[next.active].comparison is .Some(d) && d.old.text() == "orphaned\n" && d.new.text() == "orphaned\nsecret\n"
+        next.command(.HistoryAction(.Delete))
+        next.command(.Cancel)
+        assert versions_for(home, path).items.len() == 2
+        next.command(.HistoryAction(.Delete))
+        next.command(.ConfirmHistory)
+        assert versions_for(home, path).items.len() == 1 && std.sys.Fs.read(path)? == original.view_of()
+    }
+}

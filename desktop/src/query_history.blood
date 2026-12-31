@@ -1,0 +1,134 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum SearchInput { None, Find, Replace, Project, ProjectReplace, Include, Exclude, Shortcuts, Terminal }
+
+struct SearchText { field: SearchInput, text: str }
+
+// Older entries are at the front. Saving the draft separately means that
+// pressing Down after going back through history restores unfinished input.
+struct QueryHistory {
+    values: Vec<SearchText> = []
+    field: SearchInput = .None
+    position: u64 = 0
+    draft: str = ""
+    pending: str = ""
+    target: SearchInput = .None
+    due: u64 = 0
+}
+
+fn Workbench.search_input(s: Workbench) -> SearchInput {
+    if is_find(s.mode) { return if s.input == 0 { .Find } else { .Replace } }
+    if s.mode == .WorkspaceSearch { return if s.input == 0 { .Project } else { .ProjectReplace } }
+    if s.mode == .SearchFilter { return if s.input == 0 { .Include } else { .Exclude } }
+    if s.mode == .Keybindings && !s.keymap.recording && !s.keymap.row_focus { return .Shortcuts }
+    if s.mode == .TerminalFind { return .Terminal }
+    .None
+}
+
+fn QueryHistory.remember(mut h: QueryHistory, field: SearchInput, term: str) {
+    if field == .None || term.is_empty() || term.len() > 1024 || term.contains("\n") { return }
+    for i in 0..h.values.len() {
+        let v = h.values[i]
+        if v.field == field && v.text == term { let _ = h.values.try_remove(i); break }
+    }
+    h.values.push(SearchText { field, text: term.clone() })
+    if h.values.len() > 160 { h.values.drop_front(1) }
+}
+
+fn QueryHistory.flush(mut h: QueryHistory) {
+    if h.due != 0 {
+        let term = std.mem.replace(mut h.pending, "")
+        let target = h.target
+        h.remember(target, term)
+    }
+    h.target = .None
+    h.due = 0
+    h.field = .None
+    h.draft = ""
+}
+
+fn Workbench.record_query(mut s: Workbench) {
+    let field = s.search_input()
+    if field == .None { return }
+    if s.history.target != field { s.history.flush() }
+    s.history.field = .None
+    let m = if s.input == 0 { s.prompt } else { s.replacement }
+    s.history.target = field
+    s.history.pending = if m.buffer.len() <= 1024 { m.buffer.text() } else { "" }
+    s.history.due = s.now_ns + 500000000
+}
+
+fn QueryHistory.recall(mut h: QueryHistory, field: SearchInput, draft: str, older: bool) -> Option<str> {
+    if field != h.field {
+        h.flush()
+        h.field = field
+        h.draft = draft.clone()
+        h.position = h.values.len()
+    }
+    if older {
+        let k = h.position
+        while k > 0 {
+            k -= 1
+            if h.values[k].field == field && h.values[k].text != draft {
+                h.position = k
+                return .Some(h.values[k].text.clone())
+            }
+        }
+        if h.position != h.values.len() { return .Some(draft.clone()) }
+    } else if h.position < h.values.len() {
+        for k in h.position + 1..h.values.len() {
+            if h.values[k].field == field && h.values[k].text != h.draft {
+                h.position = k
+                return .Some(h.values[k].text.clone())
+            }
+        }
+        h.position = h.values.len()
+        return .Some(h.draft.clone())
+    }
+    .None
+}
+
+fn Workbench.query_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if mods.cmd || mods.opt || mods.shift { return false }
+    if s.mode == .Keybindings && key == .Tab && !s.keymap.recording {
+        s.keymap.row_focus = !s.keymap.row_focus
+        return true
+    }
+    if key != .Up && key != .Down { return false }
+    let field = s.search_input()
+    if field == .None { return false }
+    let current = if s.input == 0 { s.prompt.buffer.text() } else { s.replacement.buffer.text() }
+    let term = s.history.recall(field, current, key == .Up)
+    if term is .Some(value) {
+        let next = editor.Model.new(value)
+        next.navigate(.Bottom, false)
+        if s.input == 0 { s.prompt = move next } else { s.replacement = move next }
+        s.prompt_changed(false)
+        return true
+    }
+    if field == .Shortcuts && key == .Down { s.keymap.row_focus = true; return true }
+    field != .Project && field != .ProjectReplace
+}
+
+// Find and replacement values can contain source code. Only shortcut filters
+// are included in profile state.
+fn QueryHistory.shortcut_searches(h: QueryHistory) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in h.values {
+        if entry.field == .Shortcuts { out.push(entry.text.clone()) }
+    }
+    if out.len() > 30 { out.drop_front(out.len() - 30) }
+    move out
+}
+
+fn Workbench.clear_queries(mut s: Workbench, shortcuts: bool) {
+    s.history.flush()
+    let keep: Vec<SearchText> = []
+    for v in s.history.values {
+        if (v.field == .Shortcuts) != shortcuts { keep.push(SearchText { field: v.field, text: v.text.clone() }) }
+    }
+    s.history.values = move keep
+    if shortcuts { s.profile_dirty = true }
+    else { s.last_find = "" }
+}

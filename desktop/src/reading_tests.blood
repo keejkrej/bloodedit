@@ -1,0 +1,121 @@
+namespace bloodedit
+
+// Opt-in: execute the same programs configured for an installation. Each
+// provider sees only an isolated, dependency-free sample workspace.
+fn read_with_provider(id: str, file_name: str, source: str, uses: editor.Position, declaration: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, FileMoves, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(home) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Set BLOODEDIT_TEST_LSP_HOME to a profile with language-servers.json"); return }
+    let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-reading")?
+    defer { std.sys.Fs.remove_tree(root) ?? () }
+    let file = join(root, file_name)
+    std.sys.Fs.write(file, std.bytes.of_str(source))?
+    if id == "blood" {
+        std.sys.Fs.write(join(root, "package.blood"), std.bytes.of_str("Package { name: \"sample\", src: \".\" }\n"))?
+    }
+    if id == "rust" {
+        std.sys.Fs.write(join(root, "Cargo.toml"), std.bytes.of_str("[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n"))?
+    }
+    let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+    s.folder(root)
+    assert s.open_file(file)
+    let server: Option<std.sys.PipeChild> = .None
+    defer end_child(move server)
+    s.command(.LanguageStart)
+    drive_client(mut s, mut server)
+    assert s.ls.ready && s.ls.language == id
+    assert s.can_request(.ShowHover) && s.can_request(.GoDefinition) && s.can_request(.Symbols)
+    s.tabs[0].model.goto(uses)
+    // rust-analyzer first reports the protocol as ready and then loads
+    // cargo metadata. Wait for semantic responses rather than a fixed pause.
+    for _ in 0..320u64 {
+        s.command(.ShowHover)
+        drive_client(mut s, mut server)
+        if s.assist.tip.contains("answer") {
+            if id != "rust" { break }
+            // rust-analyzer may answer from a preliminary crate graph, then
+            // briefly suspend requests while indexing its standard library.
+            let _ = s.pump_language(mut server, 300000000)
+            s.cancel()
+            s.command(.ShowHover)
+            drive_client(mut s, mut server)
+            if s.assist.tip.contains("answer") { break }
+        }
+        let _ = s.pump_language(mut server, 150000000)
+    }
+    assert s.assist.tip.contains("answer")
+    s.cancel()
+    if id != "blood" {
+        assert s.ls.highlights.enabled
+        for _ in 0..180u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            if s.ls.highlights.query.complete { break }
+        }
+        assert s.has_word_highlights() && s.ls.highlights.query.uses.len() == 2
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.tabs[0].model.position().line == declaration
+        s.on_key(.F { n: 7 }, ui.Mods { shift: true })
+        assert s.tabs[0].model.position().line == uses.line
+    }
+    s.command(.PeekDefinition)
+    drive_client(mut s, mut server)
+    assert s.mode == .References && !s.choices.is_empty() && s.choices[0].pos.line == declaration
+    s.cancel()
+    s.command(.PeekReferences)
+    drive_client(mut s, mut server)
+    for _ in 0..60u64 { if !s.index_busy() { break }; s.advance_index() }
+    assert s.mode == .References && s.choices.len() >= 2
+    if id == "blood" && !s.ls.supports(.References) { assert s.peek.heading == "Text Matches" }
+    s.cancel()
+    s.command(.GoDefinition)
+    drive_client(mut s, mut server)
+    assert s.tabs[0].model.position().line == declaration
+    s.command(.Symbols)
+    drive_client(mut s, mut server)
+    assert s.mode == .Symbols && !s.symbols.is_empty()
+    s.cancel()
+    if id == "blood" || id == "typescript" {
+        assert s.ls.supports(.AllSymbols)
+        s.command(.AllSymbols)
+        s.on_text("answer")
+        s.now_ns += 200000000
+        for _ in 0..150u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            if s.ls.lookup.id == 0 { break }
+        }
+        assert !s.work.symbols.live.items.is_empty()
+        assert s.choices.len() == 1 && s.choices[0].title == "answer"
+    }
+    assert std.sys.Fs.read(file)? == std.bytes.of_str(source)
+}
+
+test "reading a project with the installed blood server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_with_provider("blood", "sample.blood", "namespace sample\n\npub fn answer() -> u64 { 42 }\npub fn result() -> u64 { answer() }\n", editor.Position { line: 4, column: 28 }, 3)?
+    }
+}
+
+test "reading a project with the installed typescript server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_with_provider("typescript", "sample.ts", "export function answer(): number { return 42; }\nexport const result = answer();\n", editor.Position { line: 2, column: 25 }, 1)?
+    }
+}
+
+test "reading a project with the installed javascript server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_with_provider("javascript", "sample.js", "export function answer() { return 42; }\nexport const result = answer();\n", editor.Position { line: 2, column: 25 }, 1)?
+    }
+}
+
+test "reading a project with the installed python server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_with_provider("python", "sample.py", "def answer() -> int:\n    return 42\n\nresult = answer()\n", editor.Position { line: 4, column: 12 }, 1)?
+    }
+}
+
+// The first load walks rust-src, which can exceed the normal test deadline.
+@timeout(ms: 90000)
+test "reading a project with the installed rust server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_with_provider("rust", "lib.rs", "pub fn answer() -> u64 { 42 }\npub fn result() -> u64 { answer() }\n", editor.Position { line: 2, column: 28 }, 1)?
+    }
+}

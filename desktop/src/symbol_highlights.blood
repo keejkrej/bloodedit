@@ -1,0 +1,270 @@
+namespace bloodedit
+
+// Highlights are a cursor-scoped decoration. They must never displace a
+// foreground definition, hover or references request.
+const FIRST_HIGHLIGHT_REQUEST: u64 = 600000000
+
+@derive(Copy)
+struct SymbolUse {
+    span: editor.Selection
+    kind: u64
+}
+
+struct HighlightQuery {
+    path: str = ""
+    version: u64 = 0
+    sent: u64 = 0
+    origin: editor.Selection = editor.Selection.at(0)
+    id: u64 = 0
+    ticks: u64 = 0
+    retries: u64 = 0
+    complete: bool = false
+    fallback: bool = false
+    typescript: bool = false
+    jump: Action = .None
+    uses: Vec<SymbolUse> = []
+}
+
+struct HighlightSession {
+    enabled: bool = false
+    next: u64 = FIRST_HIGHLIGHT_REQUEST
+    query: HighlightQuery = HighlightQuery {}
+}
+
+priv fn use_order(a: SymbolUse, b: SymbolUse) -> Ordering {
+    if a.span.anchor < b.span.anchor { return .Less }
+    if a.span.anchor > b.span.anchor { return .Greater }
+    if a.kind > b.kind { .Less } else if a.kind < b.kind { .Greater } else { .Equal }
+}
+
+fn symbol_uses(m: editor.Model, values: std.json.Value) -> Vec<SymbolUse> {
+    let uses: Vec<SymbolUse> = []
+    if !values.is_array() { return move uses }
+    for i in 0..std.num.min(10000u64, values.len()) {
+        let .Some(item) = values.at_view(i) else { continue }
+        let .Some(range) = item.get_view("range") else { continue }
+        let .Some(span) = wire_range(m, range) else { continue }
+        if span.empty() || m.buffer.line_at(span.anchor) != m.buffer.line_at(span.caret) { continue }
+        let kind = number_field(item, "kind") ?? 1
+        uses.push(SymbolUse { span, kind: if kind == 2 || kind == 3 { kind } else { 1u64 } })
+    }
+    compact_uses(move uses)
+}
+
+priv fn compact_uses(move uses: Vec<SymbolUse>) -> Vec<SymbolUse> {
+    uses.sort_by(use_order)
+    // Keep distinct, non-overlapping ranges. A write wins over a duplicate read.
+    let compact: Vec<SymbolUse> = []
+    for entry in uses {
+        if compact.is_empty() || compact[compact.len() - 1].span.caret <= entry.span.anchor { compact.push(entry) }
+    }
+    move compact
+}
+
+// The bridge converts file URIs to TS paths, normalizing the drive letter.
+// filesToSearch is passed through untouched and must use that exact spelling.
+fn typescript_file_name(path: str) -> str {
+    let slash = path.replace("\\", "/")
+    if slash.len() >= 3 && slash.byte(1) == 58 && slash.byte(2) == 47 && slash.byte(0) >= 65 && slash.byte(0) <= 90 {
+        return "${std.text.lower(slash[0..1])}${slash[1..]}"
+    }
+    move slash
+}
+
+// The TypeScript LSP bridge combines writtenReference and reference in
+// documentHighlight. Its tsserver API retains the distinction used by
+// Code OSS. Request exactly one file, and accept spans only for that file.
+priv fn typescript_uses(tab: Tab, response: std.json.Value) -> Option<Vec<SymbolUse>> {
+    if string_field(response, "command") != "documentHighlights" || !read_bool(response, "success", false) { return .None }
+    let .Some(list) = response.get_view("body") else { return .None }
+    if !list.is_array() || list.len() > 1 { return .None }
+    let uses: Vec<SymbolUse> = []
+    if list.len() == 0 { return .Some(move uses) }
+    let .Some(doc) = list.at_view(0) else { return .None }
+    if !same_path(string_field(doc, "file"), tab.path) { return .None }
+    let .Some(items) = doc.get_view("highlightSpans") else { return .None }
+    if !items.is_array() { return .None }
+    for i in 0..std.num.min(items.len(), 10000u64) {
+        let .Some(entry) = items.at_view(i) else { continue }
+        let start = typescript_position(field(entry, "start"), false) ?? continue
+        let end = typescript_position(field(entry, "end"), false) ?? continue
+        if start.line != end.line || start.column >= end.column { continue }
+        let anchor = refactor_offset(tab.model, start, false) ?? continue
+        let caret = refactor_offset(tab.model, end, false) ?? continue
+        let kind = if string_field(entry, "kind") == "writtenReference" { 3u64 } else { 2u64 }
+        uses.push(SymbolUse { span: editor.Selection { anchor, caret }, kind })
+    }
+    .Some(compact_uses(move uses))
+}
+
+fn HighlightQuery.first(q: HighlightQuery, at: u64) -> u64 {
+    let lo = 0u64
+    let hi = q.uses.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if q.uses[mid].span.caret < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn contains_selection(span: editor.Selection, sel: editor.Selection) -> bool {
+    span.anchor <= sel.lo() && sel.hi() <= span.caret
+}
+
+fn HighlightQuery.matches(q: HighlightQuery, tab: Tab) -> bool {
+    if q.sent == 0 || q.version != tab.model.version || q.path != tab.path || tab.model.selections.len() != 1 { return false }
+    let sel = tab.model.primary()
+    if contains_selection(q.origin, sel) { return true }
+    let k = q.first(sel.lo())
+    k < q.uses.len() && contains_selection(q.uses[k].span, sel)
+}
+
+fn LanguageClient.cancel_highlights(mut c: LanguageClient) {
+    if c.highlights.query.sent == 0 { return }
+    let id = c.highlights.query.id
+    if id != 0 && !c.highlights.query.complete { c.notify("\x24/cancelRequest", "{\"id\":$id}") }
+    c.highlights.query = HighlightQuery {}
+}
+
+fn Workbench.highlight_editor(s: Workbench) -> bool {
+    s.has_file() && s.mode == .Normal && !s.welcome && !s.focus_tree && !s.in_terminal()
+        && !s.in_diff() && !s.in_merge() && s.active_options().editor.occurrences
+}
+
+fn Workbench.provider_highlights(s: Workbench, tab: Tab) -> bool {
+    s.ls.highlights.enabled && s.ls.ready && !s.ls.background && s.ls.includes(tab)
+}
+
+fn Workbench.has_word_highlights(s: Workbench) -> bool {
+    if !s.highlight_editor() { return false }
+    let tab = s.tabs[s.active]
+    if s.provider_highlights(tab) && !s.ls.highlights.query.fallback {
+        return s.ls.highlights.query.matches(tab) && !s.ls.highlights.query.uses.is_empty()
+    }
+    !tab.active_word().is_empty()
+}
+
+fn Workbench.highlight_step(mut s: Workbench, jump: Action = .None) {
+    if !s.ls.highlights.enabled { return }
+    if !s.highlight_editor() || !s.provider_highlights(s.tabs[s.active]) {
+        s.ls.cancel_highlights()
+        return
+    }
+    let i = s.active
+    let sent = s.ls.synced(s.tabs[i])
+    if sent == 0 || s.ls.highlights.query.sent != sent || !s.ls.highlights.query.matches(s.tabs[i]) {
+        s.ls.cancel_highlights()
+        if sent == 0 || s.tabs[i].active_word().is_empty() { return }
+        let sel = s.tabs[i].model.primary()
+        let origin = s.tabs[i].model.buffer.identifier_at(sel.lo())
+        if origin.empty() || !contains_selection(origin, sel) { return }
+        let ts = s.ls.tsserver_request()
+        s.ls.highlights.query = HighlightQuery { sent, path: s.tabs[i].path.clone(), version: s.tabs[i].model.version, origin, typescript: ts }
+    }
+    if s.ls.highlights.query.complete { return }
+    if jump != .None { s.ls.highlights.query.jump = jump }
+    s.ls.highlights.query.ticks += 1
+    if s.ls.highlights.query.id != 0 {
+        if s.ls.highlights.query.ticks > 300 {
+            let id = s.ls.highlights.query.id
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$id}")
+            s.ls.highlights.query.complete = true
+            s.ls.highlights.query.fallback = true
+            let action = std.mem.replace(mut s.ls.highlights.query.jump, .None)
+            if action != .None { s.move_highlight(action) }
+        }
+        return
+    }
+    let delay = 4 + std.num.min(s.ls.highlights.query.retries, 4u64) * 2
+    if jump == .None && s.ls.highlights.query.ticks < delay { return }
+    let id = s.ls.highlights.next
+    s.ls.highlights.next = if id + 1 >= FIRST_SAVE_REQUEST { FIRST_HIGHLIGHT_REQUEST } else { id + 1 }
+    s.ls.highlights.query.id = id
+    let uri = std.json.encode(file_uri(s.tabs[i].path))
+    let at = s.tabs[i].model.buffer.position(s.ls.highlights.query.origin.anchor)
+    if s.ls.highlights.query.typescript {
+        let file = std.json.encode(typescript_file_name(s.tabs[i].path))
+        let args = "{\"file\":$uri,\"line\":${at.line},\"offset\":${at.column},\"filesToSearch\":[$file]}"
+        let params = "{\"command\":\"typescript.tsserverRequest\",\"arguments\":[\"documentHighlights\",$args,{\"expectsResult\":true}]}"
+        s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"workspace/executeCommand\",\"params\":$params}")
+        return
+    }
+    let pos = wire_position(at)
+    s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/documentHighlight\",\"params\":{\"textDocument\":{\"uri\":$uri},\"position\":$pos}}")
+}
+
+fn Workbench.receive_highlights(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    if id != s.ls.highlights.query.id || s.ls.highlights.query.complete { return false }
+    if !s.highlight_editor() || !s.provider_highlights(s.tabs[s.active]) ||
+        !s.ls.highlights.query.matches(s.tabs[s.active]) || s.ls.synced(s.tabs[s.active]) != s.ls.highlights.query.sent {
+        s.ls.highlights.query = HighlightQuery {}
+        return false
+    }
+    let retries = s.ls.highlights.query.retries
+    if retries < 24 && s.ls.indexing_reply(message, retries) {
+        s.ls.highlights.query.id = 0
+        s.ls.highlights.query.ticks = 0
+        s.ls.highlights.query.retries += 1
+        return false
+    }
+    s.ls.highlights.query.complete = true
+    if s.ls.highlights.query.typescript {
+        let .Some(uses) = typescript_uses(s.tabs[s.active], field(message, "result")) else {
+            // Different versions of the bridge may only support standard LSP.
+            s.ls.highlights.query.typescript = false
+            s.ls.highlights.query.complete = false
+            s.ls.highlights.query.id = 0
+            s.ls.highlights.query.ticks = 3
+            return false
+        }
+        s.ls.highlights.query.uses = move uses
+    } else if message.get_view("result") is .Some(values) && values.is_array() {
+        s.ls.highlights.query.uses = symbol_uses(s.tabs[s.active].model, values)
+    } else { s.ls.highlights.query.fallback = true }
+    let action = std.mem.replace(mut s.ls.highlights.query.jump, .None)
+    if action != .None { s.move_highlight(action) }
+    true
+}
+
+fn Workbench.move_highlight(mut s: Workbench, action: Action) {
+    if !s.highlight_editor() { return }
+    let i = s.active
+    let forward = action == .NextHighlight
+    let cursor = s.tabs[i].model.caret()
+    let destination = cursor
+    if s.provider_highlights(s.tabs[i]) { s.highlight_step(action) }
+    if s.provider_highlights(s.tabs[i]) && !s.ls.highlights.query.fallback {
+        let q = s.ls.highlights.query
+        if !q.complete || q.uses.is_empty() || !q.matches(s.tabs[i]) { return }
+        let current = q.first(cursor)
+        if current == q.uses.len() || q.uses[current].span.anchor > cursor { return }
+        let next = if forward { current + 1 } else { current + q.uses.len() - 1 }
+        destination = q.uses[next % q.uses.len()].span.anchor
+    } else {
+        let word = s.tabs[i].active_word()
+        if word.is_empty() || s.tabs[i].model.buffer.len() > SEARCH_BYTES { return }
+        let .Some(query) = editor.Query.compile(word, editor.FindOptions { sensitive: true, word: true }) else { return }
+        let list = query.collect(s.tabs[i].model.buffer.text(), 10000)
+        let current = for k in 0..list.len() {
+            if list[k].lo() <= cursor && cursor <= list[k].hi() { break k }
+        } else { return }
+        let next = if forward { current + 1 } else { current + list.len() - 1 }
+        destination = list[next % list.len()].lo()
+    }
+    s.tabs[i].model.select(editor.Selection.at(destination))
+    s.reveal()
+}
+
+fn HighlightQuery.paint(q: HighlightQuery, mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, active: bool) {
+    let lo = tab.model.buffer.start(row.line)
+    let hi = tab.model.buffer.end(row.line)
+    let i = q.first(lo)
+    while i < q.uses.len() && q.uses[i].span.anchor < hi {
+        let entry = q.uses[i]
+        let ink = if entry.kind == 3 { if active { p.t.write_active } else { p.t.write_use } }
+            else if entry.kind == 2 { if active { p.t.read_active } else { p.t.read_use } }
+            else { if active { p.t.text_active } else { p.t.text_use } }
+        highlight(mut p, l, tab, row, y, entry.span, ink)
+        i += 1
+    }
+}

@@ -1,0 +1,22 @@
+import type { Note } from './types';
+
+export interface Section {
+    title: string;
+    items: Note[];
+}
+
+/** Collect notes under their first tag. */
+export function outline(notes: Note[]): Section[] {
+    const groups = new Map<string, Note[]>();
+
+    for (const note of notes) {
+        const key = note.tags.at(0) ?? 'Other';
+        const items = groups.get(key) ?? [];
+        groups.set(key, [...items, note]);
+    }
+
+    return Array.from(groups, ([title, items]) => ({
+        title,
+        items,
+    }));
+}

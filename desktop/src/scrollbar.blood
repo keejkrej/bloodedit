@@ -1,0 +1,136 @@
+namespace bloodedit
+
+@derive(Copy)
+struct Scrollbar {
+    track: ui.Rect
+    thumb: ui.Rect
+    limit: u64
+    horizontal: bool
+}
+
+fn scrollbar(track: ui.Rect, position: u64, page: u64, limit: u64, horizontal: bool) -> Scrollbar {
+    let length = if horizontal { track.w } else { track.h }
+    let size = std.f32.min(length, std.f32.max(22.0, length * page.to_f32() / (page + limit).to_f32()))
+    let offset = (length - size) * std.num.min(limit, position).to_f32() / std.num.max(1u64, limit).to_f32()
+    let thumb = if horizontal { rect(track.x + offset, track.y + 1.0, size, track.h - 2.0) }
+        else { rect(track.x, track.y + offset, track.w, size) }
+    Scrollbar { track, thumb, limit, horizontal }
+}
+
+fn Scrollbar.grip(bar: Scrollbar, x: f32, y: f32) -> f32 {
+    if inside(bar.thumb, x, y) {
+        if bar.horizontal { x - bar.thumb.x } else { y - bar.thumb.y }
+    } else if bar.horizontal { bar.thumb.w * 0.5 } else { bar.thumb.h * 0.5 }
+}
+
+fn Scrollbar.value(bar: Scrollbar, x: f32, y: f32, grip: f32) -> u64 {
+    let offset = if bar.horizontal { x - bar.track.x } else { y - bar.track.y }
+    let extent = if bar.horizontal { bar.track.w - bar.thumb.w } else { bar.track.h - bar.thumb.h }
+    if extent <= 0.0 { return 0 }
+    let ratio = std.f32.clamp((offset - grip) / extent, 0.0, 1.0)
+    std.num.min(bar.limit, std.f32.round(ratio * bar.limit.to_f32()).to_u64())
+}
+
+// Track the widest visible line without walking an entire file on scroll.
+// Keep the current offset reachable after moving to shorter lines.
+fn horizontal_bar(tab: Tab, view: ViewState, l: Layout, rows: [ViewRow]) -> Scrollbar {
+    let extent = l.columns + view.left
+    for row in rows {
+        let start = tab.model.buffer.start(row.line)
+        let end = tab.model.buffer.end(row.line)
+        let bytes = end - start
+        if bytes * tab.model.tab_size + 3 <= extent { continue }
+        let width = if bytes > editor.LONG_LINE { tab.model.buffer.indexed_width(row.line, tab.model.tab_size) ?? bytes } else { editor.display_width(tab.model.buffer.slice(start, end), tab.model.tab_size) }
+        if tab.decorated(l) { width += (tab.gap_width(l, row.line, 0, width) / l.cell + 0.99).to_u64() }
+        extent = std.num.max(extent, width + 3)
+    }
+    scrollbar(rect(l.content.x, l.content.y + l.content.h - 12.0, l.content.w, 12.0), view.left, l.columns, extent - l.columns, true)
+}
+
+fn vertical_bar(tab: Tab, view: ViewState, l: Layout, map: RowProjection) -> Scrollbar {
+    let track = rect(l.area.x + l.area.w - 15.0, l.content.y, 14.0, l.content.h)
+    // With scrollBeyondLastLine the last line can be at the top.
+    let limit = map.total(tab.model.buffer.lines()) - 1
+    let row = std.num.min(limit, map.row(view.top, view.sub) - 1)
+    let page = std.f32.max(1.0, track.h / l.line_h)
+    let size = std.f32.min(track.h, std.f32.max(22.0, track.h * page / (page + limit.to_f32())))
+    let offset = (track.h - size) * row.to_f32() / std.num.max(1u64, limit).to_f32()
+    Scrollbar { track, thumb: rect(track.x, track.y + offset, track.w, size), limit, horizontal: false }
+}
+
+fn Workbench.scrollbar_for(s: Workbench, horizontal: bool) -> Scrollbar {
+    let tab = s.tabs[s.active]
+    let view = tab.view()
+    let l = s.dimensions()
+    if horizontal { horizontal_bar(tab, view, l, viewport(tab, view, l, false)) }
+    else { vertical_bar(tab, view, l, s.projections[0]) }
+}
+
+fn Workbench.scroll_sideways(mut s: Workbench, dx: f32, other: bool) {
+    if dx == 0.0 || !s.has_file() { return }
+    let i = if other { s.split ?? return } else { s.active }
+    if i >= s.tabs.len() || s.wrapped(s.tabs[i]) { return }
+    let l = if other { s.inactive_layout(s.dimensions()) } else { s.dimensions() }
+    let tab = s.tabs[i]
+    let view = if other { s.other } else { tab.view() }
+    let bar = horizontal_bar(tab, view, l, viewport(tab, view, l, false))
+    let next = shift_index(view.left, std.f32.round(dx / l.cell), bar.limit)
+    if other { let updated = view; updated.left = next; s.scroll_other(updated) } else { s.tabs[i].left = next }
+}
+
+fn draw_scrollbars(s: Workbench, tab: Tab, view: ViewState, l: Layout, rows: [ViewRow], focused: bool, mut p: Surface) {
+    let map = s.projections[if focused { 0u64 } else { 1u64 }]
+    let vertical = vertical_bar(tab, view, l, map)
+    let target: Action = if focused { .Scroll } else { .OtherScroll }
+    let count = vertical.limit + 1
+    let current = map.row(tab.model.buffer.line_at(view.sel.caret))
+    let t = p.t
+    let track = vertical.track
+    p.box(rect(track.x, track.y, 1.0, track.h), t.edge)
+    p.target(track, target)
+    let y = track.y + (current - 1).to_f32() * track.h / (count + l.rows - 1).to_f32()
+    p.box(rect(track.x + 2.0, y, 12.0, 1.5), t.line_number)
+    let active = s.hover == target || s.drag == target
+    if vertical.limit > 0 && (active || tab.merge.is_none() && (count > l.rows || l.other.w > 0.0 || s.mode == .WorkspaceSearch || s.mode == .References)) {
+        p.box(vertical.thumb, t.secondary, 1.0, 0, if active { 0.66 } else { 0.45 })
+    }
+    if !s.wrapped(tab) {
+        let horizontal = horizontal_bar(tab, view, l, rows)
+        let hit: Action = if focused { .Horizontal } else { .OtherHorizontal }
+        if horizontal.limit > 0 {
+            p.box(horizontal.thumb, t.secondary, 1.0, 0, if s.hover == hit || s.drag == hit { 0.72 } else { 0.55 })
+            p.target(horizontal.track, hit)
+        }
+    }
+}
+
+test "scrollbar preserves the pointer grip, reaches the last line and clamps the other split" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        let content = "a".repeat(240)
+        content.push("\nrow".repeat(200))
+        s.on_text(content)
+        s.tabs[0].model.navigate(.Top, false)
+        s.reveal()
+        s.command(.Split)
+        let l = s.dimensions()
+        assert l.map_w > 0.0 && l.inactive(true).map_w > 0.0
+        let horizontal = s.scrollbar_for(true)
+        assert horizontal.limit == 243 - l.columns
+        let x = horizontal.thumb.x + 6.0
+        let y = horizontal.thumb.y + 2.0
+        assert render(s, l).hit(x, y) == .Horizontal
+        s.pointer(.Horizontal, x, y, 1, ui.Mods {}, .Left)
+        assert s.tabs[0].left == 0
+        s.drag_to(l.w, y)
+        assert s.tabs[0].left == horizontal.limit && s.other.left == 0
+        s.scroll_sideways(7000.0, true)
+        assert s.other.left == horizontal.limit
+        let bar = s.scrollbar_for(false)
+        s.pointer(.Scroll, bar.thumb.x + 1.0, bar.thumb.y + 2.0, 1, ui.Mods {}, .Left)
+        assert s.tabs[0].top == 1
+        s.drag_to(bar.track.x, l.h)
+        assert s.tabs[0].top == 201 && s.other.top == 1
+    }
+}

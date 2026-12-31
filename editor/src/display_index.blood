@@ -1,0 +1,156 @@
+namespace editor
+
+// Keep grapheme boundaries for the long line under the caret. Entries are
+// sparse so a multi-megabyte line needs only a fraction of its size again.
+// Edits invalidate the affected suffix, including a possible new combining
+// mark or ZWJ after the final grapheme of the unchanged prefix.
+const DISPLAY_STRIDE: u64 = 256
+pub const LONG_LINE: u64 = 20000
+
+@derive(Copy)
+struct DisplayPoint { at: u64, column: u64 }
+
+struct DisplayIndex {
+    start: u64 = 0
+    end: u64 = 0
+    tab_size: u64 = 0
+    points: Vec<DisplayPoint> = []
+}
+
+fn DisplayIndex.lower(d: DisplayIndex, key: u64, by_column: bool) -> u64 {
+    let lo = 0u64
+    let hi = d.points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let p = d.points[mid]
+        if (if by_column { p.column } else { p.at }) < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn DisplayIndex.invalidate(mut d: DisplayIndex, at: u64) {
+    if d.points.is_empty() || (d.end != 0 && at > d.end) { return }
+    let keep = d.lower(at, false)
+    d.points.truncate(keep)
+    d.end = 0
+}
+
+fn DisplayIndex.covers(d: DisplayIndex, start: u64, tab_size: u64) -> bool {
+    start == d.start && tab_size == d.tab_size && d.end != 0 && !d.points.is_empty()
+}
+
+pub fn Buffer.prepare_display(mut b: Buffer, line: u64, tab_size: u64) {
+    let start = b.start(line)
+    let end = b.end(line)
+    if end - start <= LONG_LINE || tab_size == 0 { return }
+    if b.display.covers(start, tab_size) && b.display.end == end { return }
+    if b.display.start != start || b.display.tab_size != tab_size || b.display.points.is_empty() {
+        b.display = DisplayIndex { start, tab_size, points: [DisplayPoint { at: start, column: 0 }] }
+    }
+    let prefix = b.display.points[b.display.points.len() - 1]
+    let text = b.slice(prefix.at, end)
+    let col = prefix.column
+    let i = 0u64
+    let sampled = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 32 && c <= 126 && (i + 1 == text.len() || text.byte(i + 1) < 128) {
+            col += 1
+            i += 1
+        } else {
+            let cluster = std.text.cluster_in(text, i, text.len())
+            col += if c == 9 { tab_size - col % tab_size } else { cluster.width }
+            i = cluster.end
+        }
+        if i >= sampled + DISPLAY_STRIDE {
+            b.display.points.push(DisplayPoint { at: prefix.at + i, column: col })
+            sampled = i
+        }
+    }
+    b.display.end = end
+}
+
+fn Buffer.visual_column(b: Buffer, start: u64, at: u64, tab_size: u64) -> u64 {
+    if !b.display.covers(start, tab_size) || at > b.display.end {
+        return display_width(b.slice(start, at), tab_size)
+    }
+    let k = b.display.lower(at, false)
+    if k < b.display.points.len() && b.display.points[k].at == at { return b.display.points[k].column }
+    let p = b.display.points[k - 1]
+    advance_columns(b.slice(p.at, at), tab_size, p.column)
+}
+
+fn Buffer.visual_hit(b: Buffer, line: u64, x: u64, tab_size: u64) -> u64 {
+    let start = b.start(line)
+    if !b.display.covers(start, tab_size) {
+        let end = b.end(line)
+        if x == 0 { return start }
+        // Only copy a prefix on lines that have yet to receive the caret.
+        if end - start > LONG_LINE && x < 2048 {
+            let stop = start + 8192
+            while !b.boundary(stop) { stop += 1 }
+            let at = display_byte(b.slice(start, stop), x, tab_size)
+            if start + at + 4 < stop { return start + at }
+        }
+        return start + display_byte(b.line(line), x, tab_size)
+    }
+    let k = b.display.lower(x, true)
+    if k == 0 { return start }
+    let p = b.display.points[k - 1]
+    let end = if k < b.display.points.len() { b.display.points[k].at } else { b.display.end }
+    p.at + byte_from_column(b.slice(p.at, end), x, tab_size, p.column)
+}
+
+pub fn Buffer.indexed_width(b: Buffer, line: u64, tab_size: u64) -> Option<u64> {
+    let start = b.start(line)
+    if !b.display.covers(start, tab_size) { return .None }
+    .Some(b.visual_column(start, b.display.end, tab_size))
+}
+
+// Previous and next grapheme navigation use the same sampled boundaries.
+// The samples are safe to start a new grapheme scan at, even for flags.
+fn Buffer.grapheme_window(b: Buffer, line: u64, offset: u64, backward: bool) -> (u64, u64) {
+    let start = b.start(line)
+    if start != b.display.start || b.display.end == 0 || b.display.points.is_empty() { return (start, b.end(line)) }
+    let k = b.display.lower(offset + if backward { 0u64 } else { 1u64 }, false)
+    let left = b.display.points[k.saturating_sub(1)].at
+    let right = if k == b.display.points.len() { b.display.end } else { b.display.points[k].at }
+    (left, right)
+}
+
+test "long-line column samples survive tabs, grapheme boundaries, edits and undo" {
+    let source = "intro\n"
+    for _ in 0..980u64 { source.push("Aé\t🇺🇸e\u{301}👩‍💻中 line ") }
+    source.push("tail")
+    let m = Model.new(source)
+    m.select(Selection.at(m.buffer.len()))
+    for step in 0..7u64 {
+        let size = if step == 3 { 8u64 } else { 4u64 }
+        m.tab_size = size
+        m.buffer.prepare_display(2, size)
+        let line = m.buffer.line(2)
+        let start = m.buffer.start(2)
+        let col = display_width(line, size)
+        assert m.buffer.display.points.len() > 70
+        assert m.visual(m.buffer.end(2)) == col
+        for x in [0u64, 1, 200, 201, 202, 255, 256, 257, 800, col / 2, col - 1, col, col + 20] {
+            let at = m.hit(2, x)
+            let expected = display_byte(line, x, size)
+            assert at == start + expected
+            assert m.visual(at) == display_width(line[..expected], size)
+            if expected != 0 { assert m.buffer.previous(at) == start + std.text.prev_grapheme(line, expected) }
+            if at != m.buffer.len() { assert m.buffer.next(at) == start + std.text.next_grapheme(line, expected) }
+        }
+        let edge = m.buffer.display.points[17].at
+        if step == 0 { assert m.insert("\u{301}Z") }
+        if step == 1 { assert m.replace(edge, edge, "\u{301}😃") }
+        if step == 2 { assert m.undo() }
+        if step == 3 { assert m.undo() }
+        if step == 4 { assert m.replace(0, 0, "title: ") }
+        if step == 5 { assert m.undo() }
+    }
+    assert m.buffer.text() == source
+    assert m.replace(2, m.buffer.len(), "x")
+    assert m.buffer.display.points.is_empty()
+    assert m.visual(m.buffer.len()) == 3
+}

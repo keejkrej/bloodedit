@@ -1,0 +1,144 @@
+namespace bloodedit
+
+fn Workbench.outline_menu(s: Workbench) -> Vec<Choice> {
+    [
+        item("Follow Cursor", .FollowOutline),
+        item("Show Line Numbers", .OutlineNumbers),
+        item("Sort By: Position", .SortOutline(0)),
+        item("Sort By: Name", .SortOutline(1)),
+        item("Sort By: Type", .SortOutline(2)),
+        item(if s.hidden_symbols.is_empty() { "Collapse All" } else { "Expand All" }, .CollapseOutline),
+        item("Move to Secondary Side Bar", .Auxiliary(.Outline)),
+        item("Hide Outline", .ToggleOutline)
+    ]
+}
+
+fn Workbench.section_height(s: Workbench, side: ui.Rect, outline: bool) -> f32 {
+    let a = if s.outline && !s.aux.showing(.Outline) { std.f32.max(ROW, s.prefs.outline_height.to_f32()) } else { 0.0f32 }
+    let b = if s.timeline && !s.aux.showing(.Timeline) { std.f32.max(ROW, s.prefs.timeline_height.to_f32()) } else { 0.0f32 }
+    let room = std.f32.max(0.0, side.h - 158.0)
+    let h = if outline { a } else { b }
+    if h == 0.0 || a + b <= room { h } else { std.f32.round(room * h / (a + b)) }
+}
+
+fn Workbench.resize_section(mut s: Workbench, l: Layout, outline: bool, y: f32) {
+    let side = l.sidebar
+    let other = s.section_height(side, !outline)
+    let room = std.f32.max(ROW, side.h - 158.0 - other)
+    let following = if outline && !s.aux.showing(.Timeline) { s.section_height(side, false) + 28.0 } else { 0.0f32 }
+    let h = std.f32.clamp(std.f32.round(side.y + side.h - 29.0 - following - y), ROW, room).to_u64()
+    if outline { s.prefs.outline_height = h }
+    else { s.prefs.timeline_height = h }
+    s.profile_dirty = true
+}
+
+fn Workbench.collapse_outline(mut s: Workbench) {
+    if !s.hidden_symbols.is_empty() { s.hidden_symbols = Set.new() }
+    else {
+        for i in 1..s.symbols.len() {
+            if s.symbols[i].level > s.symbols[i - 1].level { let _ = s.hidden_symbols.insert(s.symbols[i - 1].pos.line) }
+        }
+    }
+    s.symbol_top = 0
+    if s.aux.showing(.Outline) { s.aux.top = 0 }
+}
+
+struct OutlineEntry { index: u64, key: str }
+
+fn outline_order(a: OutlineEntry, b: OutlineEntry) -> Ordering {
+    if a.key != b.key { return a.key.cmp(b.key) }
+    if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+}
+
+fn Workbench.outline_children(s: Workbench, groups: [Vec<OutlineEntry>], parent: u64, mut rows: Vec<u64>) {
+    for entry in groups[parent] {
+        let i = entry.index
+        rows.push(i)
+        if !s.hidden_symbols.contains(s.symbols[i].pos.line) { s.outline_children(groups, i + 1, mut rows) }
+    }
+}
+
+fn Workbench.sorted_outline(s: Workbench) -> Vec<u64> {
+    // Sort siblings, preserving each declaration and its children as a unit.
+    let groups: Vec<Vec<OutlineEntry>> = []
+    let path: Vec<u64> = []
+    groups.push([])
+    for i in 0..s.symbols.len() {
+        let entry = s.symbols[i]
+        let level = std.num.min(48u64, entry.level)
+        while path.len() > level { let _ = path.pop() ?? 0 }
+        let parent = if path.is_empty() { 0u64 } else { path[path.len() - 1] }
+        let title = std.text.lower(entry.title)
+        let key = if s.prefs.outline_order == 2 { "${entry.detail}\x00$title" } else { title.clone() }
+        groups[parent].push(OutlineEntry { index: i, key: move key })
+        groups.push([])
+        path.push(i + 1)
+    }
+    for i in 0..groups.len() {
+        if groups[i].len() > 1 { groups[i].sort_by(outline_order) }
+    }
+    let rows: Vec<u64> = []
+    s.outline_children(groups, 0, mut rows)
+    move rows
+}
+
+fn Workbench.current_symbol(s: Workbench, rows: [u64]) -> Option<u64> {
+    if !s.prefs.outline_follow || !s.has_file() { return .None }
+    let pos = s.tabs[s.active].model.position()
+    let last: Option<u64> = .None
+    for i in rows {
+        let line = s.symbols[i].pos.line
+        if line <= pos.line && (last.is_none() || i > (last ?? 0)) { last = .Some(i) }
+    }
+    last
+}
+
+fn Workbench.follow_outline(mut s: Workbench) {
+    if !s.prefs.outline_follow || (!s.outline && !s.aux.showing(.Outline)) || !s.has_file() { return }
+    let rows = s.outline_rows()
+    let selected = s.current_symbol(rows) ?? return
+    let l = s.dimensions()
+    let secondary = s.aux.showing(.Outline)
+    let count = if secondary { auxiliary_rows(l) } else { std.num.max(1u64, (s.section_height(l.sidebar, true) / ROW).to_u64()) }
+    let top = if secondary { s.aux.top } else { s.symbol_top }
+    for i in 0..rows.len() {
+        if rows[i] != selected { continue }
+        if i < top { top = i }
+        if i >= top + count { top = i.saturating_sub(count - 1) }
+        if secondary { s.aux.top = top } else { s.symbol_top = top }
+        return
+    }
+}
+
+test "outline sorts siblings, reveals the cursor, resizes and collapses whole sections" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.new_file()
+        s.tabs[0].name = "custom.ts"
+        s.tabs[0].lang = "ts"
+        s.on_text("interface Zoo {\n  age: number;\n}\ninterface Book {\n  title: string;\n  author: string;\n}\nfunction demo() {}\n")
+        s.command(.ToggleOutline)
+        assert s.outline_rows().len() == 6
+        s.command(.SortOutline(1))
+        let rows = s.outline_rows()
+        assert rows.len() == 6
+        assert s.symbols[rows[0]].title == "Book" && s.symbols[rows[1]].title == "author"
+        assert s.symbols[rows[4]].title == "Zoo" && s.symbols[rows[5]].title == "age"
+        s.command(.CollapseOutline)
+        assert s.outline_rows().len() == 3
+        s.command(.CollapseOutline)
+        let l = s.dimensions()
+        let bottom = s.explorer_bottom(l)
+        assert render(s, l).hit(l.sidebar.x + 120.0, bottom) == .ResizeSection(true)
+        s.resize_section(l, true, bottom + 76.0)
+        assert s.section_height(l.sidebar, true) == 44.0
+        s.command(.FollowOutline)
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 3 })
+        s.reveal()
+        assert s.symbol_top == 4 && s.current_symbol(rows) == .Some(rows[5])
+        s.command(.SortOutline(2))
+        assert s.outline_rows().len() == 6
+        s.command(.Menu(30))
+        assert s.choices.len() >= 6 && s.checked_item(.FollowOutline)
+    }
+}

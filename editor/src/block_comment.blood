@@ -1,0 +1,124 @@
+// Port of vs/editor/contrib/comment/browser/blockCommentCommand.ts.
+// Copyright (c) Microsoft Corporation. Licensed under MIT, see docs/licenses/vscode.txt.
+namespace editor
+
+@derive(Copy)
+struct CommentRegion {
+    first: u64
+    last: u64
+    inner_lo: u64
+    inner_hi: u64
+    remove: bool
+}
+
+// Look only on the boundary lines. Do not remove the outside tokens of
+// two separate comments merely because the selection happens to span both.
+priv fn Buffer.comment_region(b: Buffer, sel: Selection, open: str, close: str) -> Option<CommentRegion> {
+    let first = b.line_at(sel.lo())
+    let last = b.line_at(sel.hi())
+    let start = b.start(first)
+    let end = b.start(last)
+    let limit = std.num.min(b.end(first), b.byte_at_units(b.units_at(sel.lo()) + utf16_len(open) * 2))
+    let low = std.num.max(end, b.byte_at_units(b.units_at(sel.hi()).saturating_sub(utf16_len(close))))
+    let lead = b.slice(start, limit)
+    let left = start + (std.bytes.rfind(std.bytes.of_str(lead), std.bytes.of_str(open)) ?? return .None)
+    let tail = b.slice(low, b.end(last))
+    let right = low + (tail.find(close) ?? return .None)
+    let lo = left + open.len()
+    let hi = right
+    if lo > hi { return .None }
+    if first == last {
+        if b.slice(lo, hi).contains(close) { return .None }
+    } else if b.slice(lo, b.end(first)).contains(close) || b.slice(end, hi).contains(close) { return .None }
+    if lo < hi && b.slice(lo, b.next(lo)) == " " { lo += 1 }
+    if lo < hi && b.slice(b.previous(hi), hi) == " " { hi -= 1 }
+    .Some(CommentRegion { first: left, last: right + close.len(), inner_lo: lo, inner_hi: hi, remove: true })
+}
+
+priv fn Buffer.comment_lines(b: Buffer, sel: Selection) -> Selection {
+    let first = b.line_at(sel.lo())
+    let last = b.line_at(sel.hi())
+    if last > first && b.start(last) == sel.hi() { last -= 1 }
+    Selection { anchor: b.start(first) + indentation(b.line(first)), caret: b.end(last) }
+}
+
+// Record the two delimiters as a single transaction. The untouched interior
+// remains in place in the piece tree, including for a very large selection.
+pub fn Model.block_comment(mut m: Model, open: str, close: str, lines: bool = false, action: Comment = .Toggle) -> bool {
+    if open.is_empty() || close.is_empty() || open.contains("\n") || close.contains("\n") { return false }
+    let regions: Vec<CommentRegion> = []
+    for selection in m.selections {
+        let span = if lines { m.buffer.comment_lines(selection) } else { selection }
+        if action != .Add && m.buffer.comment_region(span, open, close) is .Some(bounds) {
+            regions.push(bounds)
+        } else if action != .Remove {
+            regions.push(CommentRegion { first: span.lo(), last: span.hi(), inner_lo: span.lo(), inner_hi: span.hi(), remove: false })
+        }
+    }
+    regions.sort_by(|x: CommentRegion, y: CommentRegion| -> Ordering {
+        if x.first < y.first { .Less } else if x.first > y.first { .Greater } else { .Equal }
+    })
+    let changes: Vec<Edit> = []
+    let after: Vec<Selection> = []
+    let added = 0u64
+    let removed = 0u64
+    let end = 0u64
+    for r in regions {
+        if r.first < end { continue }
+        end = r.last
+        let at = r.first - removed + added
+        if r.remove {
+            changes.push(Edit { lo: r.first, hi: r.inner_lo, text: "" })
+            changes.push(Edit { lo: r.inner_hi, hi: r.last, text: "" })
+            removed += (r.inner_lo - r.first) + (r.last - r.inner_hi)
+            after.push(Selection { anchor: at, caret: at + (r.inner_hi - r.inner_lo) })
+        } else {
+            let from = at + open.len() + 1
+            added += open.len() + close.len() + 2
+            if r.first == r.last {
+                changes.push(Edit { lo: r.first, hi: r.last, text: "$open  $close" })
+            } else {
+                changes.push(Edit { lo: r.first, hi: r.first, text: "$open " })
+                changes.push(Edit { lo: r.last, hi: r.last, text: " $close" })
+            }
+            after.push(Selection { anchor: from, caret: from + (r.last - r.first) })
+        }
+    }
+    if !m.apply(move changes) { return false }
+    m.selections = move after
+    m.finish_selections()
+    true
+}
+
+test "block comments preserve Unicode, positions and undo through multicursor and line operations" {
+    let m = Model.new("猫=3\nok\n<div>α</div>")
+    m.select(Selection { anchor: 5, caret: 0 })
+    assert m.add_cursor(Selection { anchor: 6, caret: 8 })
+    assert m.block_comment("/*", "*/")
+    assert m.buffer.text() == "/* 猫=3 */\n/* ok */\n<div>α</div>"
+    assert m.selected() == "猫=3"
+    assert m.selections[1] == Selection { anchor: 15, caret: 17 }
+    assert m.block_comment("/*", "*/") && m.buffer.text() == "猫=3\nok\n<div>α</div>"
+    assert m.undo() && m.selected() == "猫=3"
+    assert m.undo() && m.primary().anchor == 5 && m.caret() == 0
+    assert m.redo() && m.redo()
+    m.select(Selection.at(11))
+    assert m.block_comment("<!--", "-->", true)
+    assert m.buffer.line(3) == "<!-- <div>α</div> -->"
+    assert m.block_comment("<!--", "-->", true, .Remove)
+    assert m.buffer.line(3) == "<div>α</div>"
+    m.select(Selection.at(0))
+    assert m.block_comment("/*", "*/") && m.caret() == 3 && m.buffer.line(1) == "/*  */猫=3"
+    assert m.block_comment("/*", "*/") && m.caret() == 0 && m.buffer.line(1) == "猫=3"
+}
+
+test "a shared comment is removed once and disjoint comments are kept separate" {
+    let m = Model.new("/* one two */")
+    m.select(Selection.at(4))
+    assert m.add_cursor(Selection.at(8))
+    assert m.block_comment("/*", "*/") && m.buffer.text() == "one two" && m.selected() == "one two"
+    assert m.undo() && m.selections.len() == 2
+    let b = Model.new("/* one */ + /* two */")
+    b.select_all()
+    assert b.block_comment("/*", "*/") && b.buffer.text() == "/* /* one */ + /* two */ */"
+}

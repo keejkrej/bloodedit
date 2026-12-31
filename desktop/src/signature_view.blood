@@ -1,0 +1,110 @@
+namespace bloodedit
+
+fn draw_signature_line(mut p: Surface, at: ui.Rect, file: str, line: str, font: f32) {
+    let lexer = syntax.start(language(file))
+    let state = ColorState.new(file)
+    let tokens: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let theme = p.t
+    theme.colorize = false
+    syntax.lex_line(mut lexer, line, mut tokens)
+    color_runs(line, tokens, theme, mut state, mut runs)
+    let x = at.x
+    for run in runs {
+        let text = line[run.lo..run.hi].clone()
+        let right = at.x + at.w - x
+        if right <= 0.0 { break }
+        if run.kind != .Space { p.text(rect(x, at.y, right, at.h), text, run.ink, font, CODE) }
+        x += editor.display_width(text, 4).to_f32() * font * 0.5498047
+    }
+}
+
+fn Workbench.signature_context(s: Workbench, anchor: u64) -> str {
+    let tab = s.tabs[s.active]
+    let name = tab.word(anchor)
+    if name.is_empty() { return "" }
+    let line = for sym in s.symbols {
+        if sym.title == name || sym.title.ends_with(".$name") { break sym.pos.line }
+    } else { tab.model.buffer.line_at(anchor) }
+    if line > tab.model.buffer.lines() { return "" }
+    let context = "${tab.name}:$line\n"
+    let first = line
+    while first > 1 && line - first < 4 {
+        let previous = tab.model.buffer.line(first - 1).trim().clone()
+        if !previous.starts_with("/*") && !previous.starts_with("//") && !previous.starts_with("*") { break }
+        first -= 1
+    }
+    for i in first..=line {
+        if i > first { context.push("\n") }
+        context.push(limited(tab.model.buffer.line(i), 200).trim())
+    }
+    move context
+}
+
+fn draw_signature(s: Workbench, l: Layout, anchor: u64, hint: str, controls: bool, mut p: Surface) {
+    let t = p.t
+    let font = std.f32.clamp(l.font, 11.0, 19.0)
+    let h = std.f32.max(19.0, l.line_h)
+    let extra = controls && s.assist.details
+    let lines = limited(hint, 4096).split("\n")
+    if extra {
+        let detail = s.signature_context(anchor)
+        if !detail.is_empty() {
+            lines.push("")
+            for line in detail.split("\n") { lines.push(line.clone()) }
+        }
+    }
+    let n = std.num.min(if extra { 13u64 } else { 7u64 }, lines.len())
+    let w = 132.0f32
+    let pad = if controls { 63.0f32 } else { 22.0f32 }
+    for i in 0..n { w = std.f32.max(w, editor.display_width(lines[i], 4).to_f32() * font * 0.5498047 + pad) }
+    let r = cursor_popup(s, l, anchor, std.f32.min(660.0, w), 10.0 + n.to_f32() * h, true)
+    r.x += 2.0
+    r.y += 2.0
+    shadow(mut p, r)
+    let x = r.x + if controls { 32.0 } else { 10.0 }
+    if controls {
+        let plus = rect(r.x + 2.0, r.y + 1.0, 16.0, 14.0)
+        let minus = rect(r.x + 2.0, r.y + 15.0, 16.0, 13.0)
+        p.box(rect(r.x + 19.0, r.y + 1.0, 1.0, r.h - 2.0), t.border)
+        p.icon(plus, "add", if extra { t.secondary } else { t.link }, 13.0)
+        p.icon(minus, "remove", if extra { t.link } else { t.secondary }, 13.0)
+        p.target(plus, .AssistDetails(true))
+        p.target(minus, .AssistDetails(false))
+    }
+    let file = s.tabs[s.active].language_file()
+    for i in 0..n {
+        let at = rect(x, r.y + 5.0 + i.to_f32() * h, r.x + r.w - x - 8.0, h)
+        if lines[i].is_empty() { p.box(rect(x, at.y + h * 0.5, at.w, 1.0), t.border) }
+        else { draw_signature_line(mut p, at, file, lines[i], font) }
+    }
+}
+
+fn draw_suggestion_detail(s: Workbench, l: Layout, box: ui.Rect, item: Suggestion, mut p: Surface) {
+    let t = p.t
+    let doc = if !item.documentation.is_empty() { item.documentation.clone() }
+        else if item.snippet { item.insert.clone() } else { "" }
+    let lines = limited(doc, 1500).split("\n")
+    let n = if doc.is_empty() { 0u64 } else { std.num.min(10u64, lines.len()) }
+    let w = std.f32.min(362.0, l.w - 24.0)
+    let h = 37.0 + n.to_f32() * 19.0
+    let right = box.x + box.w + 3.0
+    let x = if right + w < l.w { right } else { box.x - w - 3.0 }
+    let y = std.f32.min(l.h - h - STATUS, box.y)
+    if x < 8.0 {
+        x = box.x
+        y = if box.y + box.h + h < l.h - STATUS { box.y + box.h + 3.0 } else { std.f32.max(4.0, box.y - h - 3.0) }
+    }
+    let r = rect(x, y, w, h)
+    p.next()
+    shadow(mut p, r)
+    let text = if !item.detail.is_empty() { item.detail.clone() } else { item.label.clone() }
+    let file = s.tabs[s.active].language_file()
+    draw_signature_line(mut p, rect(x + 10.0, y + 6.0, w - 42.0, 21.0), file, text, 14.0)
+    p.button(rect(x + w - 26.0, y + 5.0, 21.0, 21.0), "close", .AssistDetails(false))
+    for j in 0..n {
+        let at = rect(x + 10.0, y + 29.0 + 19.0 * j.to_f32(), w - 20.0, 19.0)
+        if item.snippet { draw_signature_line(mut p, at, file, lines[j], 13.0) }
+        else { p.text(at, lines[j], t.text) }
+    }
+}

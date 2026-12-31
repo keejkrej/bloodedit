@@ -1,0 +1,183 @@
+namespace bloodedit
+
+@derive(Copy, Eq, Show)
+enum BindingAction { Copy, CopyId, CopyTitle, Change, Add, Remove, Reset, When, Conflicts }
+
+struct BindingItem {
+    title: str
+    task: BindingAction
+    shortcut: str = ""
+    separate: bool = false
+    enabled: bool = true
+}
+
+fn binding_menu(row: Choice) -> Vec<BindingItem> {
+    let bound = !row.shortcut.is_empty()
+    let items: Vec<BindingItem> = [
+        BindingItem { task: .Copy, title: "Copy", shortcut: "Ctrl+C" },
+        BindingItem { task: .CopyId, title: "Copy Command ID" },
+        BindingItem { task: .CopyTitle, title: "Copy Command Title" },
+        BindingItem { task: .Change, title: if bound { "Change Keybinding..." } else { "Add Keybinding..." }, shortcut: "Enter", separate: true }
+    ]
+    if bound { items.push(BindingItem { task: .Add, title: "Add Keybinding...", shortcut: "Ctrl+K Ctrl+A" }) }
+    items.push(BindingItem { task: .Remove, title: "Remove Keybinding", shortcut: "Del", separate: true, enabled: bound })
+    items.push(BindingItem { task: .Reset, title: "Reset Keybinding", enabled: row.before > 0 })
+    items.push(BindingItem { task: .When, title: "Change When Expression", shortcut: "Ctrl+K Ctrl+E", separate: true, enabled: bound })
+    items.push(BindingItem { task: .Conflicts, title: "Show Same Keybindings", separate: true, enabled: bound })
+    move items
+}
+
+fn binding_json(row: Choice) -> str {
+    let id = std.json.encode(row.path)
+    let key = std.json.encode(normalize_keys(row.shortcut))
+    let when = if row.detail.is_empty() { "" } else { ",\n  \"when\": ${std.json.encode(row.detail)}" }
+    "{\n  \"key\": $key,\n  \"command\": $id$when\n}"
+}
+
+fn Workbench.stop_binding(mut s: Workbench) {
+    s.keymap.menu = false
+    s.keymap.table_chord = false
+    s.keymap.recording = false
+    s.keymap.capturing = false
+    s.keymap.condition = false
+    s.keymap.adding = false
+    s.keymap.pending = ""
+    s.keymap.conflicts = 0
+    s.status = ""
+}
+
+fn Workbench.conflicting_keys(mut s: Workbench, sequence: str) {
+    if sequence.is_empty() { return }
+    let text = "\"$sequence\""
+    s.stop_binding()
+    s.keymap.modified_only = false
+    s.pick(.Keybindings, text)
+}
+
+fn Workbench.binding_action(mut s: Workbench, task: BindingAction) needs { std.sys.Fs, ui.WindowHost } {
+    if s.mode != .Keybindings || s.selected >= s.choices.len() { return }
+    let row = s.choices[s.selected].clone()
+    s.stop_binding()
+    s.keymap.row_focus = true
+    match task {
+        .Copy => { let _ = s.clip_write(binding_json(row), false) }
+        .CopyId => { let _ = s.clip_write(row.path, false) }
+        .CopyTitle => { let _ = s.clip_write(row.title, false) }
+        .Change | .Add => {
+            s.keymap.recording = true
+            s.keymap.adding = task == .Add && !row.shortcut.is_empty()
+        }
+        .Remove | .Reset => s.remove_key(row, task == .Reset)
+        .When => if !row.shortcut.is_empty() {
+            s.keymap.condition = true
+            s.keymap.condition_text = editor.Model.new(row.detail)
+            s.keymap.condition_text.select_all()
+        }
+        .Conflicts => s.conflicting_keys(normalize_keys(row.shortcut))
+    }
+}
+
+fn Workbench.apply_condition(mut s: Workbench) needs { std.sys.Fs } {
+    if s.selected >= s.choices.len() { s.stop_binding(); return }
+    let row = s.choices[s.selected].clone()
+    let value = s.keymap.condition_text.buffer.text().trim().clone()
+    if value == row.detail { s.stop_binding(); return }
+    s.assign_key(row, normalize_keys(row.shortcut), value, false)
+}
+
+fn Workbench.binding_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.keymap.menu {
+        if key == .Escape || s.selected >= s.choices.len() { s.stop_binding(); return true }
+        let items = binding_menu(s.choices[s.selected])
+        if key == .Up || key == .Down {
+            let at = s.keymap.menu_item
+            let count = items.len()
+            for _ in 0..count {
+                at = if key == .Down { (at + 1) % count } else { (at + count - 1) % count }
+                if items[at].enabled { break }
+            }
+            s.keymap.menu_item = at
+        } else if key == .Enter && s.keymap.menu_item < items.len() {
+            let selected = items[s.keymap.menu_item]
+            if selected.enabled { s.binding_action(selected.task) }
+        } else if shortcut(key, mods) == .Copy { s.binding_action(.Copy) }
+        return true
+    }
+    if s.keymap.condition {
+        if key == .Escape { s.stop_binding() }
+        else if key == .Enter || key == .Tab { s.apply_condition() }
+        else { s.status = ""; s.field_key(key, mods) }
+        return true
+    }
+    if s.keymap.capturing || s.keymap.recording { return false }
+    let pressed = pressed_key(key, mods)
+    if s.keymap.table_chord {
+        s.keymap.table_chord = false
+        if pressed == "ctrl+e" { s.binding_action(.When) }
+        else if pressed == "ctrl+a" { s.binding_action(.Add) }
+        return true
+    }
+    if pressed == "ctrl+f" { s.keymap.row_focus = false; s.prompt.select_all(); return true }
+    if pressed == "alt+k" { s.keymap.capturing = true; s.keymap.pending = ""; return true }
+    if pressed == "alt+p" { s.keymap.precedence = !s.keymap.precedence; s.filter_choices(true); return true }
+    if !s.keymap.row_focus || s.selected >= s.choices.len() { return false }
+    if pressed == "ctrl+k" { s.keymap.table_chord = true; return true }
+    if pressed == "ctrl+c" { s.binding_action(.Copy); return true }
+    if key == .Delete { s.binding_action(.Remove); return true }
+    if key == (ui.KeyIn.F { n: 10 }) && mods.shift {
+        let field = field_box(s.dimensions(), .Keybindings, 0)
+        s.binding_context(s.selected, field.x + 145.0, field.y + 84.0 + (s.selected - s.first).to_f32() * 24.0)
+        return true
+    }
+    false
+}
+
+fn Workbench.binding_context(mut s: Workbench, index: u64, x: f32, y: f32) {
+    if index >= s.choices.len() { return }
+    s.stop_binding()
+    s.select_choice(index)
+    s.keymap.row_focus = true
+    s.keymap.menu_item = 0
+    s.keymap.menu = true
+    s.anchor_x = x
+    s.anchor_y = y
+}
+
+fn Workbench.binding_pointer(mut s: Workbench, a: Action, button: ui.Button, clicks: u32, x: f32, y: f32)
+    -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.keymap.menu {
+        if a is .KeyTask(op) && button == .Left { s.binding_action(op) }
+        else { s.stop_binding() }
+        return true
+    }
+    if s.keymap.recording {
+        if a == .KeyConflicts {
+            let text = s.keymap.pending.clone()
+            s.conflicting_keys(text)
+        } else { s.stop_binding() }
+        return true
+    }
+    if s.keymap.condition {
+        if a == .KeyCondition(s.selected) || a == .Input(1) {
+            let m = s.keymap.condition_text
+            let field = s.condition_box()
+            let at = s.inputs.other.hit(m, x - field.x - 8.0, field.w)
+            s.keymap.condition_text.select(editor.Selection.at(at))
+            if clicks >= 2 { s.keymap.condition_text.select_word() }
+            return true
+        }
+        s.stop_binding()
+    }
+    let row = match a {
+        .KeyCondition(i) | .Command(i) | .EditKey(i) | .RemoveKey(i) | .ResetKey(i) => i
+        _ => return false
+    }
+    if button == .Right { s.binding_context(row, x, y); return true }
+    if a is .KeyCondition(_) && button == .Left {
+        s.keymap.row_focus = true
+        s.select_choice(row)
+        if clicks > 1 { s.binding_action(.When) }
+        return true
+    }
+    false
+}

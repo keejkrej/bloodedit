@@ -1,0 +1,124 @@
+namespace bloodedit
+
+// Identify the direct callee of an arrow argument. Walk over balanced
+// parameter lists before considering a parenthesis the start of a call.
+fn callback_choice(line: str, spans: [syntax.Span]) -> Option<Choice> {
+    let arrow = line.find("=>") ?? return .None
+    for span in spans {
+        if span.end > arrow {
+            if span.tone == .StringLit || span.tone == .Comment { return .None }
+            break
+        }
+    }
+    let at = arrow
+    let depth: u64 = 0
+    while at > 0 {
+        at -= 1
+        let c = line.byte(at)
+        if c == 41 { depth += 1; continue }
+        if c != 40 { continue }
+        if depth != 0 { depth -= 1; continue }
+        let end = at
+        while end > 0 && line.byte(end - 1) <= 32 { end -= 1 }
+        let start = end
+        while start > 0 && (editor.word_byte(line.byte(start - 1)) || line.byte(start - 1) == 46) { start -= 1 }
+        if start == end || end - start > 128 || !line.is_char_boundary(start) { return .None }
+        let callee = line[start..end].clone()
+        if callee == "if" || callee == "return" || callee == "function" || callee == "for" || callee == "while" { return .None }
+        let column = 1 + editor.utf16_len(line[0..start])
+        return .Some(Choice { title: "$callee() callback", synthetic: true, detail: "function", pos: editor.Position { column } })
+    }
+    .None
+}
+
+fn script_binding(mut item: Choice, line: str) {
+    if item.detail == "const" || item.detail == "var" || item.detail == "let" { item.detail = "variable" }
+    if item.detail == "function" && line.contains("=>") && !line.contains("function ") && line.contains("=") {
+        let start = line.find("=") ?? return
+        let rhs = line[start + 1..].trim()
+        if rhs.contains(".") && rhs.contains("(") && !rhs.starts_with("(") { item.detail = "variable" }
+    }
+}
+
+// Read only the enclosing declarations and the caret line. This also works
+// in the passive group, where the focused editor's outline is unrelated.
+fn Tab.symbol_trail(tab: Tab, line: u64, depth: u64 = 5) -> Vec<Choice> {
+    let trail: Vec<Choice> = []
+    let m = tab.model
+    if line == 0 || line > m.buffer.lines() || tab.readonly { return move trail }
+    let lines = sticky_lines(tab, line, depth * 4, depth)
+    lines.push(line)
+    let kind = ""
+    let script = syntax.lang_from_name(language(tab.language_file())) == .WebScript
+    let markdown = tab.is_markdown()
+    for row in lines {
+        if m.buffer.end(row) - m.buffer.start(row) > 4096 { continue }
+        let text = m.buffer.line(row)
+        let prefix = editor.indentation(text)
+        if prefix == text.len() { continue }
+        let content = text[prefix..]
+        if content.starts_with("for (") && row != line { continue }
+        let found = symbol_choice(text, markdown)
+        if found.is_none() { found = member_declaration(text, kind, prefix) }
+        if found is .Some(entry) {
+            let item = entry.clone()
+            if script { script_binding(mut item, text) }
+            item.pos.line = row
+            kind = item.detail.clone()
+            trail.push(move item)
+        }
+        if script && text.contains("=>") {
+            let lexer = syntax.start(language(tab.language_file()))
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lexer, text, mut spans)
+            if callback_choice(text, spans) is .Some(found_callback) {
+                let item = found_callback.clone()
+                item.pos.line = row
+                kind = if text.contains("=> ({") { "object" } else { "function" }
+                trail.push(move item)
+            }
+        }
+    }
+    move trail
+}
+
+fn Workbench.symbol_crumb(mut s: Workbench, row: u64, other: bool) needs { std.sys.Fs } {
+    if other { s.other_group() }
+    s.crumb_anchor(.SymbolTrail(row, false))
+    s.sync_symbols()
+    s.pick(.Symbols)
+    s.crumb_symbols = true
+    for i in 0..s.choices.len() {
+        if s.choices[i].pos.line == row {
+            s.select_choice(i)
+            return
+        }
+    }
+}
+
+test "callback symbols, property trails and temporary symbol selection share one declaration path" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 360.0 }
+        s.new_file()
+        s.tabs[0].name = "library.ts"
+        s.tabs[0].lang = "ts"
+        let text = "interface Row {\n    values: number[];\n}\n"
+        text.push("function summarize(rows: Row[]) {\n    return rows.map(row => ({\n")
+        text.push("        name,\n        values: row.values.sort((x, y) => x - y),\n    }));\n}\n")
+        text.push("const message = 'x.map(y => y)';\n")
+        s.on_text(text)
+        s.sync_symbols()
+        assert s.symbols.len() == 8
+        assert s.symbols[3].title == "rows.map() callback" && s.symbols[4].container == s.symbols[3].title
+        assert s.symbols[6].title == "row.values.sort() callback" && s.symbols[6].container == "values"
+        let trail = s.tabs[0].symbol_trail(2)
+        assert trail.len() == 2 && trail[0].title == "Row" && trail[1].title == "values"
+        let original = s.tabs[0].model.caret()
+        s.command(.SymbolTrail(2, false))
+        assert s.mode == .Symbols && s.preview_jump.line == 2 && s.choices[s.selected].title == "values"
+        s.on_key(.Down, ui.Mods {})
+        assert s.preview_jump.line == 4 && s.tabs[0].model.caret() == original
+        s.on_key(.Escape, ui.Mods {})
+        assert s.tabs[0].model.caret() == original
+    }
+}

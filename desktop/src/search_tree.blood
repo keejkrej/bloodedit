@@ -1,0 +1,159 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum ResultKind { Folder, File, Match }
+
+struct ResultRow {
+    kind: ResultKind
+    index: u64
+    depth: u64 = 0
+    count: u64 = 0
+    folder: str = ""
+    title: str = ""
+}
+
+struct FileHits {
+    first: u64
+    count: u64
+    key: str
+}
+
+// Sort whole groups, leaving the backing results in stable path/line order
+// for Replace, the editor, and navigation. Folders precede sibling files.
+fn tree_order(a: FileHits, b: FileHits) -> Ordering {
+    if a.key == b.key { return a.first.cmp(b.first) }
+    a.key.cmp(b.key)
+}
+
+fn tree_key(relative: str) -> str {
+    let parts = relative.split("/")
+    let key = ""
+    for i in 0..parts.len() {
+        key.push(if i + 1 == parts.len() { "1" } else { "0" })
+        key.push(parts[i])
+        key.push("\x01")
+    }
+    move key
+}
+
+fn Workspace.file_rows(mut w: Workspace, index: u64, count: u64, depth: u64) {
+    w.rows.push(ResultRow { kind: .File, index, count, depth })
+    if !w.hidden.contains(w.results[index].path) {
+        for j in index..index + count {
+            w.rows.push(ResultRow { kind: .Match, index: j, depth })
+        }
+    }
+}
+
+fn Workspace.branch_rows(mut w: Workspace, groups: Vec<FileHits>) {
+    let stack: Vec<u64> = []
+    for group in groups {
+        let path = w.results[group.first].detail.replace("\\", "/")
+        let parts = path.split("/")
+        let depth: u64 = 0
+        let prefix = ""
+        let visible = true
+        // At extreme depths compact the remaining directory into one label.
+        for j in 0..parts.len().saturating_sub(1) {
+            let at = prefix.len() + 1
+            prefix.push("/")
+            prefix.push(parts[j])
+            if j == 15 {
+                for k in j + 1..parts.len() - 1 { prefix.push("/"); prefix.push(parts[k]) }
+            }
+            if depth >= stack.len() || w.rows[stack[depth]].folder != prefix {
+                stack.truncate(depth)
+                stack.push(w.rows.len())
+                w.rows.push(ResultRow {
+                    kind: .Folder, index: group.first, depth, folder: prefix.clone(), title: prefix[at..].clone()
+                })
+            }
+            let row = stack[depth]
+            w.rows[row].count += group.count
+            depth += 1
+            if w.hidden.contains(prefix) { visible = false; break }
+            if j == 15 { break }
+        }
+        stack.truncate(depth)
+        if visible { w.file_rows(group.first, group.count, depth) }
+    }
+}
+
+fn Workspace.rebuild_rows(mut w: Workspace) {
+    w.rows.clear()
+    let branches: Vec<FileHits> = []
+    let i: u64 = 0
+    while i < w.results.len() {
+        let first = i
+        while i < w.results.len() && w.results[i].path == w.results[first].path { i += 1 }
+        if w.as_tree {
+            branches.push(FileHits { first, count: i - first, key: tree_key(w.results[first].group) })
+        } else { w.file_rows(first, i - first, 0) }
+    }
+    if w.as_tree { branches.sort_by(tree_order); w.branch_rows(branches) }
+    w.top = std.num.min(w.top, w.rows.len().saturating_sub(1))
+    w.cursor = std.num.min(w.cursor, w.rows.len().saturating_sub(1))
+}
+
+fn Workspace.toggle_group(mut w: Workspace, key: str) {
+    if !w.hidden.remove(key) { let _ = w.hidden.insert(key.clone()) }
+    w.rebuild_rows()
+}
+
+fn Workspace.collapse(mut w: Workspace) {
+    if w.hidden.is_empty() {
+        for row in w.rows {
+            if row.kind == .Folder { let _ = w.hidden.insert(row.folder.clone()) }
+            if row.kind == .File { let _ = w.hidden.insert(w.results[row.index].path.clone()) }
+        }
+    } else { w.hidden = Set.new() }
+    w.top = 0
+    w.cursor = 0
+    w.highlight = false
+    w.rebuild_rows()
+}
+
+fn Workspace.capacity(w: Workspace, h: f32) -> u64 {
+    let height = h - 109.0
+    if w.replace { height -= 31.0 }
+    if w.details { height -= 89.0 }
+    std.num.max(1u64, (std.f32.max(1.0, height) / ROW).to_u64())
+}
+
+fn Workbench.locate_result(mut s: Workbench, index: u64) {
+    for i in 0..s.work.rows.len() {
+        let row = s.work.rows[i]
+        if row.kind == .Match && row.index == index {
+            s.work.cursor = i
+            s.work.highlight = true
+            let count = s.work.capacity(layout(s, s.width, s.height).sidebar.h)
+            if i < s.work.top { s.work.top = i.saturating_sub(1) }
+            if i >= s.work.top + count { s.work.top = i + 1 - count }
+            break
+        }
+    }
+}
+
+test "Search tree groups siblings before root files and preserves replacement indices while collapsed" {
+    let q = editor.Query.compile("find", editor.FindOptions {}) ?? return
+    let w = Workspace {}
+    w.match_file(q, "C:/r/a", "a", "find")
+    w.match_file(q, "C:/r/src/n/a", "src/n/a", "find find")
+    w.match_file(q, "C:/r/src/z", "src/z", "find")
+    w.match_file(q, "C:/r/test/b", "test/b", "find")
+    w.rebuild_rows()
+    assert w.rows.len() == 9 && w.rows[0].kind == .File && w.rows[0].index == 0
+    w.as_tree = true
+    w.rebuild_rows()
+    assert w.rows.len() == 12 && w.rows[0].title == "src" && w.rows[0].count == 3
+    assert w.rows[1].title == "n" && w.rows[1].depth == 1 && w.rows[1].count == 2
+    assert w.rows[2].index == 1 && w.rows[3].kind == .Match && w.rows[4].index == 2
+    assert w.rows[7].title == "test" && w.rows[10].index == 0
+    w.toggle_group("/src")
+    assert w.rows.len() == 6 && w.rows[0].count == 3 && w.rows[1].title == "test"
+    w.toggle_group("/src")
+    w.collapse()
+    assert w.rows.len() == 3 && w.results.len() == 5 && w.results[2].pos.column == 6
+    w.collapse()
+    assert w.rows.len() == 12 && w.results[0].path == "C:/r/a"
+}

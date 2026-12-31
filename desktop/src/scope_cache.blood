@@ -1,0 +1,121 @@
+namespace bloodedit
+
+struct LoadedGrammar {
+    spec: u64
+    key: u64
+    used: u64
+    tokenizer: Option<textmate.Tokenizer>
+    inks: Vec<ScopeInk> = []
+}
+
+struct TokenPage {
+    key: u64 = 0
+    slot: u64 = 0
+    id: u64 = 0
+    stamp: Option<FileMark> = .None
+    version: u64 = 0
+    rows: textmate.Window = textmate.Window.new()
+}
+
+struct GrammarCache {
+    loaded: Vec<LoadedGrammar> = []
+    time: u64 = 0
+    styles: ScopeTheme = ScopeTheme {}
+    pages: [TokenPage; 2] = [TokenPage {}, TokenPage {}]
+}
+
+fn GrammarCache.load(mut cache: GrammarCache, addons: Addons, spec: u64) -> u64 needs { std.sys.Fs } {
+    cache.time += 1
+    let oldest: u64 = 0
+    for i in 0..cache.loaded.len() {
+        if cache.loaded[i].spec == spec { cache.loaded[i].used = cache.time; return i }
+        if cache.loaded[i].used < cache.loaded[oldest].used { oldest = i }
+    }
+    let entry = LoadedGrammar { spec, key: cache.time, used: cache.time, tokenizer: addons.compile_grammar(spec) }
+    if cache.loaded.len() < 5 {
+        cache.loaded.push(move entry)
+        return cache.loaded.len() - 1
+    }
+    cache.loaded[oldest] = move entry
+    oldest
+}
+
+fn GrammarCache.retheme(mut cache: GrammarCache, addons: Addons, key: str, t: Theme) -> bool needs { std.sys.Fs } {
+    if cache.styles.key == key { return false }
+    cache.styles = ScopeTheme { key: key.clone(), base: ScopeInk { color: t.code } }
+    for entry in addons.themes {
+        if key == entry.label || key == entry.id {
+            cache.styles.read(entry.file, entry.root, t.editor, 0)
+            break
+        }
+    }
+    for i in 0..cache.loaded.len() { cache.loaded[i].inks.clear() }
+    true
+}
+
+fn LoadedGrammar.update(mut g: LoadedGrammar, mut page: TokenPage, tab: Tab, first: u64, last: u64, styles: ScopeTheme) -> bool {
+    let .Some(tm) = std.mem.replace(mut g.tokenizer, .None) else { return false }
+    let before = page.rows.first
+    let changed = page.version != tab.model.version || page.stamp != tab.stamp
+    if changed || first < before || last >= before + page.rows.rows.len() {
+        let start = std.num.max(1u64, first.saturating_sub(100))
+        let stop = std.num.min(tab.model.buffer.lines(), last + 16)
+        let lines: Vec<str> = []
+        let budget: u64 = 262144
+        for line in start..stop + 1 {
+            let begin = tab.model.buffer.start(line)
+            let end = tab.model.buffer.end(line)
+            if end - begin > std.num.min(budget, 8192u64) { lines.push(""); continue }
+            lines.push(tab.model.buffer.slice(begin, end))
+            budget -= end - begin
+        }
+        let _ = page.rows.update(mut tm, start, move lines)
+        page.version = tab.model.version
+        page.stamp = tab.stamp
+        changed = true
+    }
+    if g.inks.is_empty() { g.inks.push(styles.base) }
+    for i in g.inks.len()..tm.scopes.len() {
+        let parent = g.inks[tm.scopes[i].parent]
+        g.inks.push(styles.resolve(tm.scopes, i, parent))
+        changed = true
+    }
+    g.tokenizer = .Some(move tm)
+    changed
+}
+
+fn GrammarCache.update(mut cache: GrammarCache, group: u64, addons: Addons, tab: Tab, top: u64, height: u64)
+    -> bool needs { std.sys.Fs } {
+    if tab.preferences.is_some() || tab.extension.is_some() || tab.search_page.is_some() || tab.comparison.is_some() ||
+        tab.picture.is_some() || tab.markdown.is_some() || tab.is_markdown() {
+        cache.pages[group].id = 0
+        return false
+    }
+    let language = language_id(tab.language_file())
+    let choice = addons.for_language(if language == "svg" { "xml" } else { language })
+    let .Some(spec) = choice else { cache.pages[group].id = 0; return false }
+    let slot = cache.load(addons, spec)
+    let key = cache.loaded[slot].key
+    if cache.pages[group].key != key || cache.pages[group].id != tab.document_id {
+        cache.pages[group] = TokenPage { slot, id: tab.document_id, key }
+    }
+    let end = std.num.min(tab.model.buffer.lines(), top + height + 1)
+    cache.loaded[slot].update(mut cache.pages[group], tab, top, end, cache.styles)
+}
+
+fn Workbench.refresh_tokens(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if !s.has_file() || s.welcome || s.addons.grammars.is_empty() { return false }
+    let t = s.custom_theme ?? theme(s.light)
+    let key = if s.custom_theme.is_some() { s.theme_name.clone() } else if s.light { "Light 2026" } else { "Dark 2026" }
+    if s.mode == .Theme && s.preview_colors is .Some(preview) { t = preview; key = s.preview_name.clone() }
+    let changed = s.grammars.retheme(s.addons, key, t)
+    let height = s.dimensions().rows
+    let active = s.active
+    let _ = s.doc_key(active)
+    if s.grammars.update(0, s.addons, s.tabs[active], s.tabs[active].top, height) { changed = true }
+    if s.split is .Some(i) && i < s.tabs.len() {
+        let _ = s.doc_key(i)
+        if s.grammars.update(1, s.addons, s.tabs[i], s.other.top, height) { changed = true }
+    }
+    changed
+}

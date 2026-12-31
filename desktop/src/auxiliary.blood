@@ -1,0 +1,208 @@
+namespace bloodedit
+
+@derive(Copy, Eq, Show)
+enum AuxView { Empty, Outline, OpenEditors, Timeline }
+
+struct Auxiliary {
+    visible: bool = false
+    width: f32 = 292.0
+    view: AuxView = .Empty
+    maximized: bool = false
+    top: u64 = 0
+}
+
+fn Auxiliary.showing(bar: Auxiliary, view: AuxView) -> bool { bar.visible && bar.view == view }
+
+fn AuxView.title(view: AuxView) -> str {
+    match view { .Empty => "Secondary Side Bar", .Outline => "Outline", .OpenEditors => "Open Editors", .Timeline => "Timeline" }
+}
+
+fn AuxView.icon(view: AuxView) -> str {
+    match view { .Empty => "layout-sidebar-right", .Outline => "list-tree", .OpenEditors => "files", .Timeline => "git-commit" }
+}
+
+fn Workbench.show_auxiliary(mut s: Workbench, view: AuxView) {
+    s.aux.visible = true
+    s.aux.view = view
+    s.aux.top = 0
+    match view {
+        .Outline => s.sync_symbols()
+        .Timeline => s.repo.pending = .History
+        .OpenEditors | .Empty => {}
+    }
+    s.reveal()
+}
+
+fn auxiliary_rows(l: Layout) -> u64 {
+    (std.f32.max(0.0, l.auxiliary.h - 41.0) / ROW).to_u64()
+}
+
+fn Workbench.scroll_auxiliary(mut s: Workbench, l: Layout, amount: f32) {
+    let count = match s.aux.view {
+        .Empty => 0
+        .Outline => s.outline_rows().len()
+        .Timeline => s.versions.rows.len()
+        .OpenEditors => s.tabs.len()
+    }
+    s.aux.top = shift_index(s.aux.top, amount, count.saturating_sub(auxiliary_rows(l)))
+}
+
+fn open_editors(s: Workbench, body: ui.Rect, mut p: Surface) {
+    let rows = (body.h / ROW).to_u64()
+    let first = std.num.min(s.aux.top, s.tabs.len().saturating_sub(rows))
+    let t = p.t
+    if s.tabs.is_empty() { p.text(rect(body.x + 14.0, body.y, body.w - 24.0, ROW), "No open editors.", t.secondary, 12.0) }
+    for i in first..std.num.min(first + rows, s.tabs.len()) {
+        let tab = s.tabs[i]
+        let r = rect(body.x + 6.0, body.y + (i - first).to_f32() * ROW, body.w - 12.0, ROW)
+        let active = i == s.active
+        let hot = s.hover == .AuxOpen(i) || s.hover == .CloseTab(i) || s.hover == .Unpin(i)
+        if active || hot { p.box(r, if active { t.selected } else { t.hover }, 4.0) }
+        p.target(r, .AuxOpen(i))
+        let button = rect(r.x + 1.0, r.y + 1.0, 20.0, 20.0)
+        if tab.pinned { p.button(button, "pinned", .Unpin(i), 14.0) }
+        else if active || hot || tab.model.dirty() {
+            p.button(button, if tab.model.dirty() && !hot { "circle-filled" } else { "close" }, .CloseTab(i), 14.0)
+        }
+        p.file(r.x + 24.0, r.y, ROW, tab.name)
+        let width = std.f32.min(r.w - 48.0, 12.0 + tab.name.len().to_f32() * 6.9)
+        p.text(rect(r.x + 45.0, r.y, width, ROW), tab.name, if active { t.active } else { t.text })
+        if r.w - width > 100.0 && !tab.path.is_empty() {
+            let path = s.tree.relative(tab.path, true)
+            let dir = parent(path)
+            if !dir.is_empty() && dir != "." {
+                p.text(rect(r.x + 48.0 + width, r.y, r.w - width - 53.0, ROW), dir, t.secondary, 12.0)
+            }
+        }
+    }
+}
+
+fn draw_auxiliary(s: Workbench, l: Layout, mut p: Surface) {
+    let r = l.auxiliary
+    if r.w == 0.0 { return }
+    let t = p.t
+    p.box(r, t.chrome, 8.0, t.edge)
+    p.target(r, .Separator)
+    let grip = rect(r.x - GAP, r.y + 2.0, GAP, r.h - 4.0)
+    if s.hover == .ResizeAuxiliary || s.drag == .ResizeAuxiliary { p.box(grip, t.focus, 2.0) }
+    p.target(grip, .ResizeAuxiliary)
+    let tabstrip = rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, TABS)
+    p.box(tabstrip, t.tabstrip, 7.0)
+    p.box(rect(tabstrip.x, r.y + 16.0, tabstrip.w, 17.0), t.tabstrip)
+    let right = r.x + r.w
+    p.button(rect(right - 56.0, r.y + 5.0, 23.0, 23.0), if s.aux.maximized { "screen-normal" } else { "screen-full" }, .MaxAuxiliary)
+    p.button(rect(right - 29.0, r.y + 5.0, 23.0, 23.0), "close", .ToggleAuxiliary)
+    if s.aux.view == .Empty {
+        let prompt = rect(r.x + 5.0, r.y + (r.h + 9.0) / 2.0, r.w - 10.0, 22.0)
+        p.text(prompt, "Drag a view here to display.", if p.hover == .Menu(19) { t.link } else { t.text }, 13.0, ui.FACE_REGULAR, .Center)
+        p.target(prompt, .Menu(19))
+        return
+    }
+    let x = r.x + 6.0
+    for v in [AuxView.Outline, AuxView.OpenEditors, AuxView.Timeline] {
+        let active = s.aux.view == v
+        let label = v.title()
+        let width = if active && r.w > 252.0 { 35.0 + 6.5 * label.len().to_f32() } else { 28.0f32 }
+        let tab = rect(x, r.y + 5.0, width, 25.0)
+        if active || s.hover == .Auxiliary(v) { p.box(tab, if active { t.selected } else { t.hover }, 4.0) }
+        let color = if active { t.active } else { t.secondary }
+        p.icon(rect(x + 1.0, tab.y, 26.0, 25.0), v.icon(), color)
+        if width > 28.0 { p.text(rect(x + 27.0, tab.y, width - 28.0, 25.0), label, color, 12.0) }
+        p.target(tab, .Auxiliary(v))
+        x += width + 3.0
+    }
+    p.box(rect(r.x + 7.0, r.y + 34.0, r.w - 14.0, 1.0), t.border)
+    let body = rect(r.x, r.y + 39.0, r.w, auxiliary_rows(l).to_f32() * ROW)
+    if s.aux.view == .OpenEditors { open_editors(s, body, mut p) }
+    else { draw_section_rows(s, body, s.aux.view == .Outline, s.aux.top, mut p) }
+}
+
+test "secondary bar toggles independently, navigates open files, resizes and leaves panel space" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.new_file()
+        let normal = s.dimensions()
+        s.on_key(.Char { ch: 98 }, ui.Mods { cmd: true, opt: true })
+        assert s.aux.visible && s.split.is_none() && s.prefs.auxiliary_visible
+        s.command(.Auxiliary(.OpenEditors))
+        s.panel_visible = true
+        let l = s.dimensions()
+        assert l.full.x == normal.full.x && l.full.w == normal.full.w - 296.0
+        assert l.panel.x + l.panel.w + GAP == l.auxiliary.x
+        let p = render(s, l)
+        let action = p.hit(l.auxiliary.x + 73.0, l.auxiliary.y + 48.0)
+        assert action == .AuxOpen(0)
+        s.command(action)
+        assert s.active == 0 && s.aux.visible
+        let grip = p.hit(l.auxiliary.x - 2.0, l.auxiliary.y + 80.0)
+        assert grip == .ResizeAuxiliary
+        s.pointer(grip, l.auxiliary.x - 32.0, 120.0, 1, ui.Mods {}, .Left)
+        handle(mut s, .Up)
+        assert s.aux.width == 324.0 && s.prefs.auxiliary_width == 324
+        let narrow = layout(s, 540.0, 350.0)
+        assert narrow.full.w >= 200.0 && narrow.auxiliary.w >= 144.0
+        s.command(.ToggleAuxiliary)
+        assert !s.aux.visible && s.dimensions().full.w == normal.full.w
+    }
+}
+
+fn Workbench.view_dragged(s: Workbench) -> bool {
+    std.f32.abs(s.mouse_x - s.anchor_x) > 5.0 || std.f32.abs(s.mouse_y - s.anchor_y) > 5.0
+}
+
+fn Workbench.drop_view(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let l = s.dimensions()
+    if !s.view_dragged() { s.command(a); return }
+    if a is .Auxiliary(v) {
+        if inside(l.sidebar, s.mouse_x, s.mouse_y) && v != .OpenEditors {
+            s.command(.Auxiliary(.Empty))
+            s.side_visible = true
+            s.side = .Explorer
+            if v == .Outline { s.outline = true; s.sync_symbols() }
+            if v == .Timeline { s.timeline = true; s.repo.pending = .History }
+        }
+    } else if inside(l.auxiliary, s.mouse_x, s.mouse_y) {
+        s.command(.Auxiliary(if a == .ToggleOutline { .Outline } else { .Timeline }))
+    }
+}
+
+fn draw_view_drag(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.view_dragged() { return }
+    let view = match s.drag {
+        .ToggleOutline => AuxView.Outline
+        .ToggleTimeline => AuxView.Timeline
+        .Auxiliary(v) => v
+        _ => return
+    }
+    let target = if s.drag is .Auxiliary(_) { l.sidebar } else { l.auxiliary }
+    p.next()
+    let t = p.t
+    if view != .OpenEditors && inside(target, s.mouse_x, s.mouse_y) { p.box(target, t.focus, 7.0, t.link, 0.26) }
+    let at = rect(s.mouse_x + 6.0, s.mouse_y + 5.0, 120.0, 26.0)
+    p.box(at, t.popup, 4.0, t.key)
+    p.icon(rect(at.x + 3.0, at.y, 23.0, 26.0), view.icon(), t.link)
+    p.text(rect(at.x + 27.0, at.y, 90.0, 26.0), view.title(), t.text)
+}
+
+test "dragging an Explorer section into the secondary bar and back transfers its header and content" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.command(.ToggleAuxiliary)
+        let l = s.dimensions()
+        assert s.aux.view == .Empty && l.auxiliary.x == 984.0
+        let old = s.explorer_bottom(l)
+        s.pointer(.ToggleOutline, 92.0, old + 4.0, 1, ui.Mods {}, .Left)
+        handle(mut s, .Move { x: 1012.0, y: 190.0, action: .Separator })
+        handle(mut s, .Up)
+        assert s.aux.showing(.Outline) && s.explorer_bottom(l) == old + 28.0
+        s.pointer(.Auxiliary(.Outline), 1020.0, 49.0, 1, ui.Mods {}, .Left)
+        handle(mut s, .Move { x: 165.0, y: 255.0, action: .FocusRoot })
+        handle(mut s, .Up)
+        assert s.aux.showing(.Empty) && s.side == .Explorer && s.outline
+        s.command(.MaxAuxiliary)
+        assert s.dimensions().auxiliary.w > l.auxiliary.w
+        s.command(.MaxAuxiliary)
+        assert s.dimensions().auxiliary.w == l.auxiliary.w
+    }
+}

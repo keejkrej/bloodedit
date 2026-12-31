@@ -1,0 +1,35 @@
+Package {
+    name: "bloodedit"
+    src: "src"
+    entry: "bloodedit.main"
+    version: "0.1.0"
+    windows: Windows { icon: "assets/bloodedit.ico", product: "Bloodedit", description: "Bloodedit source code editor" }
+    ffi: Ffi {
+        symbols: ["blood_win_hwnd_for_host", "blood_win_set_titlebar", "bloodedit_win_*"]
+        windows: Link {
+            c_sources: ["win/shell.c"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["comctl32", "shell32", "ole32", "uuid", "user32"]
+        }
+    }
+    deps: [
+        Dep { name: "editor" }
+        Dep { name: "textmate" }
+        Dep { name: "inspector", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "walk", source: .Blood, allow_ffi: true, caps: [.Env, .Fs] }
+    ]
+}

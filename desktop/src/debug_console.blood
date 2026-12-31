@@ -1,0 +1,161 @@
+namespace bloodedit
+
+struct LogHit { row: u64, span: editor.Selection }
+
+struct LogView {
+    filter: str = ""
+    needle: str = ""
+    rows: Vec<u64> = []
+    hits: Vec<LogHit> = []
+    current: u64 = 0
+}
+
+fn debug_focus(mode: Mode) -> bool { mode == .DebugInput || mode == .DebugFilter || mode == .DebugFind }
+
+fn includes_output(line: str, positive: [str], negative: [str]) -> bool {
+    if negative.len == 0 && positive.len == 0 { return true }
+    let low = std.text.lower(line)
+    for pattern in negative { if low.contains(pattern) { return false } }
+    for pattern in positive { if low.contains(pattern) { return true } }
+    positive.len == 0
+}
+
+fn LogView.refresh(mut view_state: LogView, console: [str]) {
+    view_state.rows.clear()
+    view_state.hits.clear()
+    view_state.current = 0
+    if view_state.needle.is_empty() && view_state.filter.is_empty() { return }
+    let include: Vec<str> = []
+    let exclude: Vec<str> = []
+    for part in std.text.lower(view_state.filter).split(",") {
+        let term = part.trim()
+        if term.starts_with("!") && term.len() > 1 { exclude.push(term[1..].trim().clone()) }
+        else if !term.is_empty() { include.push(term.clone()) }
+    }
+    let query: Option<editor.Query> = if view_state.needle.is_empty() { .None } else { editor.Query.compile(view_state.needle, editor.FindOptions {}) }
+    for i in 0..console.len {
+        if !includes_output(console[i], include, exclude) { continue }
+        let row = view_state.rows.len()
+        view_state.rows.push(i)
+        if query is .Some(q) && view_state.hits.len() < 20000 {
+            for span in q.collect(console[i], 20000 - view_state.hits.len()) {
+                view_state.hits.push(LogHit { row, span })
+            }
+        }
+    }
+}
+
+fn DebugSession.visible_output(d: DebugSession) -> u64 {
+    if d.log_view.filter.is_empty() { d.console.len() } else { d.log_view.rows.len() }
+}
+
+fn DebugSession.show_hit(mut d: DebugSession, panel: f32) {
+    if d.log_view.current >= d.log_view.hits.len() { return }
+    let index = d.log_view.hits[d.log_view.current].row
+    let amount = std.f32.max(1.0, (panel - 58.0) / 20.0).to_u64()
+    let goal = std.num.max(amount, index + amount / 2 + 1)
+    d.console_top = d.visible_output().saturating_sub(goal)
+}
+
+fn DebugSession.seek_console(mut d: DebugSession, previous: bool, height: f32) {
+    let count = d.log_view.hits.len()
+    if count == 0 { return }
+    d.log_view.current = (d.log_view.current + (if previous { count - 1 } else { 1u64 })) % count
+    d.show_hit(height)
+}
+
+fn Workbench.debug_prompt(mut s: Workbench) {
+    let term = s.prompt.buffer.text()
+    if s.mode == .DebugFilter { s.debug.log_view.filter = move term } else { s.debug.log_view.needle = move term }
+    s.debug.log_view.refresh(s.debug.console)
+    s.debug.console_top = 0
+    if s.mode == .DebugFind { s.debug.show_hit(s.panel_h) }
+}
+
+fn debug_input_box(l: Layout, mode: Mode) -> ui.Rect {
+    let r = l.panel
+    if mode == .DebugFilter { return rect(r.x + r.w - 317.0, r.y + 5.0, 199.0, 23.0) }
+    if mode == .DebugFind {
+        let w = std.f32.clamp(r.w - 205.0, 80.0, 236.0)
+        return rect(r.x + r.w - w - 188.0, r.y + 37.0, w, 25.0)
+    }
+    rect(r.x + 24.0, r.y + r.h - 26.0, r.w - 30.0, 22.0)
+}
+
+fn draw_console_controls(s: Workbench, l: Layout, x: f32, mut p: Surface) {
+    let r = l.panel
+    let right = r.x + r.w
+    let t = p.t
+    let field = debug_input_box(l, .DebugFilter)
+    if field.x > x + 3.0 || s.mode == .DebugFilter {
+        let m = if s.mode == .DebugFilter { s.prompt.clone() } else { editor.Model.new(s.debug.log_view.filter) }
+        draw_field(mut p, field, m, "Filter (e.g. text, !exclude, \\esca...", "", s.mode == .DebugFilter, false, 0)
+        if s.mode != .DebugFilter { p.target(field, .DebugFilter) }
+    } else if right - 133.0 > x { p.button(rect(right - 133.0, r.y + 5.0, 22.0, 23.0), "filter", .DebugFilter) }
+    p.button(rect(right - 115.0, r.y + 5.0, 22.0, 23.0), "search", .DebugFind, 15.0)
+    p.button(rect(right - 89.0, r.y + 5.0, 22.0, 23.0), "clear-all", .ClearConsole)
+    p.box(rect(right - 58.0, r.y + 9.0, 1.0, 15.0), t.border)
+}
+
+fn draw_log_find(s: Workbench, l: Layout, mut p: Surface) {
+    let at = debug_input_box(l, .DebugFind)
+    p.next()
+    let box = rect(at.x - 6.0, at.y - 5.0, at.w + 182.0, 35.0)
+    shadow(mut p, box)
+    p.target(box, .Separator)
+    let log = s.debug.log_view
+    let n = log.hits.len()
+    let bad = n == 0 && !log.needle.is_empty()
+    draw_field(mut p, at, s.prompt, "Find", "", true, bad, 0)
+    let status = if bad { "No results" } else if n == 0 { "" } else { "${log.current + 1} of $n" }
+    p.text(rect(at.x + at.w + 7.0, at.y, 85.0, at.h), status, if bad { p.t.error } else { p.t.text }, 12.0)
+    p.button(rect(at.x + at.w + 94.0, at.y, 23.0, at.h), "arrow-up", .DebugFindPrevious)
+    p.button(rect(at.x + at.w + 119.0, at.y, 23.0, at.h), "arrow-down", .DebugFindNext)
+    p.button(rect(at.x + at.w + 145.0, at.y, 23.0, at.h), "close", .Dismiss)
+}
+
+fn draw_debug_console(s: Workbench, l: Layout, body: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let field = debug_input_box(l, .DebugInput)
+    let n = s.debug.visible_output()
+    let end = n - std.num.min(s.debug.console_top, n)
+    let count = std.num.min(end, (std.f32.max(1.0, body.h - 25.0) / 20.0).to_u64())
+    let log = s.debug.log_view
+    let start = end - count
+    let next: u64 = 0
+    if s.mode == .DebugFind { while next < log.hits.len() && log.hits[next].row < start { next += 1 } }
+    for i in 0..count {
+        let row = start + i
+        let index = if log.filter.is_empty() { row } else { log.rows[row] }
+        let line = s.debug.console[index]
+        let input = line.starts_with("> ")
+        let text = if input { line[2..].clone() } else { line.clone() }
+        let color = if index == 0 && s.debug.node() { if t.light { 0x855900u32 } else { 0xffc900u32 } }
+            else if input { t.text } else if line.contains("failed:") { t.error } else if line.starts_with("Process exited") { t.secondary }
+            else if line.contains(": ") { t.link } else { t.code }
+        let at = rect(body.x + 34.0, body.y + 20.0 * i.to_f32(), body.w - 48.0, 20.0)
+        if input { p.icon(rect(body.x + 5.0, at.y, 17.0, 20.0), "arrow-right", t.secondary, 11.0) }
+        if s.mode == .DebugFind {
+            while next < log.hits.len() && log.hits[next].row == row {
+                let hit = log.hits[next].span
+                let before = editor.display_width(line[..hit.lo()], 4).saturating_sub(if input { 2u64 } else { 0u64 })
+                let length = editor.display_width(line[hit.lo()..hit.hi()], 4)
+                let left = before.to_f32() * 7.6973
+                if left < at.w {
+                    p.box(rect(at.x + left, at.y + 1.0, std.f32.min(at.w - left, length.to_f32() * 7.6973), 18.0),
+                        if next == log.current { t.selection } else { t.word })
+                }
+                next += 1
+            }
+        }
+        p.text(at, text, color, 14.0, CODE)
+    }
+    p.box(rect(body.x, field.y, body.w, 1.0), t.border)
+    p.icon(rect(body.x + 4.0, field.y, 23.0, field.h), "chevron-right", t.secondary)
+    if s.mode == .DebugInput { draw_field(mut p, field, s.prompt, "", "", true, false, 0, 0.0, false, true) }
+    else { p.target(field, .DebugRepl) }
+    if !s.debug.active && s.debug.plan.is_none() && (s.mode != .DebugInput || s.prompt.buffer.len() == 0) {
+        p.text(rect(field.x + 7.0, field.y, field.w - 11.0, field.h), "Please start a debug session to evaluate expressions", mix_rgb(t.secondary, t.chrome, 141), 14.0, CODE)
+    }
+    if s.mode == .DebugFind { draw_log_find(s, l, mut p) }
+}

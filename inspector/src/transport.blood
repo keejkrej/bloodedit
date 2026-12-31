@@ -1,0 +1,108 @@
+namespace inspector
+
+// Only the first banner from our own --inspect-brk child can initiate a connection.
+// Never use a workspace-supplied host, discovery URL, port or HTTP redirect.
+struct Endpoint {
+    port: u16
+    target: str
+}
+
+fn endpoint(line: str) -> Option<Endpoint> {
+    let banner = "Debugger listening on ws://127.0.0.1:"
+    if !line.starts_with(banner) { return .None }
+    let rest = line[banner.len()..]
+    let slash = rest.find("/") ?? return .None
+    if slash < 1 || slash > 5 || rest.len() != slash + 37 { return .None }
+    for i in 0..slash { if !std.text.is_ascii_digit(rest.byte(i)) { return .None } }
+    let port = std.num.parse_u64(rest[..slash]) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    for i in 0..36u64 {
+        let c = rest.byte(slash + 1 + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return .None }
+        } else if !std.text.is_ascii_digit(c) && !(c >= 97 && c <= 102) && !(c >= 65 && c <= 70) { return .None }
+    }
+    .Some(Endpoint { port: port.to_u16(), target: rest[slash..].clone() })
+}
+
+fn mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4) ?? return .None
+    if raw.len() != 4 { return .None }
+    .Some([raw[0], raw[1], raw[2], raw[3]])
+}
+
+struct Link {
+    fd: std.os.Fd
+    ws: http.WsClient
+    ready: bool = false
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Link.open(address: Endpoint) -> Option<Link> needs { std.sys.Net, std.sys.Random } {
+    let host = "127.0.0.1:${address.port}"
+    let raw = std.sys.Random.bytes(16) ?? return .None
+    if raw.len() != 16 { return .None }
+    let nonce = [0u8; 16]
+    for i in 0..16u64 { nonce[i] = raw[i] }
+    let config = http.WsClientConfig { max_frame_bytes: 8388608, max_message_bytes: 8388608 }
+    let ws = http.WsClient.connect(host, address.target, nonce, [], .None, config) ?? return .None
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 150000000 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(address.port), timeout) ?? return .None
+    std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); return .None }
+    .Some(Link { fd: move fd, ws: move ws })
+}
+
+fn Link.close(move link: Link) needs { std.sys.Net } { std.sys.Net.close_quiet(move link.fd) }
+
+// Partial sends survive across ticks. Limit each pass so a streaming program
+// cannot occupy the workbench's event loop indefinitely.
+fn Link.flush(mut link: Link, mut send: Vec<str>) -> bool needs { std.sys.Net, std.sys.Random } {
+    for _ in 0..64u64 {
+        if link.tx.len() == 0 {
+            if !link.ws.has_tx() {
+                if link.ws.has_pending_reply() {
+                    let .Some(key) = mask() else { return false }
+                    if !link.ws.encode_next_reply(key) { return false }
+                } else if link.ready && !send.is_empty() {
+                    let .Some(key) = mask() else { return false }
+                    link.ws.send_text(send[0], key) ?? return false
+                    send.drop_front(1)
+                } else { return true }
+            }
+            link.tx.push_bytes(link.ws.tx_view())
+        }
+        match try std.sys.Net.send_from(link.fd, link.tx, 0) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                link.ws.consume_tx(n)
+                link.tx.consume(n)
+            }
+            .Err(e) => return e.kind == .WouldBlock
+        }
+    }
+    true
+}
+
+fn Link.receive(mut link: Link, mut events: Vec<Event>) -> bool needs { std.sys.Net } {
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..16u64 {
+        match try std.sys.Net.recv_upto(link.fd, mut bytes, 65536) {
+            .Err(e) => return e.kind == .WouldBlock
+            .Ok(0) => return false
+            .Ok(n) => {
+                let packets: Vec<http.WsEvent> = []
+                link.ws.receive(bytes.view_of(), mut packets) ?? return false
+                bytes.consume(n)
+                for event in move packets {
+                    match move event {
+                        .Opened { .. } => { link.ready = true; events.push(.Opened) }
+                        .Message(.Text(text)) => events.push(.Packet(move text))
+                        .Message(.Binary(_)) | .Closed(_) => return false
+                        .Ping(_) | .Pong(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    true
+}

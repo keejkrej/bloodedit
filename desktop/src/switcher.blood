@@ -1,0 +1,75 @@
+namespace bloodedit
+
+// Keep Ctrl+Tab independent of the visible tab order and of the recent file
+// history. Untitled buffers, virtual documents and a shared tab in a second
+// group participate without relying on a filename.
+fn Workbench.mark_used(mut s: Workbench) {
+    if !s.has_file() { return }
+    s.use_order += 1
+    if s.right { s.tabs[s.active].used_right = s.use_order }
+    else { s.tabs[s.active].used_left = s.use_order }
+}
+
+@derive(Copy)
+struct UsedEditor { index: u64, when_used: u64 }
+
+fn Workbench.switch_recent(mut s: Workbench, forward: bool) {
+    if !s.has_file() { return }
+    let order: Vec<UsedEditor> = []
+    for i in s.group_members(s.right) {
+        let tab = s.tabs[i]
+        let stamp = if s.right { tab.used_right } else { tab.used_left }
+        order.push(UsedEditor { index: i, when_used: if i == s.active { s.use_order + 1 } else { stamp } })
+    }
+    if order.len() < 2 { return }
+    order.sort_by(|x: UsedEditor, y: UsedEditor| -> Ordering {
+        if x.when_used == y.when_used { x.index.cmp(y.index) } else { y.when_used.cmp(x.when_used) }
+    })
+    s.cancel()
+    s.mode = .Switcher
+    s.console.focus = false
+    s.focus_tree = false
+    s.first = 0
+    s.selected = 0
+    for recent in order {
+        let tab = s.tabs[recent.index]
+        let detail = s.quick_folder(tab.path)
+        s.choices.push(Choice { title: tab.name.clone(), detail: move detail, action: .Tab(recent.index) })
+    }
+    s.step_choice(forward)
+}
+
+test "Ctrl+Tab switches on release, cycles by recency within a group, and cancels without losing place" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        for _ in 0..4u64 { s.new_file() }
+        s.activate(1)
+        s.activate(3)
+        s.command(.TabLeft)
+        assert s.active == 2
+        let ctrl = ui.Mods { cmd: true }
+        handle(mut s, .Key { key: .Tab, mods: ctrl })
+        assert s.mode == .Switcher && s.active == 2 && s.choices[s.selected].action == .Tab(1)
+        let view = render(s, s.dimensions())
+        assert view.hit(435.0, 40.0) == .Command(1)
+        handle(mut s, .ReleaseCtrl)
+        assert s.active == 1 && s.mode == .Normal
+        s.on_key(.Tab, ctrl)
+        s.on_key(.Tab, ctrl)
+        assert s.choices[s.selected].action == .Tab(3)
+        s.on_key(.Escape, ctrl)
+        handle(mut s, .ReleaseCtrl)
+        assert s.active == 1 && s.mode == .Normal
+        s.on_key(.Tab, ui.Mods { cmd: true, shift: true })
+        assert s.selected == 3 && s.choices[s.selected].action == .Tab(0)
+        s.on_key(.Tab, ctrl)
+        handle(mut s, .ReleaseCtrl)
+        assert s.active == 1
+        s.split_editor()
+        s.new_file()
+        s.on_key(.Tab, ctrl)
+        assert s.choices.len() == 2 && s.choices[s.selected].action == .Tab(1)
+        handle(mut s, .ReleaseCtrl)
+        assert s.active == 1 && s.right && s.tabs[1].views.shared
+    }
+}

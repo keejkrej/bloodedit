@@ -1,0 +1,234 @@
+namespace bloodedit
+
+fn Theme.diff_line(t: Theme, added: bool, active: bool = false) -> u32 {
+    let color = if active { if added { t.current_added_line } else { t.current_removed_line } }
+        else if added { t.added_line } else { t.removed_line }
+    if color != UNSET_RGB { return color }
+    let base = if active { t.current } else { t.editor }
+    if t.light { return mix_rgb(if added { 0x9bb955 } else { 0xff0000 }, base, 36) }
+    mix_rgb(if added { 0x347d39 } else { 0xc93c37 }, base, 38)
+}
+
+fn Theme.diff_text(t: Theme, added: bool, active: bool = false) -> u32 {
+    let color = if active { if added { t.current_added_text } else { t.current_removed_text } }
+        else if added { t.added_text } else { t.removed_text }
+    if color != UNSET_RGB { return color }
+    if t.light { return mix_rgb(if added { 0x587c0c } else { 0xad0707 }, t.diff_line(added, active), 38) }
+    mix_rgb(if added { 0x57ab5a } else { 0xf47067 }, t.diff_line(added, active), 77)
+}
+
+fn paint_hatching(area: ui.Rect, mut p: Surface) {
+    let x = area.x - area.h
+    let edge = area.x + area.w
+    let ink = mix_rgb(p.t.line_number, p.t.editor, 84)
+    while x < edge {
+        let start = std.f32.max(0.0, std.f32.round(area.x - x))
+        let stop = std.f32.min(area.h, edge - x)
+        let i = start
+        while i < stop {
+            p.box(rect(x + i, area.y + area.h - 1.0 - i, 1.4, 1.35), ink)
+            i += 1.0
+        }
+        x += 8.0
+    }
+}
+
+fn Comparison.center_offset(d: Comparison, l: Layout) -> f32 {
+    if !d.centered || d.top == 0 || d.selected >= d.changes.len() { return 0.0 }
+    let row = d.changes[d.selected]
+    if row < d.top || row - d.top != (l.rows - 1) / 2 { return 0.0 }
+    std.f32.round((l.content.h - l.line_h) * 0.5) - (row - d.top).to_f32() * l.line_h
+}
+
+fn Comparison.scrollbar(d: Comparison, l: Layout, left: bool) -> Scrollbar {
+    let track = diff_track(l, left)
+    let limit = d.rows.len().saturating_sub(1)
+    let total = track.h + limit.to_f32() * l.line_h
+    let size = std.f32.min(track.h, std.f32.max(22.0, track.h * track.h / std.f32.max(1.0, total)))
+    let scroll = d.top.to_f32() * l.line_h - d.center_offset(l)
+    let offset = (track.h - size) * scroll / std.f32.max(1.0, l.line_h * limit.to_f32())
+    Scrollbar { track, thumb: rect(track.x, track.y + offset, track.w, size), limit, horizontal: false }
+}
+
+fn comparison_layout(l: Layout, right: bool) -> Layout {
+    let half = l
+    let middle = std.f32.round((l.area.w - 30.0) * 0.5)
+    let x = l.area.x + 1.0 + if right { middle } else { 0.0 }
+    let width = if right { l.area.x + l.area.w - 31.0 - x } else { middle - 36.0 }
+    half.area = rect(x, l.area.y, width, l.area.h)
+    half.content = rect(x + 57.0, l.content.y, width - 57.0, l.content.h)
+    half.columns = std.num.max(1u64, (half.content.w / l.cell).to_u64())
+    half
+}
+
+fn comparison_mark(l: Layout, d: Comparison, which: bool, line: u64, text: str, y: f32, size: u64, mut p: Surface) -> Option<f32> {
+    let .Some(focus) = d.focus else { return .None }
+    if focus.right != which { return .None }
+    let b = if which { d.new } else { d.old }
+    let start = b.start(line)
+    let end = start + text.len()
+    let sel = focus.range
+    if sel.hi() < start || sel.lo() > end { return .None }
+    if !sel.empty() {
+        let from = std.num.max(start, sel.lo()) - start
+        let to = std.num.min(end, sel.hi()) - start
+        let col = editor.display_width(text[0..from], size)
+        let last = editor.display_width(text[0..to], size) + if sel.hi() > end { 1u64 } else { 0u64 }
+        let x = std.num.max(d.left, col)
+        let stop = std.num.min(last, d.left + l.columns)
+        if stop > x { p.box(rect(l.content.x + (x - d.left).to_f32() * l.cell, y, (stop - x).to_f32() * l.cell, l.line_h), p.t.selection, 1.0) }
+    }
+    if sel.caret < start || sel.caret > end { return .None }
+    let col = editor.display_width(text[0..sel.caret - start], size)
+    if col < d.left || col > d.left + l.columns { return .None }
+    .Some(l.content.x + (col - d.left).to_f32() * l.cell)
+}
+
+fn comparison_side(s: Workbench, tab: Tab, d: Comparison, l: Layout, added: bool, mut p: Surface) {
+    let t = p.t
+    let x = l.area.x
+    let marker = if added { "+" } else { "−" }
+    if d.code.is_empty() && tab.snapshot.is_none() {
+        let title = if added { d.after.clone() } else { d.before.clone() }
+        let accent = if added { if t.light { 0x228945u32 } else { 0x73c991u32 } } else { t.error }
+        let number = if added { d.added } else { d.removed }
+        p.file(x + 9.0, l.area.y + TABS, CRUMBS, d.lang)
+        p.text(rect(x + 29.0, l.area.y + TABS, l.area.w - 102.0, CRUMBS), title, t.secondary, 12.0)
+        p.text(rect(x + l.area.w - 68.0, l.area.y + TABS, 55.0, CRUMBS), "$marker$number", accent, 12.0, CODE, .Right)
+    }
+    let lexer = syntax.start(language(d.lang))
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let colors = ColorState.new(d.lang)
+    let start = d.top.saturating_sub(80)
+    let offset = d.center_offset(l)
+    let end = std.num.min(d.rows.len(), d.top + l.rows)
+    let width = std.f32.max(1.0, l.area.w - 57.0)
+    p.target(rect(x, l.content.y, l.area.w - 14.0, l.content.h), .DiffText(added))
+    for i in start..end {
+        let row = d.rows[i]
+        let line = if added { row.new } else { row.old }
+        let text = if line == 0 { "" } else if added { d.new.line(line) } else { d.old.line(line) }
+        if text.len() > 16384 { text = limited(text, 16384) }
+        spans.clear()
+        if line != 0 {
+            syntax.lex_line(mut lexer, text, mut spans)
+            color_runs(text, spans, t, mut colors, mut runs)
+        }
+        if i < d.top { continue }
+        let y = l.content.y + (i - d.top).to_f32() * l.line_h + offset
+        if y + l.line_h > l.content.y + l.content.h { break }
+        let band = rect(l.content.x, y, width, l.line_h)
+        let active = line > 0 && d.focus is .Some(pos) && pos.right == added && pos.range.empty() && line == d.current_line()
+        if row.changed {
+            if line == 0 {
+                paint_hatching(band, mut p)
+            } else {
+                let whole = row.old == 0 || row.new == 0
+                let base = if whole { t.diff_text(added, active) } else { t.diff_line(added, active) }
+                p.box(band, base)
+                p.text(rect(x + 44.0, y, 13.0, l.line_h), marker, t.secondary, l.font, l.face, .Center)
+                let other = if row.old == 0 || row.new == 0 { "" }
+                    else if added { d.old.line(row.old) } else { d.new.line(row.new) }
+                let (from, to) = changed_span(text, other)
+                let a = std.num.max(d.left, editor.display_width(text[0..from], tab.model.tab_size))
+                let b = std.num.min(d.left + l.columns, editor.display_width(text[0..to], tab.model.tab_size))
+                if !whole && b > a {
+                    let marker_x = l.content.x + (a - d.left).to_f32() * l.cell
+                    p.box(rect(marker_x, y, (b - a).to_f32() * l.cell, l.line_h), t.diff_text(added, active))
+                } else if !whole && !other.is_empty() && from == to && a <= d.left + l.columns {
+                    p.box(rect(l.content.x + (a - d.left).to_f32() * l.cell, y, 2.0, l.line_h), t.diff_text(added, active))
+                }
+            }
+        } else if active || (i == 0 && !added) && d.top == 0 { p.box(band, t.current) }
+        if line == 0 { continue }
+        p.text(rect(x + 5.0, y, 39.0, l.line_h), "$line", t.line_number, std.f32.min(l.font, 14.0), l.face, .Right)
+        let caret = comparison_mark(l, d, added, line, text, y, tab.model.tab_size, mut p)
+        let current = ViewRow { line, sub: 0, band: editor.Band { left: d.left, right: d.left + l.columns, final_row: true } }
+        paint_line(mut p, l, tab, text, runs, current, y, l.font, s.whitespace)
+        if caret is .Some(cx) && s.mode == .Normal && (!s.cursor_hidden || !s.editor_options.blink || s.render) {
+            p.box(rect(cx, y, 2.0, l.line_h), t.active)
+        }
+    }
+}
+
+fn comparison_crumb(s: Workbench, d: Comparison, l: Layout, mut p: Surface) {
+    let t = p.t
+    let x = l.area.x + 16.0
+    let y = l.area.y + TABS
+    let path = if d.path.is_empty() { d.lang.clone() } else { d.path.clone() }
+    let trail = crumbs(path, s.tree.root_for(path))
+    let visible = std.num.min(6u64, trail.len())
+    for i in 0..visible {
+        let part = base(trail[visible - i - 1])
+        if i + 1 == visible { p.file(x + 1.0, y, CRUMBS, part); x += 22.0 }
+        let w = crumb_width(part)
+        if x + w + 23.0 >= l.area.x + l.area.w { break }
+        p.text(rect(x, y, w + 3.0, CRUMBS), part, t.secondary, 13.0)
+        x += w
+        p.icon(rect(x, y, 16.0, CRUMBS), "chevron-right", t.secondary, 14.0)
+        x += 16.0
+    }
+    if x < l.area.x + l.area.w - 20.0 { p.icon(rect(x, y, 16.0, CRUMBS), "ellipsis", t.secondary, 13.0) }
+    if !d.path.is_empty() { p.target(rect(l.area.x, y, x + 17.0 - l.area.x, CRUMBS), .DiffPosition) }
+}
+
+fn diff_track(l: Layout, left: bool) -> ui.Rect {
+    let edge = l.area.x + l.area.w
+    if left {
+        let half = comparison_layout(l, false)
+        return rect(half.area.x + half.area.w - 14.0, l.content.y, 14.0, l.content.h)
+    }
+    rect(edge - 31.0, l.content.y, 30.0, l.content.h)
+}
+
+fn draw_comparison(s: Workbench, tab: Tab, d: Comparison, l: Layout, mut p: Surface) {
+    let t = p.t
+    let left = comparison_layout(l, false)
+    let right = comparison_layout(l, true)
+    let split = right.area.x - 1.0
+    if !d.code.is_empty() || tab.snapshot.is_some() { comparison_crumb(s, d, l, mut p) }
+    p.box(rect(split, l.content.y, 1.0, l.content.h), t.border)
+    comparison_side(s, tab, d, left, false, mut p)
+    comparison_side(s, tab, d, right, true, mut p)
+    if d.changes.is_empty() {
+        p.text(rect(l.area.x + 15.0, l.area.y + TABS, left.area.w - 20.0, CRUMBS), "No differences", t.secondary, 12.0, ui.FACE_REGULAR, .Right)
+    }
+    let limit = d.rows.len().saturating_sub(1)
+    let scale = l.content.h / std.f32.max(1.0, l.content.h / l.line_h + limit.to_f32())
+    for before in [true, false] {
+        let track = diff_track(l, before)
+        let bar = d.scrollbar(l, before)
+        p.box(track, t.chrome, 1.0, 0, 0.3)
+        let alpha = if before && d.fixed_base { 0.05f32 } else { 0.44f32 }
+        p.box(bar.thumb, t.secondary, 1.0, 0, alpha)
+        p.target(track, .DiffScroll)
+        if before { continue }
+        for i in 0..std.num.min(3000u64, d.changes.len()) {
+            let from = d.changes[i]
+            let stop = if i + 1 < d.changes.len() { d.changes[i + 1] } else { d.rows.len() }
+            let n = from
+            while n < stop && d.rows[n].changed { n += 1 }
+            let y = track.y + scale * from.to_f32()
+            let ht = std.f32.max(2.0, (n - from).to_f32() * scale)
+            if d.rows[from].old > 0 { p.box(rect(track.x, y, track.w * 0.5, ht), 0xfda49c, 0.0, 0, 0.36) }
+            if d.rows[from].new > 0 { p.box(rect(track.x + track.w * 0.5, y, track.w * 0.5, ht), 0xb9e7b0, 0.0, 0, 0.36) }
+        }
+    }
+    if !d.live || d.old.len() > SEARCH_BYTES || d.new.len() > SEARCH_BYTES { return }
+    for i in 0..d.changes.len() {
+        let row = d.changes[i]
+        if row >= d.top + l.rows { break }
+        if row < d.top { continue }
+        let y = l.content.y + (row - d.top).to_f32() * l.line_h + d.center_offset(l)
+        let cx = split - 28.0
+        let selected = d.selected == i || s.hover == .DiffRestore(i) || s.hover == .DiffStage(i)
+            || (s.mouse_y >= y && s.mouse_y < y + 38.0 && s.mouse_x >= left.content.x && s.mouse_x < right.content.x + right.content.w)
+        if selected {
+            let room = !d.fixed_base && y + 38.0 <= l.content.y + l.content.h
+            p.box(rect(cx, y, 20.0, if room { 38.0 } else { 19.0 }), t.hover, 4.0)
+            p.button(rect(cx, y, 20.0, 19.0), "arrow-right", .DiffRestore(i))
+            if room { p.button(rect(cx, y + 19.0, 20.0, 19.0), "add", .DiffStage(i)) }
+        }
+    }
+}

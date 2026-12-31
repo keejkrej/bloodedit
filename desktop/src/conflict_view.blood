@@ -1,0 +1,77 @@
+namespace bloodedit
+
+fn conflict_ink(t: Theme, part: editor.ConflictLine) -> Option<u32> {
+    let source = match part {
+        .Header | .Current => 0x40c8aeu32
+        .Incoming | .Footer => 0x40a6ffu32
+        .Base | .BaseHeader => t.secondary
+        _ => return .None
+    }
+    let header = part == .Header || part == .Footer || part == .BaseHeader
+    .Some(mix_rgb(source, t.editor, if header { 128 } else { 51 }))
+}
+
+fn Surface.lens_link(mut p: Surface, at: ui.Rect, label: str, action: Action, font: f32, enabled: bool = true) {
+    if at.w <= 2.0 { return }
+    let over = enabled && p.hover == action
+    let color = if over { p.t.link } else if enabled { p.t.secondary } else { p.t.line_number }
+    p.text(at, label, color, font)
+    if enabled { p.target(at, action) }
+    if over { p.box(rect(at.x, at.y + at.h - 1.0, at.w, 1.0), color) }
+}
+
+fn paint_conflict(s: Workbench, tab: Tab, row: ViewRow, text: str, l: Layout, y: f32, focused: bool, mut p: Surface) {
+    if !tab.has_conflicts() { return }
+    let n = tab.conflicts.at(row.line) ?? return
+    let c = tab.conflicts.conflicts[n]
+    let part = c.side(row.line)
+    let t = p.t
+    if l.merge_lens && row.lens > 0.0 && part == .Header {
+        let scale = row.lens / 16.0
+        let x = l.content.x
+        let edge = l.content.x + l.content.w
+        let widths = [125.0f32, 135.0, 115.0, 95.0]
+        let titles = ["Accept Current Change", "Accept Incoming Change", "Accept Both Changes", "Compare Changes"]
+        let actions = [ConflictCommand.Current, .Incoming, .Both, .Compare]
+        for j in 0..4u64 {
+            let width = widths[j] * scale
+            let at = rect(x, y - row.lens, std.f32.min(width + 2.0, edge - x), row.lens)
+            p.lens_link(at, titles[j], .ConflictLens(actions[j], n, !focused), 12.0 * scale)
+            x += width
+            if x + 7.0 > edge { break }
+            if j < 3 { p.text(rect(x, at.y, 8.0 * scale, at.h), "|", t.secondary, 12.0 * scale, ui.FACE_REGULAR, .Center) }
+            x += 8.0 * scale
+        }
+    }
+    if !s.document_options(tab).editor.merge_colors { return }
+    let ink = conflict_ink(t, part) ?? return
+    p.box(rect(l.content.x, y, l.content.w, l.line_h), ink)
+    if !row.band.final_row { return }
+    let description = match part {
+        .Header => "(Current Change)"
+        .Footer => "(Incoming Change)"
+        .BaseHeader => "(Common Ancestor)"
+        _ => return
+    }
+    let col = editor.display_width(text, tab.model.tab_size) + 1
+    if col < row.band.left { return }
+    let x = l.content.x + (col - row.band.left).to_f32() * l.cell
+    let w = l.content.x + l.content.w - x
+    if w >= 16.0 { p.text(rect(x, y, w, l.line_h), description, t.secondary, l.font, l.face) }
+}
+
+fn paint_conflict_ruler(tab: Tab, l: Layout, map: RowProjection, mut p: Surface) {
+    if !tab.has_conflicts() { return }
+    let size = l.content.h / (map.total(tab.model.buffer.lines()) + l.rows - 1).to_f32()
+    for c in tab.conflicts.conflicts {
+        let y = l.content.y + (map.row(c.first) - 1).to_f32() * size
+        let mid = l.content.y + (map.row(c.divider) - 1).to_f32() * size
+        let end = l.content.y + map.row(c.last).to_f32() * size
+        let x = l.area.x + l.area.w - 14.0
+        p.box(rect(x, y, 13.0, std.f32.max(mid - y, 2.0)), 0x40c8ae, 0.0, 0, 0.4)
+        p.box(rect(x, mid, 13.0, std.f32.max(end - mid, 2.0)), 0x40a6ff, 0.0, 0, 0.4)
+        for marker in [y, mid, end - size] {
+            p.box(rect(x + 5.0, marker, 8.0, std.f32.max(2.0, size)), p.t.error)
+        }
+    }
+}

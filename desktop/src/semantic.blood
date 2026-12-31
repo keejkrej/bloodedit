@@ -1,0 +1,154 @@
+namespace bloodedit
+
+// Background document coloring has independent IDs. Requests from F12,
+// hover, completion or a format-on-save transaction must not cancel it.
+const FIRST_SEMANTIC_REQUEST: u64 = 500000000
+
+@derive(Copy)
+struct SemanticSpan {
+    line: u64
+    lo: u64
+    hi: u64
+    kind: u64
+    modifiers: u64
+}
+
+struct SemanticJob {
+    path: str
+    version: u64
+    synced: u64
+    id: u64 = 0
+    ticks: u64 = 0
+    finished: bool = false
+    spans: Vec<SemanticSpan> = []
+}
+
+struct SemanticSession {
+    names: Vec<str> = []
+    mods: Vec<str> = []
+    jobs: Vec<SemanticJob> = []
+    next: u64 = FIRST_SEMANTIC_REQUEST
+}
+
+fn legend_entries(legend: std.json.Value, key: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    let .Some(list) = legend.get_view(key) else { return labels }
+    if !list.is_array() || list.len() > 1024 { return labels }
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { return [] }
+        let .Some(label) = entry.as_str() else { return [] }
+        if label.len() > 128 { return [] }
+        labels.push(move label)
+    }
+    move labels
+}
+
+fn SemanticSession.configure(mut service: SemanticSession, caps: std.json.Value) {
+    let .Some(provider) = caps.get_view("semanticTokensProvider") else { return }
+    let .Some(full) = provider.get_view("full") else { return }
+    if !full.is_object() && !(full.as_bool() ?? false) { return }
+    let .Some(legend) = provider.get_view("legend") else { return }
+    service.names = legend_entries(legend, "tokenTypes")
+    service.mods = legend_entries(legend, "tokenModifiers")
+}
+
+// A semantic token is five relative UTF-16 integers. Validate complete
+// single-line intervals before publishing any part of the server response.
+fn semantic_spans(buffer: editor.Buffer, types: u64, data: std.json.Value) -> Option<Vec<SemanticSpan>> {
+    if !data.is_array() || data.len() > 250000 || data.len() % 5 != 0 { return .None }
+    let spans: Vec<SemanticSpan> = []
+    let line: u64 = 1
+    let column: u64 = 1
+    let previous: u64 = 0
+    for i in 0..(data.len() / 5) {
+        let fields = [0u64, 0u64, 0u64, 0u64, 0u64]
+        for j in 0..5u64 {
+            let item = data.at_view(i * 5 + j) ?? return .None
+            let n = item.as_u64() ?? return .None
+            if n > 2147483647 { return .None }
+            fields[j] = n
+        }
+        if fields[2] == 0 || fields[3] >= types { return .None }
+        if fields[0] != 0 { line += fields[0]; column = 1; previous = 0 }
+        column += fields[1]
+        if line > buffer.lines() || column < previous { return .None }
+        let a = editor.Position { line, column }
+        let b = editor.Position { line, column: column + fields[2] }
+        let lo = buffer.offset(a)
+        let hi = buffer.offset(b)
+        if lo >= hi || buffer.position(lo) != a || buffer.position(hi) != b { return .None }
+        let start = buffer.start(line)
+        spans.push(SemanticSpan { line, lo: lo - start, hi: hi - start, kind: fields[3], modifiers: fields[4] })
+        previous = b.column
+    }
+    .Some(move spans)
+}
+
+fn LanguageClient.synced(c: LanguageClient, tab: Tab) -> u64 {
+    for doc in c.documents {
+        if doc.path == tab.path && doc.version == tab.model.version { return doc.sent }
+    }
+    0
+}
+
+fn Workbench.semantic_step(mut s: Workbench) {
+    if !s.ls.ready || s.ls.semantic.names.is_empty() { return }
+    let visible: Vec<u64> = []
+    if !s.welcome && s.has_file() {
+        if s.active_options().editor.semantic && s.ls.includes(s.tabs[s.active]) { visible.push(s.active) }
+        if s.split is .Some(i) && i < s.tabs.len() && s.active != i && s.document_options(s.tabs[i]).editor.semantic && s.ls.includes(s.tabs[i]) { visible.push(i) }
+    }
+    let count = s.ls.semantic.jobs.len()
+    for j in 0..count {
+        let k = count - j - 1
+        let job = s.ls.semantic.jobs[k]
+        let current = for i in visible {
+            if s.tabs[i].path == job.path && s.ls.synced(s.tabs[i]) == job.synced { break true }
+        } else { false }
+        if current { continue }
+        let stale = s.ls.semantic.jobs.try_remove(k) ?? continue
+        if stale.id != 0 && !stale.finished { s.ls.notify("\x24/cancelRequest", "{\"id\":${stale.id}}") }
+    }
+    for i in visible {
+        let tab = s.tabs[i]
+        let sent = s.ls.synced(tab)
+        if sent == 0 { continue }
+        let index = for k in 0..s.ls.semantic.jobs.len() {
+            if s.ls.semantic.jobs[k].synced == sent { break k }
+        } else { s.ls.semantic.jobs.len() }
+        if index == s.ls.semantic.jobs.len() {
+            s.ls.semantic.jobs.push(SemanticJob { path: tab.path.clone(), version: tab.model.version, synced: sent })
+        }
+        if s.ls.semantic.jobs[index].finished { continue }
+        s.ls.semantic.jobs[index].ticks += 1
+        let age = s.ls.semantic.jobs[index].ticks
+        if age == 4 {
+            let id = s.ls.semantic.next
+            s.ls.semantic.next = if id + 1 >= FIRST_HIGHLIGHT_REQUEST { FIRST_SEMANTIC_REQUEST } else { id + 1 }
+            let uri = std.json.encode(file_uri(tab.path))
+            s.ls.semantic.jobs[index].id = id
+            s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":$uri}}}")
+        } else if age > 600 {
+            let id = s.ls.semantic.jobs[index].id
+            s.ls.semantic.jobs[index].finished = true
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$id}")
+        }
+    }
+}
+
+fn Workbench.receive_semantic(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    for i in 0..s.ls.semantic.jobs.len() {
+        if s.ls.semantic.jobs[i].id != id || s.ls.semantic.jobs[i].finished { continue }
+        s.ls.semantic.jobs[i].finished = true
+        let .Some(result) = message.get_view("result") else { return false }
+        let .Some(data) = result.get_view("data") else { return false }
+        for tab in s.tabs {
+            if tab.path != s.ls.semantic.jobs[i].path || tab.model.version != s.ls.semantic.jobs[i].version ||
+                s.ls.synced(tab) != s.ls.semantic.jobs[i].synced { continue }
+            let spans = semantic_spans(tab.model.buffer, s.ls.semantic.names.len(), data) ?? return false
+            s.ls.semantic.jobs[i].spans = move spans
+            return true
+        }
+    }
+    false
+}

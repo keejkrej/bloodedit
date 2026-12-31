@@ -1,0 +1,98 @@
+namespace bloodedit
+
+// Explicit reading commands survive the initialize handshake. An ordinary
+// pointer hover never queues work during startup. The origin is checked
+// again before sending and after receiving a response.
+fn reading_action(a: Action) -> bool {
+    match a {
+        .GoDefinition | .PeekDefinition | .References | .PeekReferences | .GoType | .GoDeclaration | .GoImplementation | .ShowHover | .Symbols => true
+        _ => false
+    }
+}
+
+fn Workbench.local_read(mut s: Workbench, a: Action) needs { std.sys.Fs } {
+    match a {
+        .Symbols => if s.has_file() { s.pick(.Symbols) }
+        .GoDefinition | .PeekDefinition | .ShowHover => s.local_definition(a == .ShowHover, a == .PeekDefinition)
+        .References | .PeekReferences => s.word_references()
+        .GoType | .GoImplementation | .GoDeclaration => s.notice("Start a language server that supports this navigation command.")
+        _ => {}
+    }
+}
+
+fn Workbench.matches_read_origin(s: Workbench) -> bool {
+    if !s.has_file() || s.mode != .Normal { return false }
+    let tab = s.tabs[s.active]
+    s.ls.path == tab.path && s.ls.version == tab.model.version && s.ls.at == tab.model.caret()
+}
+
+fn Workbench.dispatch_language(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if reading_action(s.ls.pending) {
+        if !s.matches_read_origin() { s.ls.pending = .None; return true }
+        if !s.ls.ready { return false }
+        if !s.ls.supports(s.ls.pending) {
+            let action = std.mem.replace(mut s.ls.pending, .None)
+            s.local_read(action)
+            return true
+        }
+        if s.ls.retry_delay > 0 {
+            s.ls.retry_delay -= 1
+            if s.ls.retry_delay != 0 { return false }
+        }
+    }
+    if s.has_file() { s.ls.dispatch(s.tabs[s.active]) }
+    false
+}
+
+fn LanguageClient.indexing_reply(c: LanguageClient, msg: std.json.Value, attempts: u64) -> bool {
+    if msg.get_view("error") is .Some(error) {
+        let code = field(error, "code").encode()
+        // The server invalidated the request while rebuilding its index.
+        return (code == "-32801" || code == "-32802") && (attempts <= 2 || !c.work.is_empty())
+    }
+    if msg.get_view("result") is .Some(result) && !result.is_null() && (!result.is_array() || result.len() != 0) { return false }
+    // Some providers are ready to receive requests before they have a
+    // crate graph. Retry only while there is evidence of indexing.
+    !c.work.is_empty() || (c.language == "rust" && c.warmup < 70 && attempts < 6)
+}
+
+fn LanguageClient.defer_read(mut c: LanguageClient, action: Action, msg: std.json.Value) -> bool {
+    if !reading_action(action) || c.retries >= 64 || !c.indexing_reply(msg, c.retries) { return false }
+    c.retries += 1
+    c.retry_delay = std.num.min(10u64, c.retries * 2)
+    c.pending = action
+    c.ticks = 0
+    true
+}
+
+test "reading commands wait for initialization, retry indexing, and abandon a moved cursor" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-warm")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "first.rs")
+        std.sys.Fs.write(file, b"fn answer() -> u64 { 42 }\n")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 5 })
+        s.ls = LanguageClient { root: root.clone(), running: true, language: "rust" }
+        s.command(.GoDefinition)
+        assert s.ls.pending == .GoDefinition && !s.dispatch_language()
+        assert s.ls.current == .None && s.ls.transport.out.is_empty()
+        assert s.receive_language(std.json.Value.parse("{\"id\":1,\"result\":{\"capabilities\":{\"definitionProvider\":true}}}")?)
+        let _ = s.dispatch_language()
+        assert s.ls.current == .GoDefinition && s.ls.pending == .None
+        assert s.receive_language(std.json.Value.parse("{\"id\":2,\"result\":null}")?)
+        assert s.ls.pending == .GoDefinition && s.ls.retry_delay > 0
+        assert !s.dispatch_language() && s.ls.current == .None
+        assert !s.dispatch_language() && s.ls.current == .GoDefinition
+        assert s.receive_language(std.json.Value.parse("{\"id\":3,\"error\":{\"code\":-32801}}")?)
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 2 })
+        assert s.dispatch_language() && s.ls.pending == .None && s.ls.current == .None
+        s.ls.ready = false
+        s.command(.Symbols)
+        assert s.ls.pending == .Symbols
+        s.ls.ready = true
+        assert s.dispatch_language() && s.mode == .Symbols
+    }
+}

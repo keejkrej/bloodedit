@@ -1,0 +1,133 @@
+namespace bloodedit
+
+test "CodeLens requests are bounded to visible lines and detached from foreground requests" {
+    provide { std.sys.Host } {
+        let s = Workbench { welcome: false }
+        s.tabs.push(Tab { path: "/p/notes.ts", name: "notes.ts", model: editor.Model.new("abc\n".repeat(900)) })
+        s.create_group(0, false)
+        s.other.top = 800
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript", current: .ShowHover, seq: 44 }
+        s.ls.lenses.enabled = true
+        s.ls.lenses.resolve = true
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.lens_step() }
+        let id = s.tabs[0].lenses.request
+        assert id == FIRST_LENS_REQUEST
+        let body = ""
+        for line in [1u64, 800, 200, 201, 202, 203, 204, 205, 206] {
+            if !body.is_empty() { body.push(",") }
+            let pos = wire_position(editor.Position { line, column: 1 })
+            body.push("{\"range\":{\"start\":$pos,\"end\":$pos},\"data\":{\"user\":$line}}")
+        }
+        assert s.receive_language(std.json.Value.parse("{\"id\":$id,\"result\":[$body]}")?)
+        s.lens_step()
+        assert s.tabs[0].lenses.items.len() == 9
+        let first = s.tabs[0].lenses.items[0].request
+        let last = s.tabs[0].lenses.items[8].request
+        assert first > id && last > first && s.tabs[0].lenses.items[1].request == 0
+        let answer = """
+        {"id":$first,"result":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},
+            "command":{"command":"untrusted.action","title":"Run server action","arguments":["not a local command"]}}}
+        """
+        assert s.receive_language(std.json.Value.parse(answer)?)
+        assert s.tabs[0].lenses.items[0].label == "Run server action"
+        assert s.tabs[0].lenses.items[0].locations.is_empty() && s.ls.current == .ShowHover && s.ls.seq == 44
+        s.other.top = 200
+        s.lens_step()
+        assert s.tabs[0].lenses.items[8].request == 0
+        assert !s.receive_language(std.json.Value.parse("{\"id\":$last,\"result\":{}}")?)
+        let pending = 0u64
+        for lens in s.tabs[0].lenses.items { if lens.request != 0 { pending += 1 } }
+        assert pending == 4
+        let stale = s.tabs[0].lenses.items[1].request
+        let _ = s.tabs[0].model.insert("changed")
+        assert !s.tabs[0].has_code_lenses()
+        assert !s.receive_language(std.json.Value.parse("{\"id\":$stale,\"result\":{}}")?)
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.lens_step() }
+        assert s.tabs[0].lenses.request > stale
+        assert s.receive_language(std.json.Value.parse("{\"id\":82,\"method\":\"workspace/codeLens/refresh\"}")?)
+        assert s.tabs[0].lenses.sent == 0
+        s.editor_options.code_lens = false
+        for _ in 0..5u64 { s.lens_step() }
+        assert s.tabs[0].lenses.request == 0
+    }
+}
+
+test "CodeLens validates UTF-16 boundaries and paints non-executable labels above indented declarations" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { welcome: false, width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab { path: "/p/notes.ts", name: "notes.ts", model: editor.Model.new("🟢\n    n: number\n") })
+        let list = std.json.Value.parse("""
+            [
+                {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"command":{"title":"Bad surrogate"}},
+                {"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":5}},"command":{"title":"0 references","command":""}},
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"command":{"title":"bad\\nlabel","command":"invalid"}}
+            ]
+            """)?
+        let page = LensPage { version: s.tabs[0].model.version }
+        page.parse(s.tabs[0].model, list, false)
+        assert page.items.len() == 1 && page.items[0].line == 2 && page.items[0].locations.is_empty()
+        s.tabs[0].lenses = move page
+        let _ = s.measure_labels()
+        let l = s.dimensions()
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), l, false)
+        assert rows[0].lens == 0.0 && rows[1].lens == l.lens_h && rows[2].extra == l.lens_h
+        let at = s.hit_editor(l.content.x + 1.0, l.content.y + l.line_h + l.lens_h + 2.0)
+        assert s.tabs[0].model.buffer.line_at(at) == 2
+        let p = render(s, l)
+        assert p.hit(l.content.x + 37.0, l.content.y + l.line_h + 6.0) != .OpenCodeLens(0, false)
+        assert !s.tabs[0].model.dirty()
+    }
+}
+
+test "live TypeScript CodeLens opens references and implementations from the symbol line" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(cli) = std.sys.Env.var("BLOODEDIT_TEST_TS") else { std.r#test.skip("Set BLOODEDIT_TEST_TS to typescript-language-server/lib/cli.mjs"); return }
+        let node = std.sys.Env.var("BLOODEDIT_TEST_NODE") ?? "node"
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-code-lens")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "notes.ts")
+        let config = """
+            {"typescript":{"command":${std.json.encode(node)},"args":[${std.json.encode(cli)},"--stdio"],
+                "initializationOptions":{"tsserver":{"useSyntaxServer":"never"}}}}
+            """
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        let source = "export interface Note { name: string }\nclass Item implements Note { name = 'x'; }\nexport function render(item: Note) { return item.name }\n[1, 2].map((x) => x + 1)\n"
+        std.sys.Fs.write(file, std.bytes.of_str(source))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        s.editor_options.reference_lens = true
+        s.editor_options.all_functions = true
+        s.editor_options.implementation_lens = true
+        let server: Option<std.sys.PipeChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready && s.ls.lenses.enabled && s.ls.lenses.resolve && s.ls.lenses.typescript
+        for _ in 0..130u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            let done = s.tabs[0].lenses.complete
+            for lens in s.tabs[0].lenses.items { if !lens.payload.is_empty() { done = false; break } }
+            if done { break }
+        }
+        assert s.tabs[0].lenses.items.len() >= 3
+        assert !s.tabs[0].lenses.has_line(4)
+        assert s.tabs[0].lenses.items[0].label == "2 references"
+        assert s.tabs[0].lenses.items[1].label == "1 implementation"
+        let _ = s.measure_labels()
+        let l = s.dimensions()
+        let surface = render(s, l)
+        assert surface.hit(l.content.x + 6.0, l.content.y + 6.0) == .OpenCodeLens(0, false)
+        s.command(.OpenCodeLens(0, false))
+        assert s.mode == .References && s.choices.len() == 2
+        assert s.tabs[0].model.position().line == 1 && !s.tabs[0].model.dirty()
+        s.cancel()
+        s.command(.OpenCodeLens(1, false))
+        assert s.mode == .References && s.choices.len() == 1 && s.choices[0].pos.line == 2
+        s.cancel()
+        s.stop_language(mut server)
+        assert !s.tabs[0].has_code_lenses()
+    }
+}

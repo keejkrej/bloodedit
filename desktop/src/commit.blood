@@ -1,0 +1,235 @@
+namespace bloodedit
+
+fn Repository.staged(r: Repository) -> u64 {
+    // parse() groups index entries ahead of working tree entries.
+    let low: u64 = 0
+    let high = r.changes.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if r.changes[middle].staged { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn Repository.stage_group(mut r: Repository, exe: str, staged: bool) needs { std.sys.Process } {
+    let args: Vec<str> = ["add", "--"]
+    if staged {
+        let head = std.sys.Process.run(git_command(exe, r.root, ["rev-parse", "--verify", "HEAD"])) ?? return
+        if head.status == (std.sys.Exit.Code { code: 0 }) { args = ["restore", "--staged", "--"] }
+        else { args = ["rm", "--cached", "--"] }
+    }
+    let before = args.len()
+    let bytes: u64 = 0
+    for change in r.changes {
+        if change.staged != staged || change.code == "!" { continue }
+        args.push(change.rel.clone())
+        if !change.old.is_empty() { args.push(change.old.clone()) }
+        bytes += change.rel.len() + change.old.len() + 8
+    }
+    if before == args.len() { return }
+    if bytes > 24000 { r.error = "Too many paths to update at once. Stage files individually."; return }
+    if r.run(exe, args).is_some() { r.status(exe) }
+}
+
+// Record the actual staged object IDs and names. A status code alone would
+// not detect a file being staged again with different text during review.
+fn Repository.staged_state(mut r: Repository, exe: str) -> Option<str> needs { std.sys.Process } {
+    r.run(exe, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--no-abbrev", "-z", "--"])
+}
+
+fn Workbench.prepare_commit(mut s: Workbench, exe: str) needs { std.sys.Process } {
+    let text = s.repo.message.buffer.text()
+    if text.trim().is_empty() { s.mode = .CommitInput; s.notice("Enter a commit message first."); return }
+    if text.len() > 16000 || text.contains("\x00") { s.notice("Enter a shorter commit message without null characters."); return }
+    s.repo.status(exe)
+    if !s.repo.error.is_empty() { return }
+    if s.repo.unmerged > 0 { s.notice("Resolve and stage all merge conflicts before committing."); return }
+    if s.repo.staged() == 0 { s.notice("Stage the changes you want to commit first."); return }
+    let state = s.repo.staged_state(exe) ?? return
+    if state.is_empty() { s.notice("There are no staged changes."); return }
+    s.repo.review_state = move state
+    s.repo.review_branch = s.repo.branch.clone()
+    s.review_top = 0
+    s.mode = .ConfirmCommit
+}
+
+fn Workbench.commit_staged(mut s: Workbench, exe: str) needs { std.sys.Process } {
+    if s.mode != .ConfirmCommit || s.repo.review_state.is_empty() { return }
+    s.cancel()
+    let original = std.mem.replace(mut s.repo.review_state, "")
+    s.repo.status(exe)
+    if !s.repo.error.is_empty() { return }
+    let state = s.repo.staged_state(exe) ?? return
+    if s.repo.unmerged > 0 || original != state || s.repo.review_branch != s.repo.branch {
+        s.notice("The staged changes or branch changed. Review them again.")
+        return
+    }
+    let message = s.repo.message.buffer.text()
+    if message.trim().is_empty() { return }
+    // A user-confirmed commit honors the repository's hooks and signing
+    // policy. Keep the editor non-interactive and pass the message as argv.
+    let cmd = std.sys.command(exe)
+    cmd.cwd = s.repo.root.clone()
+    cmd.timeout_ns = 60000000000
+    cmd.args = ["--no-pager", "commit", "-m", message.clone()]
+    let result = std.sys.Process.run(cmd) ?? { s.notice("Could not start Git."); return }
+    if result.timed_out { s.notice("Git timed out. Check the commit history before retrying."); return }
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        let reason = result.stderr.trim().clone()
+        if !reason.is_empty() { s.output.push(reason.clone()) }
+        s.notice("Commit failed. See Output for Git’s message.")
+        return
+    }
+    s.repo.message = editor.Model.new("")
+    s.repo.status(exe)
+    let lines = result.stdout.split("\n")
+    let info = if lines.is_empty() || lines[0].is_empty() { "Committed staged changes." } else { lines[0].clone() }
+    s.notice(info)
+}
+
+fn commit_field(area: ui.Rect, m: editor.Model) -> ui.Rect {
+    let rows = std.num.min(5u64, m.buffer.lines())
+    rect(area.x + 13.0, area.y + 65.0, area.w - 27.0, 8.0 + rows.to_f32() * 18.0)
+}
+
+fn commit_top(m: editor.Model) -> u64 {
+    let caret = m.position().line
+    caret - std.num.min(caret - 1, 4u64)
+}
+
+fn Workbench.focus_commit(mut s: Workbench, x: f32, y: f32, clicks: u32) {
+    s.mode = .CommitInput
+    s.input = 0
+    s.focus_tree = false
+    s.console.focus = false
+    let l = s.dimensions()
+    let area = rect(l.sidebar.x + ACTIVITY, l.sidebar.y, l.sidebar.w - ACTIVITY, l.sidebar.h)
+    let box = commit_field(s.repo.source_area(area), s.repo.message)
+    let col = (std.f32.max(0.0, x - box.x - 7.0) / 7.15 + 0.5).to_u64()
+    let line = commit_top(s.repo.message) + (std.f32.max(0.0, y - box.y - 4.0) / 18.0).to_u64()
+    let offset = if line == s.repo.message.position().line { field_offset(s.repo.message, box.w) } else { 0u64 }
+    let at = s.repo.message.hit(std.num.min(line, s.repo.message.buffer.lines()), col + offset)
+    s.repo.message.select(editor.Selection.at(at))
+    if clicks > 1 { s.repo.message.select_word() }
+}
+
+fn draw_message(s: Workbench, area: ui.Rect, mut p: Surface) -> f32 {
+    let t = p.t
+    let focused = s.mode == .CommitInput
+    let m = s.repo.message
+    let box = commit_field(area, m)
+    p.box(box, t.chrome, 4.0, if focused { t.focus } else { t.key })
+    p.target(box, .CommitMessage)
+    let top = commit_top(m)
+    let pos = m.position()
+    let sel = m.primary()
+    if m.buffer.len() == 0 {
+        let suffix = if s.repo.branch.is_empty() { "" } else { " on \"${s.repo.branch}\"" }
+        p.text(rect(box.x + 7.0, box.y, box.w - 14.0, box.h), "Message (Ctrl+Enter to commit$suffix)", t.secondary)
+    }
+    for i in 0..5u64 {
+        let line = top + i
+        if line > m.buffer.lines() { break }
+        let row = rect(box.x + 7.0, box.y + 4.0 + i.to_f32() * 18.0, box.w - 14.0, 18.0)
+        let text = m.buffer.line(line)
+        let offset = if line == pos.line { field_offset(m, box.w) } else { 0u64 }
+        let first = editor.display_byte(text, offset, 4)
+        let start = m.buffer.start(line)
+        let end = m.buffer.end(line)
+        if focused && !sel.empty() && sel.hi() >= start && sel.lo() <= end {
+            let from = std.num.max(offset, m.visual(std.num.max(sel.lo(), start)))
+            let to = m.visual(std.num.min(sel.hi(), end))
+            if to > from {
+                let left = (from - offset).to_f32() * 7.15
+                p.box(rect(row.x + left, row.y, std.f32.min(row.w - left, (to - from).to_f32() * 7.15), 18.0), t.selection)
+            }
+        }
+        p.owned_text(row, text[first..].clone(), t.text, 13.0, CODE)
+        if focused && pos.line == line {
+            p.box(rect(row.x + (m.visual(m.caret()) - offset).to_f32() * 7.15, row.y, 1.0, 18.0), t.active)
+        }
+    }
+    box.y + box.h + 4.0
+}
+
+fn draw_commit_confirm(s: Workbench, l: Layout, mut p: Surface) {
+    p.next()
+    let t = p.t
+    let count = s.repo.staged()
+    let rows = std.num.min(count, review_rows(l.h))
+    let w = std.f32.min(620.0, l.w - 28.0)
+    let h = 183.0 + rows.to_f32() * 30.0
+    let r = rect((l.w - w) * 0.5, (l.h - h) * 0.5, w, h)
+    p.box(rect(0.0, 0.0, l.w, l.h), 0x000000, 0.0, 0, 0.46)
+    p.target(rect(0.0, 0.0, l.w, l.h), .Separator)
+    shadow(mut p, r)
+    let x = r.x + 19.0
+    p.icon(rect(x, r.y + 14.0, 19.0, 28.0), "git-commit", t.link, 18.0)
+    p.text(rect(x + 27.0, r.y + 14.0, w - 66.0, 28.0), "Commit to ${s.repo.review_branch}", t.active, 16.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, r.y + 44.0, w - 38.0, 23.0), s.repo.message.buffer.line(1), t.text, 13.0, CODE)
+    p.text(rect(x, r.y + 70.0, w - 38.0, 23.0), "$count staged files in ${s.repo.root}", t.secondary)
+    for j in 0..rows {
+        let i = s.review_top + j
+        if i >= count || i >= s.repo.changes.len() { break }
+        let change = s.repo.changes[i]
+        let y = r.y + 98.0 + j.to_f32() * 30.0
+        p.file(x, y, 29.0, change.rel)
+        p.text(rect(x + 24.0, y, w - 85.0, 29.0), change.rel, t.text)
+        p.text(rect(x + w - 59.0, y, 18.0, 29.0), change.code, t.secondary)
+        p.box(rect(x, y + 29.0, w - 38.0, 1.0), t.border)
+    }
+    let bottom = r.y + r.h
+    p.text(rect(x, bottom - 75.0, w - 38.0, 22.0), "Local Git hooks may run. This action does not push to a remote.", t.secondary, 12.0)
+    dialog_button(mut p, rect(r.x + w - 221.0, bottom - 44.0, 91.0, 29.0), "Cancel", .Cancel, false)
+    dialog_button(mut p, rect(r.x + w - 120.0, bottom - 44.0, 101.0, 29.0), "Commit", .CommitStaged, true)
+}
+
+test "local Git commit preserves its multiline message and rejects a replaced index after review" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        assert s.repo.staged() == 0
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Git is required for this integration test"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-commit")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let init = std.sys.Process.run(git_command(exe, root, ["init", "-q", "-b", "main"]))?
+        assert init.status == (std.sys.Exit.Code { code: 0 })
+        let config: Vec<str> = ["user.email", "user.name", "commit.gpgsign", "core.hooksPath", "core.fsmonitor"]
+        let values: Vec<str> = ["tests@example.invalid", "Bloodedit", "false", join(root, "no-hooks"), "false"]
+        for i in 0..config.len() {
+            let cmd = git_command(exe, root, ["config", "--local", config[i].clone(), values[i].clone()])
+            assert std.sys.Process.run(cmd)?.status == (std.sys.Exit.Code { code: 0 })
+        }
+        let path = join(root, "hello.md")
+        std.sys.Fs.write(path, std.bytes.of_str("first\n"))?
+        std.sys.Fs.write(join(root, "second file.txt"), std.bytes.of_str("second\n"))?
+        s.folder(root)
+        s.command(.Activity(.Source))
+        s.git()
+        assert s.repo.ready && s.repo.changes.len() == 2
+        s.command(.StageGroup(false))
+        s.git()
+        assert s.repo.staged() == 2
+        s.command(.CommitMessage)
+        s.on_text("Initial notes")
+        s.on_key(.Enter, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        s.on_text("Test Unicode 你好")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        s.git()
+        assert s.mode == .ConfirmCommit && !s.repo.review_state.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str("different\n"))?
+        let add = std.sys.Process.run(git_command(exe, root, ["add", "--", "hello.md"]))?
+        assert add.status == (std.sys.Exit.Code { code: 0 })
+        s.on_key(.Enter, ui.Mods {})
+        s.git()
+        assert s.message.contains("Review them again") && s.repo.staged() == 2
+        s.command(.PrepareCommit)
+        s.git()
+        assert s.mode == .ConfirmCommit
+        s.command(.CommitStaged)
+        s.git()
+        assert s.repo.message.buffer.len() == 0 && s.repo.changes.is_empty()
+        let log = std.sys.Process.run(git_command(exe, root, ["log", "-1", "--format=%B"]))?
+        assert editor.normalized(log.stdout).trim() == "Initial notes\n\nTest Unicode 你好"
+    }
+}

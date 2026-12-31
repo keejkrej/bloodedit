@@ -1,0 +1,133 @@
+namespace bloodedit
+
+// The Code OSS gotoError widget reserves three lines for its frame and
+// heading, and an extra gap before the related source locations.
+struct ProblemLine {
+    text: str
+    prefix: str = ""
+    detail: str = ""
+    related: u64 = 0
+}
+
+fn Issue.lines(issue: Issue) -> Vec<ProblemLine> {
+    let list: Vec<ProblemLine> = []
+    let message = issue.text.replace("\r\n", "\n").replace("\r", "\n")
+    for line in message.split("\n") { list.push(ProblemLine { text: line.clone() }) }
+    if list.is_empty() { list.push(ProblemLine { text: "" }) }
+    let final_line = list.len() - 1
+    list[final_line].detail = issue.detail()
+    for i in 0..issue.related.len() {
+        let link = issue.related[i]
+        let label = "${base(link.path)}(${link.pos.line}, ${link.pos.column}): "
+        list.push(ProblemLine { text: single_line(link.text), prefix: move label, related: i + 1 })
+    }
+    move list
+}
+
+fn ProblemLine.width(line: ProblemLine) -> u64 {
+    editor.display_width(line.prefix, 4) + editor.display_width(line.text, 4) + editor.display_width(line.detail, 4) + 1
+}
+
+priv fn paint_problem_part(mut p: Surface, l: Layout, mut area: ui.Rect, mut skip: u64,
+    value: str, ink: u32, gap: f32 = 0.0) -> ui.Rect {
+    let empty = rect(area.x, area.y, 0.0, area.h)
+    if value.is_empty() || area.w <= gap { return empty }
+    let cells = editor.display_width(value, 4)
+    if skip >= cells { skip -= cells; return empty }
+    let width = (cells - skip).to_f32() * l.cell
+    let at = rect(area.x + gap, area.y, std.f32.min(area.w - gap, width + 1.0), area.h)
+    let offset = editor.display_byte(value, skip, 4)
+    p.owned_text(at, value[offset..].clone(), ink, l.font, l.face)
+    area.x += gap + width
+    area.w -= gap + width
+    skip = 0
+    at
+}
+
+fn ProblemLine.paint(line: ProblemLine, mut p: Surface, l: Layout, area: ui.Rect, left: u64, tab: u64, n: u64) {
+    let skip = left
+    let rest = area
+    let t = p.t
+    let link = paint_problem_part(mut p, l, mut rest, mut skip, line.prefix, t.link)
+    if line.related > 0 && link.w > 0.0 {
+        let action = Action.RelatedProblem(tab, n, line.related - 1)
+        p.target(link, action)
+        if p.hover == action { p.box(rect(link.x, link.y + link.h - 2.0, link.w, 1.0), t.link) }
+    }
+    let _ = paint_problem_part(mut p, l, mut rest, mut skip, line.text, t.code)
+    let _ = paint_problem_part(mut p, l, mut rest, mut skip, line.detail, mix_rgb(t.code, t.editor, 152), 6.0)
+}
+
+fn Workbench.scroll_marker(mut s: Workbench, l: Layout, dx: f32, dy: f32) {
+    if !s.marker_visible() { return }
+    let r = s.location_zone(l).box
+    let lines = s.tabs[s.active].issues[s.marker.local].lines()
+    let widest = 0u64
+    for line in lines { widest = std.num.max(widest, line.width()) }
+    let total = std.f32.max(1.0, (r.h - 35.0) / l.line_h).to_u64()
+    let cols = std.f32.max(1.0, (r.w - 34.0) / l.cell).to_u64()
+    if dy != 0.0 { s.marker.top = shift_index(s.marker.top, dy / l.line_h, lines.len().saturating_sub(total.saturating_sub(1))) }
+    if dx != 0.0 { s.marker.left = shift_index(s.marker.left, dx / l.cell, widest.saturating_sub(cols)) }
+}
+
+fn draw_marker(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.marker_visible() { return }
+    let zone = s.location_zone(l)
+    let r = zone.box
+    let m = s.marker
+    let tab = s.tabs[m.tab]
+    let item = tab.issues[m.local]
+    let t = p.t
+    let accent = item.ink(t)
+    let hh = zone.header
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    let title = mix_rgb(if item.info || item.warning { accent } else { 0xf14c4cu32 }, t.editor, 22)
+    let anchor = cursor_popup(s, l, m.anchor, 1.0, 1.0, false).x + 2.0
+    p.next()
+    p.target(rect(r.x, r.y - zone.arrow, r.w, zone.space), .ProblemBody)
+    p.box(rect(r.x, r.y - zone.arrow, r.w, zone.arrow), 0x000000, 0.0, 0, 0.06)
+    p.box(rect(r.x, bottom, r.w, 7.0), 0, 0.0, 0, 0.08)
+    for k in 0..zone.arrow.to_u64() {
+        let radius = k.to_f32()
+        p.box(rect(anchor - radius, r.y - zone.arrow + radius, 2.0 * radius + 1.0, 1.0), accent)
+    }
+    p.box(r, t.editor)
+    p.box(rect(r.x, r.y, r.w, hh), title)
+    p.box(rect(r.x, r.y, r.w, 1.0), accent)
+    p.box(rect(r.x, r.y + hh - 1.0, r.w, 1.0), accent)
+    p.box(rect(r.x, bottom - 1.0, r.w, 1.0), accent)
+    let x = r.x + 20.0
+    p.icon(rect(x, r.y, 16.0, hh), item.icon(), accent)
+    let title_width = std.f32.min(r.w * 0.42, if tab.label_width > 0.0 { tab.label_width } else { editor.display_width(tab.name, 4).to_f32() * 6.4 })
+    p.text(rect(x + 20.0, r.y, title_width + 3.0, hh), tab.name, t.text)
+    let label = if m.count == 1 { "1 of 1 problem" } else { "${m.ordinal} of ${m.count} problems" }
+    p.text(rect(x + 26.0 + title_width, r.y, r.w - title_width - 119.0, hh), label, t.secondary, 11.7)
+    p.button(rect(right - 68.0, r.y + 1.0, 22.0, hh - 2.0), "arrow-down", if m.only { .NextInEditor } else { .NextProblem })
+    p.button(rect(right - 46.0, r.y + 1.0, 22.0, hh - 2.0), "arrow-up", if m.only { .PreviousInEditor } else { .PreviousProblem })
+    p.button(rect(right - 24.0, r.y + 1.0, 22.0, hh - 2.0), "close", .Dismiss)
+    let lines = item.lines()
+    let widest = 0u64
+    let y = r.y + hh + 8.0
+    let shown = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i]
+        widest = std.num.max(widest, line.width())
+        if i < m.top { continue }
+        if line.related == 1 && i != m.top { y += (l.line_h * 0.66).to_u64().to_f32() }
+        if y + l.line_h > bottom { continue }
+        line.paint(mut p, l, rect(x, y, r.w - 32.0, l.line_h), m.left, m.tab, m.local)
+        shown += 1
+        y += l.line_h
+    }
+    let h = bottom - r.y - hh - 6.0
+    if shown < lines.len() && h > 5.0 {
+        let scale = h / lines.len().to_f32()
+        p.box(rect(right - 6.0, r.y + hh + scale * m.top.to_f32(), 6.0, scale * shown.to_f32()), t.secondary, 3.0, 0, 0.55)
+    }
+    let w = std.f32.max(1.0, r.w - 32.0)
+    if widest.to_f32() * l.cell > w {
+        let step = (r.w - 6.0) / widest.to_f32()
+        p.box(rect(r.x + m.left.to_f32() * step, bottom - 7.0, step * w / l.cell, 6.0), t.secondary, 3.0, 0, 0.55)
+    }
+}

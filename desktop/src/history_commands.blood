@@ -1,0 +1,206 @@
+namespace bloodedit
+
+fn Workbench.entry_context(mut s: Workbench, index: u64) -> bool {
+    if index >= s.versions.list.items.len() { return false }
+    let entry = s.versions.list.items[index].clone()
+    s.versions.selected = entry.id
+    s.versions.target = .Some(VersionTarget { file: s.versions.list.path.clone(), entry: move entry })
+    true
+}
+
+fn Workbench.history_menu(s: Workbench, index: u64) -> Vec<Choice> {
+    if index == 32 { return [item("Local History", .TimelineSaved), item("Git History", .TimelineGit)] }
+    if index == 33 { return [
+        item("Local History: Create Entry...", .HistoryAction(.Create)),
+        item("Local History: Find Entry to Restore...", .HistoryAction(.RestorePicker))
+    ] }
+    let result: Vec<Choice> = [
+        item("Compare with File", .HistoryAction(.Compare)), item("Compare with Previous", .HistoryAction(.Previous)),
+        item("Select for Compare", .HistoryAction(.Select))
+    ]
+    if s.versions.compare.is_some() {
+        result.push(item("Compare with Selected", .HistoryAction(.Selected)))
+    }
+    result.push(item("Show Contents", .HistoryAction(.Show)))
+    result.push(item("Restore Contents", .HistoryAction(.Restore)))
+    result.push(item("Reveal in File Explorer", .HistoryAction(.Reveal)))
+    result.push(item("Rename", .HistoryAction(.Rename)))
+    result.push(item("Delete", .HistoryAction(.Delete)))
+    move result
+}
+
+fn Workbench.browse_history(mut s: Workbench) needs { std.sys.Fs } {
+    if s.home.is_empty() || s.render { s.notice("Use a profile to browse local history."); return }
+    let root = history_root(s.home)
+    let choices: Vec<Choice> = []
+    if workspace_dir(root, s.home) && (try std.sys.Fs.list(root)).ok() is .Some(dirs) {
+        for dir in dirs {
+            if dir.kind != .Dir || !dir.name.starts_with("file-") { continue }
+            let folder = join(root, dir.name)
+            if !history_dir(s.home, folder, false) { continue }
+            let .Some(list) = read_versions(folder) else { continue }
+            if list.items.is_empty() { continue }
+            let rel = s.tree.relative(list.path)
+            let detail = parent(rel)
+            choices.push(Choice {
+                title: base(list.path), detail: if detail == "." { "" } else { detail.clone() }
+                path: list.path.clone(), ordinal: list.items[0].at.to_u64()
+            })
+            if choices.len() >= 4096 { break }
+        }
+    }
+    choices.sort_by(|a: Choice, b: Choice| -> Ordering {
+        if a.ordinal == b.ordinal { a.path.cmp(b.path) } else { b.ordinal.cmp(a.ordinal) }
+    })
+    for i in 0..choices.len() { choices[i].action = .HistoryFile(i) }
+    s.versions.picker = move choices
+    s.pick(.HistoryFiles)
+}
+
+fn Workbench.history_file(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.versions.picker.len() { return }
+    let path = s.versions.picker[index].path.clone()
+    let list = versions_for(s.home, path)
+    let entries: Vec<Choice> = []
+    for v in list.items { entries.push(Choice { title: v.label.clone(), detail: v.date.clone(), action: .HistoryPick(v.id) }) }
+    s.versions.picker = move entries
+    s.versions.destination = move path
+    s.pick(.HistoryEntries)
+}
+
+fn Workbench.history_pick(mut s: Workbench, id: u64) needs { std.sys.Fs } {
+    let path = s.versions.destination.clone()
+    let list = versions_for(s.home, path)
+    let .Some(index) = list.find_id(id) else { s.notice("The selected entry is no longer available."); return }
+    let target = VersionTarget { file: path.clone(), entry: list.items[index].clone() }
+    s.versions.selected = target.entry.id
+    s.open_history(target, .Compare)
+}
+
+fn Workbench.name_version(mut s: Workbench) needs { std.sys.Fs } {
+    let name = s.prompt.buffer.text().trim().clone()
+    if !history_title(name) { s.notice("Enter a single line of up to 256 bytes."); return }
+    let target = s.versions.target.clone()
+    let path = s.versions.destination.clone()
+    s.cancel()
+    let ok = if target is .Some(v) { edit_version(s.home, v.file, v.entry, .Some(name.clone())) }
+        else if s.peek_tab(path) is .Some(i) { s.keep_version(i, name, false) } else { false }
+    if !ok { s.notice("The history entry could not be saved. Check the file size, exclusions and history folder."); return }
+    if s.timeline || s.aux.showing(.Timeline) { s.repo.pending = .History }
+    s.status = "Saved local history entry '$name'."
+}
+
+fn Workbench.history_action(mut s: Workbench, op: HistoryCommand) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.render { return }
+    if op == .Settings { s.settings_section = 0; s.pick(.Settings, "local history"); return }
+    if op == .RestorePicker { s.browse_history(); return }
+    if op == .Create {
+        if !s.has_file() || !s.tracks_file(s.active) || !s.tabs[s.active].editable_source() {
+            s.notice("Open a text file with a path and an active profile to create local history.")
+            return
+        }
+        s.versions.destination = s.tabs[s.active].path.clone()
+        s.versions.target = .None
+        s.pick(.NameVersion)
+        return
+    }
+    if op == .FromEditor {
+        if !s.has_file() { return }
+        s.versions.target = s.tabs[s.active].snapshot.clone()
+    }
+    let .Some(v) = s.versions.target.clone() else { return }
+    match op {
+        .Select => {
+            s.versions.compare = .Some(v.clone())
+            s.status = "Selected '${v.entry.label}' for comparison."
+        }
+        .Rename => s.pick(.NameVersion, v.entry.label)
+        .Delete | .Restore | .FromEditor => { s.versions.deleting = op == .Delete; s.mode = .ConfirmVersion }
+        .Reveal => {
+            let folder = history_folder(s.home, v.file)
+            let file = history_blob(folder, v.entry.id)
+            if !history_dir(s.home, folder, false) { s.notice("The local history folder is unavailable."); return }
+            ui.desktop.reveal_file(file) ?? s.notice("Cannot reveal this entry.")
+        }
+        .Previous | .Compare | .Selected | .Show => s.open_history(v, op)
+        .Create | .RestorePicker | .Settings => {}
+    }
+}
+
+fn VersionTarget.caption(v: VersionTarget) -> str {
+    let when = if v.entry.date.is_empty() { "" } else { " • ${v.entry.date}" }
+    "${base(v.file)} (${v.entry.label}$when)"
+}
+
+fn Workbench.version_document(mut s: Workbench, v: VersionTarget, text: str) needs { std.sys.Fs } {
+    s.document(v.caption(), text, base(v.file))
+    if !s.has_file() || !s.tabs[s.active].readonly { return }
+    s.tabs[s.active].history_source = v.file.clone()
+    s.tabs[s.active].snapshot = .Some(v.clone())
+    s.tree.reveal(v.file)
+}
+
+fn Workbench.open_history(mut s: Workbench, v: VersionTarget, op: HistoryCommand) needs { std.sys.Fs } {
+    let .Some(m) = v.entry.read(s.home, v.file) else { s.notice("Unable to read this history entry."); return }
+    let text = m.buffer.text()
+    let title = v.caption()
+    let lang = base(v.file)
+    if op == .Show { s.version_document(v, text); return }
+    if op == .Previous || op == .Selected {
+        let compare = s.versions.compare.clone()
+        if op == .Previous {
+            let list = versions_for(s.home, v.file)
+            let .Some(i) = list.find_id(v.entry.id) else { s.notice("The selected entry no longer exists."); return }
+            if i + 1 >= list.items.len() { s.version_document(v, text); return }
+            compare = .Some(VersionTarget { file: v.file.clone(), entry: list.items[i + 1].clone() })
+        }
+        let .Some(old) = compare else { return }
+        let .Some(other) = old.entry.read(s.home, old.file) else { s.notice("The comparison entry no longer exists."); return }
+        s.compare("${old.caption()} ↔ $title", other.buffer.text(), text, old.caption(), title, v.file, lang)
+    } else {
+        let current = if s.peek_tab(v.file) is .Some(i) { s.tabs[i].model.buffer.text() }
+            else if (try Tab.load(v.file)).ok() is .Some(tab) { tab.model.buffer.text() }
+            else { s.version_document(v, text); return }
+        let caption = "$title ↔ $lang"
+        s.compare(caption, text, current, title, lang, v.file, lang)
+        if !s.link_file_diff(caption, v.file) { return }
+    }
+    if s.in_diff() && s.tabs[s.active].name.contains(title) {
+        s.tabs[s.active].snapshot = .Some(v.clone())
+        s.tree.reveal(v.file)
+        s.versions.selected = v.entry.id
+    }
+}
+
+fn Workbench.confirm_history(mut s: Workbench) needs { std.sys.Fs } {
+    if s.mode != .ConfirmVersion || s.render { return }
+    let deleting = s.versions.deleting
+    let choice = s.versions.target.clone()
+    s.cancel()
+    let .Some(v) = choice else { return }
+    if deleting {
+        if !edit_version(s.home, v.file, v.entry, .None) { s.notice("The selected entry changed or could not be deleted."); return }
+        if s.timeline || s.aux.showing(.Timeline) { s.repo.pending = .History }
+        return
+    }
+    // Never use a path from the history index for a direct disk write.
+    // Reopen the live file, then apply a single undoable change in memory.
+    let .Some(incoming) = v.entry.read(s.home, v.file) else { s.notice("This history entry is no longer available."); return }
+    let path = v.file
+    if !same_path(path, absolute(path)) || !workspace_dir(parent(path), parent(path)) || !valid_name(base(path)) {
+        s.notice("The original folder is missing or the path now points elsewhere.")
+        return
+    }
+    if s.peek_tab(path) is .Some(open) && (s.tabs[open].model.dirty() || s.tabs[open].saving.is_some()) {
+        s.notice("Save or discard the current edits before restoring a history entry.")
+        return
+    }
+    if !s.open_file(path, false, true) { return }
+    let i = s.active
+    if !s.tabs[i].editable_source() { s.notice("Open the source editor to restore this version."); return }
+    let missing = !s.tabs[i].existed
+    if !s.tabs[i].model.restore_contents(incoming, missing) { s.status = "This version already matches the file."; return }
+    s.tabs[i].restored_version = true
+    s.changed()
+    s.status = "Restored '${v.entry.label}' in the editor. Save to write the file, or undo to revert."
+}

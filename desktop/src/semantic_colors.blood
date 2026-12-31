@@ -1,0 +1,93 @@
+namespace bloodedit
+
+fn SemanticSession.has(s: SemanticSession, flags: u64, name: str) -> bool {
+    for j in 0..std.num.min(s.mods.len(), 31u64) {
+        if (flags & (1u64 << j)) != 0 && s.mods[j] == name { return true }
+    }
+    false
+}
+
+fn SemanticSession.ink(s: SemanticSession, mark: SemanticSpan, t: Theme, original: u32) -> u32 {
+    if mark.kind >= s.names.len() { return original }
+    let kind = s.names[mark.kind]
+    match kind {
+        "type" | "namespace" | "class" | "enum" | "struct" | "interface" | "typeParameter" =>
+            if t.tokens.plain == UNSET_RGB { if t.light { 0x267f99 } else { 0x4ec9b0 } } else { tone(t, .Type) }
+        "method" | "function" | "member" | "macro" | "decorator" => tone(t, .Function)
+        "enumMember" => tone(t, .Constant)
+        "parameter" => tone(t, .Parameter)
+        "variable" | "property" => if s.has(mark.modifiers, "readonly") { tone(t, .Constant) } else { tone(t, .Plain) }
+        "comment" => tone(t, .Comment)
+        "string" | "regexp" => tone(t, .StringLit)
+        "number" => tone(t, .Number)
+        "operator" => tone(t, .Operator)
+        _ => original
+    }
+}
+
+fn first_semantic(spans: [SemanticSpan], line: u64) -> u64 {
+    let a: u64 = 0
+    let b = spans.len
+    while a < b {
+        let middle = a + (b - a) / 2
+        if spans[middle].line < line { a = middle + 1 } else { b = middle }
+    }
+    a
+}
+
+// Preserve the grammar colors between semantic spans and all original
+// byte ranges. This also handles a range contained inside a single run.
+fn SemanticSession.overlay(service: SemanticSession, tab: Tab, line: u64, t: Theme, mut runs: Vec<InkSpan>) {
+    if service.jobs.is_empty() || runs.is_empty() { return }
+    for job in service.jobs {
+        if !job.finished || job.version != tab.model.version || job.path != tab.path { continue }
+        let cursor = first_semantic(job.spans, line)
+        let count = job.spans.len()
+        if cursor == count || job.spans[cursor].line != line { return }
+        let output: Vec<InkSpan> = []
+        for run in runs {
+            let at = run.lo
+            while at < run.hi && cursor < count && job.spans[cursor].line == line {
+                let mark = job.spans[cursor]
+                if mark.hi <= at { cursor += 1; continue }
+                if mark.lo >= run.hi { break }
+                if at < mark.lo {
+                    let before = run
+                    before.lo = at
+                    before.hi = mark.lo
+                    output.push(before)
+                    at = mark.lo
+                }
+                let span = run
+                span.lo = at
+                span.hi = std.num.min(run.hi, mark.hi)
+                span.ink = service.ink(mark, t, span.ink)
+                if service.has(mark.modifiers, "deprecated") { span.strike = true }
+                output.push(span)
+                at = span.hi
+            }
+            if at < run.hi {
+                let after = run
+                after.lo = at
+                output.push(after)
+            }
+        }
+        runs = move output
+        return
+    }
+}
+
+// The other editor group can display a different language from the active
+// editor. Job paths and revisions identify the correct server's overlay.
+fn Workbench.overlay_semantic(s: Workbench, tab: Tab, line: u64, t: Theme, mut runs: Vec<InkSpan>) {
+    s.ls.semantic.overlay(tab, line, t, mut runs)
+    if s.services.parked.is_empty() || tab.path.is_empty() { return }
+    for server in s.services.parked {
+        for job in server.semantic.jobs {
+            if job.path == tab.path && job.version == tab.model.version {
+                server.semantic.overlay(tab, line, t, mut runs)
+                return
+            }
+        }
+    }
+}

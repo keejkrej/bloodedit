@@ -1,0 +1,75 @@
+namespace bloodedit
+
+struct IssueLink {
+    path: str
+    pos: editor.Position
+    text: str
+}
+
+fn Issue.load_details(mut item: Issue, wire: std.json.Value) {
+    item.source = limited(string_field(wire, "source"), 64)
+    if item.source == "typescript" { item.source = "ts" }
+    item.code = limited(string_field(wire, "code"), 64)
+    if item.code.is_empty() && number_field(wire, "code") is .Some(code) { item.code = "$code" }
+    let links = field(wire, "relatedInformation")
+    if !links.is_array() { return }
+    for i in 0..std.num.min(links.len(), 32u64) {
+        let .Some(link) = links.at_view(i) else { continue }
+        let location = field(link, "location")
+        let path = uri_file(string_field(location, "uri")) ?? continue
+        if path.is_empty() || path.len() > 4096 || path.contains("\x00") { continue }
+        let range = field(location, "range")
+        let pos = parse_wire_position(field(range, "start")) ?? continue
+        let text = limited(string_field(link, "message"), 512)
+        item.related.push(IssueLink { path: move path, pos, text: move text })
+    }
+}
+
+fn Issue.detail(item: Issue) -> str {
+    if item.code.is_empty() { return item.source.clone() }
+    if item.source.is_empty() { return item.code.clone() }
+    "${item.source}(${item.code})"
+}
+
+fn Issue.includes(item: Issue, pos: editor.Position) -> bool {
+    if pos.before(item.pos) { return false }
+    if item.pos.before(item.end) { return !item.end.before(pos) }
+    pos.line == item.pos.line && pos.column <= item.pos.column + 1
+}
+
+fn Issue.ink(item: Issue, t: Theme) -> u32 {
+    if item.info { return t.marker_info }
+    if item.warning { return t.marker_warning }
+    t.marker_error
+}
+
+fn Issue.icon(item: Issue) -> str {
+    if item.info { "info" } else if item.warning { "warning" } else { "error" }
+}
+
+fn Issue.rank(item: Issue) -> u64 { if item.info { 3u64 } else if item.warning { 2u64 } else { 1u64 } }
+
+fn Workbench.toggle_related(mut s: Workbench, tab: u64, index: u64) {
+    if tab >= s.tabs.len() || index >= s.tabs[tab].issues.len() { return }
+    s.tabs[tab].issues[index].hide_related = !s.tabs[tab].issues[index].hide_related
+    s.mode = .ProblemList
+    let rows = s.problem_rows()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.count == 0 && r.tab == tab && r.local == index { s.problems.selected = i; break }
+    }
+}
+
+fn Workbench.follow_related(mut s: Workbench, tab: u64, index: u64, link: u64) needs { std.sys.Fs } {
+    if tab >= s.tabs.len() || index >= s.tabs[tab].issues.len() || link >= s.tabs[tab].issues[index].related.len() { return }
+    let loc = s.tabs[tab].issues[index].related[link]
+    let path = absolute(loc.path)
+    let pos = loc.pos
+    // A diagnostic is data. Never open an external URI or dispatch a command.
+    if path.is_empty() || (!s.tree.in_workspace(path) && !in_folder(path, s.ls.root) && s.peek_tab(path).is_none()) {
+        s.notice("This related location is outside the open workspace.")
+        return
+    }
+    s.cancel()
+    s.jump(Choice { title: "", path: move path, pos })
+}

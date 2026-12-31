@@ -1,0 +1,32 @@
+{
+  "name": "diff",
+  "displayName": "Diff Language Basics",
+  "description": "Provides syntax highlighting & bracket matching in Diff files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "diff",
+        "scopeName": "source.diff",
+        "path": "./syntaxes/diff.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "diff",
+        "aliases": [
+          "Diff",
+          "diff"
+        ],
+        "extensions": [
+          ".diff",
+          ".patch",
+          ".rej"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

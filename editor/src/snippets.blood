@@ -1,0 +1,217 @@
+namespace editor
+
+@derive(Copy)
+struct Stop {
+    id: u64
+    range: Selection
+}
+
+struct Expansion {
+    text: str = ""
+    stops: Vec<Stop> = []
+    selected: str
+    file: str
+    pos: Position
+}
+
+fn snippet_name(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57)
+}
+
+fn Expansion.variable(e: Expansion, key: str) -> str {
+    match key {
+        "TM_SELECTED_TEXT" => e.selected.clone()
+        "TM_FILENAME" => e.file.clone()
+        "TM_FILENAME_BASE" => {
+            let at = e.file.len()
+            while at > 0 && e.file.byte(at - 1) != 46 { at -= 1 }
+            if at <= 1 { e.file.clone() } else { e.file[0..at - 1].clone() }
+        }
+        "TM_LINE_NUMBER" => "${e.pos.line}"
+        "TM_LINE_INDEX" => "${e.pos.line - 1}"
+        _ => ""
+    }
+}
+
+fn snippet_end(template: str, offset: u64) -> Option<u64> {
+    let i = offset
+    let depth: u64 = 0
+    while i < template.len() {
+        let c = template.byte(i)
+        if c == 92 { i += 2; continue }
+        if c == 36 && i + 1 < template.len() && template.byte(i + 1) == 123 { depth += 1; i += 2; continue }
+        if c == 125 {
+            if depth == 0 { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+fn Expansion.parse(mut e: Expansion, template: str, depth: u64) -> bool {
+    if depth > 12 { return false }
+    let i: u64 = 0
+    while i < template.len() {
+        if e.text.len() > 2097152 || e.stops.len() > 512 { return false }
+        let c = template.byte(i)
+        if c == 92 && i + 1 < template.len() {
+            let next = template.byte(i + 1)
+            if next == 36 || next == 92 || next == 125 {
+                e.text.push(template[i + 1..i + 2])
+                i += 2
+                continue
+            }
+        }
+        if c != 36 || i + 1 == template.len() {
+            let start = i
+            i += 1
+            while i < template.len() && template.byte(i) != 36 && template.byte(i) != 92 { i += 1 }
+            e.text.push(template[start..i])
+            continue
+        }
+        i += 1
+        let braces = template.byte(i) == 123
+        if braces { i += 1 }
+        let key_start = i
+        let numeric = i < template.len() && template.byte(i) >= 48 && template.byte(i) <= 57
+        while i < template.len() && snippet_name(template.byte(i)) {
+            if numeric && (template.byte(i) < 48 || template.byte(i) > 57) { break }
+            i += 1
+        }
+        if i == key_start { e.text.push("\x24"); if braces { e.text.push("{") }; continue }
+        let key = template[key_start..i]
+        let end = if braces { snippet_end(template, i) ?? return false } else { i }
+        let start = e.text.len()
+        let id = (try std.num.parse_u64(key)).ok()
+        let value = if numeric { "" } else { e.variable(key) }
+        let existing = false
+        if id is .Some(n) {
+            for mark in e.stops {
+                if mark.id == n {
+                    value = e.text[mark.range.lo()..mark.range.hi()].clone()
+                    existing = true
+                    break
+                }
+            }
+        }
+        if i < end && template.byte(i) == 58 && !existing && value.is_empty() {
+            if !e.parse(template[i + 1..end], depth + 1) { return false }
+        } else if i < end && template.byte(i) == 124 && !existing && end > i + 1 && template.byte(end - 1) == 124 {
+            let options = template[i + 1..end - 1].clone()
+            let choices = options.split(",")
+            if !choices.is_empty() { e.text.push(choices[0]) }
+        } else if i < end && template.byte(i) == 47 {
+            // Support the line-prefix transform used by Markdown block quotes.
+            if key == "TM_SELECTED_TEXT" && template[i..end] == "/^/> /gm" {
+                e.text.push("> ")
+                e.text.push(value.replace("\n", "\n> "))
+            } else { return false }
+        } else { e.text.push(value) }
+        if id is .Some(n) {
+            e.stops.push(Stop { id: n, range: Selection { anchor: start, caret: e.text.len() } })
+        }
+        i = if braces { end + 1 } else { end }
+    }
+    e.text.len() <= 2097152
+}
+
+pub fn Model.has_snippet(m: Model) -> bool { !m.stops.is_empty() }
+pub fn Model.end_snippet(mut m: Model) { m.stops.clear(); m.stop_id = 0 }
+
+fn Model.track_stops(mut m: Model, lo: u64, hi: u64, size: u64) {
+    for i in 0..m.stops.len() {
+        let mark = m.stops[i]
+        let a = mark.range.lo()
+        let b = mark.range.hi()
+        if lo > b || (lo == b && a != b && mark.id != m.stop_id) { continue }
+        if lo >= a && hi <= b && (mark.id == m.stop_id || b > a) {
+            m.stops[i].range.caret = b - (hi - lo) + size
+        } else if hi <= a {
+            m.stops[i].range.anchor = a - (hi - lo) + size
+            m.stops[i].range.caret = b - (hi - lo) + size
+        } else {
+            // The edit deleted a nested placeholder or crossed a boundary.
+            m.end_snippet()
+            return
+        }
+    }
+}
+
+fn Model.activate_stop(mut m: Model, id: u64) {
+    let selected: Vec<Selection> = []
+    for mark in m.stops {
+        if mark.id == id && !selected.contains(mark.range) { selected.push(mark.range) }
+    }
+    if !selected.is_empty() { m.selections = move selected }
+    m.stop_id = id
+    if id == 0 { m.end_snippet() }
+}
+
+pub fn Model.advance_snippet(mut m: Model, previous: bool) -> bool {
+    if m.stops.is_empty() { return false }
+    let next: u64 = 0
+    for mark in m.stops {
+        if previous {
+            if mark.id < m.stop_id && mark.id > next { next = mark.id }
+        } else if mark.id > m.stop_id && (next == 0 || mark.id < next) { next = mark.id }
+    }
+    if previous && next == 0 { return true }
+    m.activate_stop(next)
+    true
+}
+
+pub fn Model.insert_snippet(mut m: Model, range: Selection, template: str, file: str) -> bool {
+    m.insert_snippet_edits(range, template, file, [])
+}
+
+pub fn Model.insert_snippet_edits(mut m: Model, range: Selection, template: str, file: str, move related: Vec<Edit>) -> bool {
+    if template.len() > 262144 || !m.buffer.boundary(range.lo()) || !m.buffer.boundary(range.hi()) { return false }
+    let pos = m.buffer.position(range.lo())
+    let line = m.buffer.line(pos.line)
+    let pad = line[0..std.num.min(indentation(line), range.lo() - m.buffer.start(pos.line))].clone()
+    let source = normalized(template)
+    let rows = source.split("\n")
+    if !rows.is_empty() && pad.len() > 2097152 / rows.len() { return false }
+    let adjusted = source.replace("\t", m.indent_unit()).replace("\n", "\n$pad")
+    let expansion = Expansion { selected: m.selected(), file: file.clone(), pos }
+    if !expansion.parse(adjusted, 0) { return false }
+    let (start, changed) = m.complete_change(range, expansion.text, move related) ?? return false
+    m.end_snippet()
+    let end = start + expansion.text.len()
+    let final_stop = false
+    for mark in expansion.stops {
+        if mark.id == 0 { final_stop = true }
+        m.stops.push(Stop { id: mark.id, range: Selection { anchor: start + mark.range.lo(), caret: start + mark.range.hi() } })
+    }
+    if !final_stop { m.stops.push(Stop { id: 0, range: Selection.at(end) }) }
+    let _ = m.advance_snippet(false)
+    if changed { m.finish_selections() }
+    true
+}
+
+test "linked snippet stops track Unicode edits, indentation, defaults and final cursor" {
+    let m = Model.new("    prop")
+    m.navigate(.Bottom, false)
+    let template = "let \x24{1:item} = \x24{2|0,1|};\n\tprint(\x241);\x240"
+    assert m.insert_snippet(Selection { anchor: 4, caret: 8 }, template, "main.blood")
+    assert m.selected() == "item" && m.selections.len() == 2
+    assert m.insert("数")
+    assert m.buffer.text() == "    let 数 = 0;\n        print(数);"
+    assert m.advance_snippet(false) && m.selected() == "0"
+    assert m.insert("42")
+    assert m.advance_snippet(true) && m.selected() == "数"
+    assert m.advance_snippet(false) && m.selected() == "42"
+    assert m.advance_snippet(false) && !m.has_snippet() && m.caret() == m.buffer.len()
+    assert m.undo() && m.undo() && m.undo()
+    assert m.buffer.text() == "    prop"
+}
+
+test "nested snippet variables expand selected content, names and escaped dollars" {
+    let m = Model.new("bold")
+    m.select_all()
+    let sel = m.primary()
+    assert m.insert_snippet(sel, "**\x24{1:\x24{TM_SELECTED_TEXT}}** \x24TM_FILENAME_BASE \\\x24", "file.md")
+    assert m.selected() == "bold" && m.buffer.text() == "**bold** file $"
+    assert m.undo() && !m.has_snippet()
+}

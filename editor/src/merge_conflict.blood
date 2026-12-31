@@ -1,0 +1,156 @@
+// Based on Microsoft VS Code's extensions/merge-conflict/src/
+// mergeConflictParser.ts and documentMergeConflict.ts (MIT).
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum Resolution { Current, Incoming, Both }
+
+@derive(Copy, Eq, Show)
+pub enum ConflictLine { Outside, Header, Current, BaseHeader, Base, Divider, Incoming, Footer }
+
+pub struct MergeConflict {
+    pub first: u64
+    pub divider: u64 = 0
+    pub last: u64 = 0
+    pub ancestors: Vec<u64> = []
+}
+
+pub struct ConflictSet {
+    pub version: u64 = 0
+    pub conflicts: Vec<MergeConflict> = []
+    pub malformed: bool = false
+}
+
+pub fn Model.conflicts(m: Model) -> ConflictSet {
+    let set = ConflictSet { version: m.version }
+    if m.buffer.len() < 7 { return move set }
+    let text = m.buffer.text()
+    if !text.contains("<<<<<<<") { return move set }
+    let item = MergeConflict { first: 0 }
+    let line = 0u64
+    for part in text.split("\n") {
+        line += 1
+        if part.len() < 7 { continue }
+        if part.starts_with("<<<<<<<") {
+            // Stop at a nested header. Earlier complete conflicts remain usable.
+            if item.first != 0 { set.malformed = true; break }
+            item = MergeConflict { first: line }
+        } else if item.first != 0 {
+            if item.divider == 0 && part.starts_with("|||||||") { item.ancestors.push(line) }
+            else if item.divider == 0 && part == "=======" { item.divider = line }
+            else if part.starts_with(">>>>>>>") {
+                if item.divider != 0 {
+                    item.last = line
+                    set.conflicts.push(std.mem.replace(mut item, MergeConflict { first: 0 }))
+                } else {
+                    set.malformed = true
+                    item = MergeConflict { first: 0 }
+                }
+            }
+        }
+    }
+    if item.first != 0 { set.malformed = true }
+    move set
+}
+
+pub fn MergeConflict.side(c: MergeConflict, line: u64) -> ConflictLine {
+    if line < c.first || line > c.last { return .Outside }
+    if line == c.first { return .Header }
+    if line == c.last { return .Footer }
+    if line == c.divider { return .Divider }
+    if line > c.divider { return .Incoming }
+    if c.ancestors.is_empty() || line < c.ancestors[0] { return .Current }
+    for header in c.ancestors { if line == header { return .BaseHeader } }
+    .Base
+}
+
+pub fn ConflictSet.at(set: ConflictSet, line: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = set.conflicts.len()
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2
+        let c = set.conflicts[middle]
+        if line < c.first { hi = middle }
+        else if line > c.last { lo = middle + 1 }
+        else { return .Some(middle) }
+    }
+    .None
+}
+
+pub fn MergeConflict.end(c: MergeConflict, b: Buffer) -> u64 {
+    if c.last < b.lines() { b.start(c.last + 1) } else { b.len() }
+}
+
+pub fn MergeConflict.current(c: MergeConflict, b: Buffer) -> str {
+    let boundary = if c.ancestors.is_empty() { c.divider } else { c.ancestors[0] }
+    b.slice(b.start(c.first + 1), b.start(boundary))
+}
+
+pub fn MergeConflict.incoming(c: MergeConflict, b: Buffer) -> str {
+    b.slice(b.start(c.divider + 1), b.start(c.last))
+}
+
+pub fn MergeConflict.base(c: MergeConflict, b: Buffer) -> Option<str> {
+    if c.ancestors.is_empty() { return .None }
+    let boundary = if c.ancestors.len() > 1 { c.ancestors[1] } else { c.divider }
+    .Some(b.slice(b.start(c.ancestors[0] + 1), b.start(boundary)))
+}
+
+pub fn MergeConflict.choice(c: MergeConflict, b: Buffer, accept: Resolution) -> str {
+    // When taking a single side, an otherwise empty newline is deleted.
+    if accept == .Both {
+        let value = c.current(b)
+        value.push(c.incoming(b))
+        return move value
+    }
+    let value = if accept == .Current { c.current(b) } else { c.incoming(b) }
+    if value == "\n" { "" } else { move value }
+}
+
+pub fn Model.resolve_conflict(mut m: Model, set: ConflictSet, accept: Resolution, only: Option<u64> = .None) -> bool {
+    if set.version != m.version { return false }
+    let edits: Vec<Edit> = []
+    for i in 0..set.conflicts.len() {
+        if only is .Some(target) && i != target { continue }
+        let c = set.conflicts[i]
+        if c.first == 0 || c.last > m.buffer.lines() || c.divider <= c.first || c.divider >= c.last { return false }
+        let lo = m.buffer.start(c.first)
+        let hi = c.end(m.buffer)
+        edits.push(Edit { lo, hi, text: c.choice(m.buffer, accept) })
+    }
+    if !m.apply(move edits) { return false }
+    let sel = m.primary()
+    m.finish_edit(sel)
+    true
+}
+
+test "merge conflicts include multiple ancestors and reject stale edits" {
+    let source = "head\n<<<<<<< ours\n1\n||||||| a\n0\n||||||| b\n2\n=======\n3\n>>>>>>> theirs\ntail"
+    let m = Model.new(source)
+    let set = m.conflicts()
+    assert !set.malformed && set.conflicts.len() == 1
+    let item = set.conflicts[0]
+    assert item.current(m.buffer) == "1\n" && item.incoming(m.buffer) == "3\n"
+    assert item.base(m.buffer) == .Some("0\n")
+    assert set.at(3) == .Some(0) && item.side(4) == .BaseHeader && item.side(7) == .Base
+    assert item.side(8) == .Divider && item.side(10) == .Footer && item.side(11) == .Outside
+    assert m.resolve_conflict(set, .Both)
+    assert m.buffer.text() == "head\n1\n3\ntail"
+    assert m.undo() && m.buffer.text() == source
+    assert !m.resolve_conflict(set, .Current)
+    assert m.redo() && m.buffer.text() == "head\n1\n3\ntail"
+}
+
+test "accept selected or all complete conflicts, preserving BOM and CRLF" {
+    let source = "\u{feff}<<<<<<< A\r\n\r\n=======\r\nä\r\n>>>>>>> B\r\n<<<<<<< C\r\nx\r\n=======\r\ny\r\n>>>>>>> D"
+    let m = Model.open(std.bytes.of_str(source), .LF)?
+    let set = m.conflicts()
+    assert set.conflicts.len() == 2 && set.at(7) == .Some(1)
+    assert m.resolve_conflict(set, .Current, .Some(0))
+    assert m.buffer.text() == "<<<<<<< C\nx\n=======\ny\n>>>>>>> D"
+    assert m.undo()
+    let fresh = m.conflicts()
+    assert m.resolve_conflict(fresh, .Incoming)
+    assert m.bytes() == std.bytes.of_str("\u{feff}ä\r\ny\r\n")
+    assert m.undo() && m.bytes() == std.bytes.of_str(source)
+}

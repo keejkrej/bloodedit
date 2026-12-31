@@ -1,0 +1,221 @@
+namespace bloodedit
+
+struct CodeFix {
+    title: str
+    group: str = "Quick Fix"
+    width: f32 = 0.0
+    edits: Vec<editor.Edit> = []
+    server: std.json.Value = .Null
+}
+
+struct FixMenu {
+    tab: u64 = 0
+    version: u64 = 0
+    at: u64 = 0
+    selected: u64 = 0
+    first: u64 = 0
+    items: Vec<CodeFix> = []
+}
+
+fn Tab.can_fix(tab: Tab) -> bool {
+    if tab.readonly || tab.model.buffer.len() > SEARCH_BYTES { return false }
+    let pos = tab.model.position()
+    for issue in tab.issues { if issue.pos.line == pos.line { return true } }
+    if !tab.model.primary().empty() { return false }
+    let name = tab.language_file()
+    if ext(name) != "ts" && ext(name) != "tsx" { return false }
+    if tab.model.buffer.end(pos.line) - tab.model.buffer.start(pos.line) > editor.LONG_LINE { return false }
+    let row = tab.model.buffer.line(pos.line)
+    row.starts_with("import type {") && row.contains("} from ")
+}
+
+// Conservative syntax-only fallback for a single type import. Leave aliases,
+// destructuring, shadowed names and ambiguous references to the language server.
+fn Tab.type_import(tab: Tab) -> Option<CodeFix> {
+    if tab.model.buffer.len() > SEARCH_BYTES || tab.path.is_empty() { return .None }
+    let at = tab.model.position().line
+    let row = tab.model.buffer.line(at)
+    if !row.starts_with("import type {") { return .None }
+    let close = row.find("} from ") ?? return .None
+    if close <= 13 { return .None }
+    let ident = row[13..close].trim()
+    if !editor.identifier(ident) { return .None }
+    let rest = row[close + 7..].trim()
+    if rest.len() < 3 || (rest.byte(0) != 39 && rest.byte(0) != 34) { return .None }
+    let end = if rest.ends_with(";") { rest.len() - 2 } else { rest.len() - 1 }
+    if rest.byte(end) != rest.byte(0) { return .None }
+    let specifier = rest[1..end].clone()
+    let parts = specifier.split("/")
+    let module_name = parts[parts.len() - 1]
+    if !editor.identifier(module_name) || module_name == ident || !tab.occurrences(module_name).is_empty() { return .None }
+    let line_start = tab.model.buffer.start(at)
+    let edits: Vec<editor.Edit> = [editor.Edit { lo: line_start + 12, hi: line_start + close + 1, text: "* as $module_name" }]
+    let refs = tab.occurrences(ident)
+    if refs.len() > RESULT_LIMIT || refs.len() < 2 { return .None }
+    for hit in refs {
+        let start = hit.lo()
+        if start >= line_start && start <= line_start + close { continue }
+        let line = tab.model.buffer.line_at(start)
+        let before = tab.model.buffer.slice(tab.model.buffer.start(line), start).trim()
+        if before.is_empty() || !(before.ends_with(":") || before.ends_with("<") || before.ends_with(",") ||
+            before.ends_with("|") || before.ends_with("&") || before.ends_with("as") || before.ends_with("readonly") ||
+            before.ends_with("extends") || before.ends_with("implements") || before.ends_with("=")) { return .None }
+        edits.push(editor.Edit { lo: start, hi: hit.hi(), text: "$module_name.$ident" })
+    }
+    .Some(CodeFix { title: "Convert named imports to namespace import", group: "Rewrite", edits: move edits })
+}
+
+fn json_fix(m: editor.Model, pos: editor.Position) -> Option<CodeFix> {
+    if m.buffer.len() > 262144 { return .None }
+    let text = m.buffer.text()
+    let at = m.buffer.offset(pos)
+    if at < text.len() && text.byte(at) == 44 { at += 1 }
+    while at > 0 && (text.byte(at - 1) == 10 || text.byte(at - 1) == 32 || text.byte(at - 1) == 9) { at -= 1 }
+    if at == 0 || text.byte(at - 1) != 44 { return .None }
+    let test_text = text[0..at - 1].clone()
+    test_text.push(text[at..])
+    if (try std.json.Value.parse(test_text)).is_err() { return .None }
+    .Some(CodeFix { title: "Remove trailing comma", edits: [editor.Edit { lo: at - 1, hi: at, text: "" }] })
+}
+
+fn Tab.local_fixes(tab: Tab, mut offers: Vec<CodeFix>) {
+    if !tab.can_fix() { return }
+    let line = tab.model.position().line
+    for issue in tab.issues {
+        if issue.pos.line != line || !issue.diagnostic.is_empty() { continue }
+        let at = tab.model.buffer.offset(issue.pos)
+        if issue.text.starts_with("JSON:") {
+            if json_fix(tab.model, issue.pos) is .Some(fix) { offers.push(move fix) }
+        } else if issue.text.starts_with("Unexpected '") && at < tab.model.buffer.len() {
+            let token = tab.model.buffer.slice(at, at + 1)
+            offers.push(CodeFix { title: "Remove unexpected '$token'", edits: [editor.Edit { lo: at, hi: at + 1, text: "" }] })
+        } else if issue.text.starts_with("Missing closing '") && at < tab.model.buffer.len() {
+            let token = tab.model.buffer.slice(at, at + 1)
+            let close = match token { "(" => ")", "{" => "}", "[" => "]", _ => continue }
+            let end = tab.model.buffer.end(line)
+            offers.push(CodeFix { title: "Insert '$close' at end of line", edits: [editor.Edit { lo: end, hi: end, text: close.clone() }] })
+            if end != tab.model.buffer.len() {
+                let last = tab.model.buffer.len()
+                offers.push(CodeFix { title: "Insert '$close' at end of file", edits: [editor.Edit { lo: last, hi: last, text: close.clone() }] })
+            }
+        }
+        if !offers.is_empty() { return }
+    }
+    if offers.is_empty() && tab.type_import() is .Some(fix) { offers.push(move fix) }
+}
+
+fn Workbench.show_fixes(mut s: Workbench, action: Action) {
+    if !s.has_file() || s.tabs[s.active].readonly { return }
+    s.cancel()
+    s.focus_tree = false
+    s.console.focus = false
+    s.reveal()
+    if !s.request_language(action) { s.present_fixes([], action) }
+}
+
+fn Workbench.present_fixes(mut s: Workbench, move offers: Vec<CodeFix>, action: Action) {
+    if !s.has_file() || s.tabs[s.active].readonly { return }
+    let i = s.active
+    if offers.is_empty() && action == .QuickFix { s.tabs[i].local_fixes(mut offers) }
+    if offers.is_empty() {
+        s.notice(if action == .OrganizeImports { "No import edits available. Start a language server that supports Organize Imports." }
+            else { "No code actions available." })
+        return
+    }
+    s.fixes = FixMenu { tab: i, version: s.tabs[i].model.version, at: s.tabs[i].model.caret(), items: move offers }
+    s.mode = .QuickFix
+}
+
+fn Workbench.choose_fix(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if s.mode != .QuickFix || index >= s.fixes.items.len() { return }
+    let menu = std.mem.replace(mut s.fixes, FixMenu {})
+    s.cancel()
+    let i = s.active
+    if i != menu.tab || !s.has_file() || s.tabs[i].model.version != menu.version || s.tabs[i].model.caret() != menu.at || s.tabs[i].readonly {
+        s.notice("The editor changed. Request code actions again.")
+        return
+    }
+    let fix = menu.items.remove(index) ?? return
+    if !fix.server.is_null() {
+        if !s.ls.ready || !s.ls.includes(s.tabs[i]) { s.notice("The language server is no longer active."); return }
+        if fix.server.get_view("edit").is_some() || s.supported_refactor(fix.server) { s.resolved_fix(fix.server) }
+        else {
+            s.ls.fix_payload = fix.server.encode()
+            s.ls.pending = .ResolveFix
+            s.ls.ticks = 0
+        }
+        return
+    }
+    if fix.edits.len() > 1 {
+        s.review_atomic = true
+        s.review = [revision(s.tabs[i], move fix.edits)]
+        s.review[0].open_only = true
+        s.review_title = move fix.title
+        s.show_refactor()
+        return
+    }
+    if s.tabs[i].model.apply(move fix.edits) { s.changed() }
+}
+
+fn fix_page(height: f32) -> u64 { std.num.clamp((std.f32.max(1.0, height - 108.0) / 46.0).to_u64(), 1u64, 10u64) }
+
+fn Workbench.step_fix(mut s: Workbench, amount: f32) {
+    let n = s.fixes.items.len()
+    if n == 0 { return }
+    let current = s.fixes.selected
+    let next = if amount == -1.0 && current == 0 { n - 1 } else if amount == 1.0 && current + 1 == n { 0u64 }
+        else { shift_index(current, amount, n - 1) }
+    s.fixes.selected = next
+    let page = fix_page(s.height)
+    if next < s.fixes.first { s.fixes.first = next }
+    if next >= s.fixes.first + page { s.fixes.first = next + 1 - page }
+}
+
+fn Workbench.fix_key(mut s: Workbench, key: ui.KeyIn) needs { std.sys.Fs } {
+    match key {
+        .Escape => s.cancel()
+        .Enter | .Tab => { let index = s.fixes.selected; s.choose_fix(index) }
+        .Down => s.step_fix(1.0)
+        .Up => s.step_fix(-1.0)
+        .PageUp => s.step_fix(-fix_page(s.height).to_f32())
+        .PageDown => s.step_fix(fix_page(s.height).to_f32())
+        .Home => s.step_fix(-1000.0)
+        .End => s.step_fix(1000.0)
+        _ => {}
+    }
+}
+
+fn draw_fixes(s: Workbench, l: Layout, mut p: Surface) {
+    let menu = s.fixes
+    if !s.has_file() || menu.tab != s.active || menu.items.is_empty() { return }
+    let t = p.t
+    let end = std.num.min(menu.first + fix_page(l.h), menu.items.len())
+    let width = 186.0f32
+    let height = 10.0f32
+    for i in menu.first..end {
+        let item = menu.items[i]
+        width = std.f32.max(width, 48.0 + if item.width > 0.0 { item.width } else { editor.display_width(item.title, 4).to_f32() * 6.72 })
+        if i == menu.first || item.group != menu.items[i - 1].group { height += 23.0 }
+        height += 24.0
+    }
+    let at = cursor_popup(s, l, menu.at, std.f32.min(width, 548.0), height, false)
+    at.x = std.f32.min(l.w - at.w - 8.0, at.x + 2.0)
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    shadow(mut p, at)
+    let y = at.y + 5.0
+    for i in menu.first..end {
+        let item = menu.items[i]
+        if i == menu.first || item.group != menu.items[i - 1].group {
+            p.text(rect(at.x + 11.0, y, at.w - 22.0, 23.0), item.group, t.secondary, 11.0, ui.FACE_SEMIBOLD)
+            y += 23.0
+        }
+        let row = rect(at.x + 5.0, y, at.w - 10.0, 24.0)
+        if i == menu.selected { p.box(row, t.selected, 4.0, t.focus) }
+        let ink = if item.group == "Quick Fix" { if t.light { 0x8a6700u32 } else { 0xffcc00u32 } } else { t.text }
+        p.icon(rect(row.x + 4.0, y, 17.0, 24.0), if item.group == "Quick Fix" { "lightbulb" } else { "symbol-property" }, ink, 14.0)
+        p.text(rect(row.x + 24.0, y, row.w - 29.0, 24.0), item.title, t.text)
+        p.target(row, .ChooseFix(i))
+        y += 24.0
+    }
+}

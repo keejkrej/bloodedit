@@ -1,0 +1,242 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum GitOp { Idle, Checkout, Status, History, Show(u64), Stage(u64), StageChange(u64), StageCompared(u64, u64), Diff(u64), StageGroup(bool), Prepare, Commit }
+
+struct Change {
+    rel: str
+    staged: bool
+    code: str
+    old: str = ""
+    width: f32 = 0.0
+}
+
+struct Repository {
+    view: SourceView = SourceView {}
+    project: str = ""
+    root: str = ""
+    branch: str = ""
+    head: str = ""
+    index: str = ""
+    head_stamp: Option<FileMark> = .None
+    index_stamp: Option<FileMark> = .None
+    decorations: Map<str, str> = Map.new()
+    error: str = ""
+    changes: Vec<Change> = []
+    unmerged: u64 = 0
+    merge_expanded: bool = true
+    history: Vec<Choice> = []
+    pending: GitOp = .Idle
+    top: u64 = 0
+    ready: bool = false
+    message: editor.Model = editor.Model.new("")
+    review_state: str = ""
+    review_branch: str = ""
+}
+
+fn git_command(exe: str, root: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.cwd = root.clone()
+    cmd.timeout_ns = 6000000000
+    cmd.args = [
+        "--no-pager", "--no-optional-locks", "--literal-pathspecs",
+        "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "core.hooksPath=",
+        "-c", "submodule.recurse=false", "-c", "core.quotePath=false"
+    ]
+    for arg in args { cmd.args.push(arg.clone()) }
+    move cmd
+}
+
+fn Repository.run(mut repo: Repository, exe: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let result = std.sys.Process.run(git_command(exe, repo.root, args)) ?? {
+        repo.error = "Unable to start Git."
+        return .None
+    }
+    if result.timed_out { repo.error = "Git timed out. Refresh to retry."; return .None }
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        let lines = result.stderr.trim().split("\n")
+        repo.error = if lines.is_empty() || lines[0].is_empty() { "Git could not read this folder." } else { lines[0].clone() }
+        return .None
+    }
+    .Some(result.stdout.clone())
+}
+
+fn Repository.parse(mut repo: Repository, output: str) {
+    repo.changes.clear()
+    repo.unmerged = 0
+    repo.branch = ""
+    let records = output.split("\x00")
+    let staged: Vec<Change> = []
+    let merging: Vec<Change> = []
+    let work: Vec<Change> = []
+    let i: u64 = 0
+    while i < records.len() {
+        let row = records[i]
+        i += 1
+        if row.starts_with("## ") {
+            let name = row[3..].clone().replace("No commits yet on ", "").replace("Initial commit on ", "")
+            let end = name.find("...") ?? name.len()
+            repo.branch = name[0..end].clone()
+            continue
+        }
+        if row.len() < 4 || row.byte(2) != 32 || !row.is_char_boundary(1) { continue }
+        let rel = row[3..].clone()
+        let x = row[0..1]
+        let y = row[1..2]
+        let old = ""
+        if (x == "R" || x == "C" || y == "R" || y == "C") && i < records.len() {
+            old = records[i].clone()
+            i += 1
+        }
+        // All seven porcelain unmerged states are a single file, never
+        // a staged row plus an unstaged row. U alone labels untracked files.
+        if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") {
+            merging.push(Change { rel: move rel, code: "!", staged: false })
+            continue
+        }
+        if x != " " && x != "?" && x != "!" {
+            staged.push(Change { rel: rel.clone(), code: x.clone(), staged: true, old: old.clone() })
+        }
+        if y != " " && y != "!" {
+            work.push(Change { rel: move rel, code: if y == "?" { "U" } else { y.clone() }, staged: false, old: move old })
+        }
+    }
+    staged.sort_by(|a: Change, b: Change| -> Ordering { a.rel.cmp(b.rel) })
+    work.sort_by(|a: Change, b: Change| -> Ordering { a.rel.cmp(b.rel) })
+    merging.sort_by(|a: Change, b: Change| -> Ordering { a.rel.cmp(b.rel) })
+    repo.changes = move staged
+    repo.unmerged = merging.len()
+    for change in move merging { repo.changes.push(move change) }
+    for change in work { repo.changes.push(change.clone()) }
+    repo.decorations = Map.new()
+    for entry in repo.changes { repo.decorations.insert(git_key(clean(join(repo.root, entry.rel))), entry.code.clone()) }
+    if repo.top >= repo.changes.len() { repo.top = 0 }
+}
+
+fn Repository.status(mut repo: Repository, exe: str) needs { std.sys.Process } {
+    repo.changes.clear()
+    repo.unmerged = 0
+    let .Some(out) = repo.run(exe, ["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=all"]) else { return }
+    repo.parse(out)
+    repo.ready = true
+}
+
+fn Repository.history_for(mut repo: Repository, exe: str, path: str) needs { std.sys.Process } {
+    repo.history.clear()
+    if path.is_empty() { return }
+    let .Some(log) = repo.run(exe, ["log", "-n", "80", "--format=%H%x09%ct%x09%s", "--", path.clone()]) else { return }
+    for line in log.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() < 3 || parts[0].len() < 40 { continue }
+        let at = std.num.parse_u64(parts[1]) ?? 0
+        repo.history.push(Choice { title: parts[2].clone(), path: parts[0].clone(), ordinal: std.num.min(9223372036854775807u64, at) })
+    }
+}
+
+fn Workbench.document(mut s: Workbench, name: str, content: str, lang: str) needs { std.sys.Fs } {
+    if content.len() > MAX_FILE { s.notice("This view is larger than 16 MiB."); return }
+    let tab = Tab { name: name.clone(), path: "", model: editor.Model.new(content), readonly: true, lang: lang.clone() }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].readonly && s.tabs[i].name == name {
+            s.tabs[i] = move tab
+            s.activate(i)
+            return
+        }
+    }
+    s.tabs.push(move tab)
+    let i = s.tabs.len() - 1
+    s.activate(i)
+}
+
+fn Workbench.git(mut s: Workbench) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let operation = s.repo.pending
+    if operation == .Idle { return }
+    if s.restricted() {
+        s.repo.pending = .Idle
+        if operation == .Status {
+            let project = s.resource_root()
+            let _ = s.repo.local_status(project)
+        } else { s.manage_trust() }
+        return
+    }
+    defer {
+        if s.side == .Source && s.repo.ready && (operation == .Status || operation == .Commit) { s.repo.read_graph() }
+        s.track_active()
+    }
+    s.repo.pending = .Idle
+    if operation == .History { s.read_timeline(); return }
+    if operation is .Show(i) { s.timeline_commit(i); return }
+    s.repo.error = ""
+    if s.tree.root.is_empty() { s.repo.error = "Open a folder to use Source Control."; return }
+    let project = s.resource_root()
+    if operation == .Status && s.repo.local_status(project) { return }
+    if operation is .Diff(n) && n < s.repo.changes.len() && s.repo.changes[n].code == "!" {
+        let path = clean(join(s.repo.root, s.repo.changes[n].rel))
+        if in_folder(path, s.repo.root) { let _ = s.open_file(path) }
+        return
+    }
+    if operation is .Stage(n) && n < s.repo.changes.len() && s.repo.changes[n].code == "!" && !s.resolved_file(n) {
+        s.notice("Resolve the merge conflicts and save the file before staging it.")
+        return
+    }
+    if operation is .Diff(index) && s.local_diff(index) { return }
+    let .Some(exe) = std.sys.which("git", .BinaryOnly) else { s.repo.error = "Git was not found on PATH."; return }
+    if s.repo.root.is_empty() {
+        s.repo.root = project.clone()
+        let .Some(root) = s.repo.run(exe, ["rev-parse", "--show-toplevel"]) else {
+            s.repo.root = ""
+            s.repo.error = "The open folder is not a Git repository."
+            return
+        }
+        s.repo.root = clean(root.trim())
+    }
+    match operation {
+        .Checkout => s.checkout_branch(exe)
+        .Status => s.repo.status(exe)
+        .StageGroup(staged) => s.repo.stage_group(exe, staged)
+        .StageChange(n) => s.stage_change(exe, n)
+        .StageCompared(id, n) => {
+            let .Some(target) = s.doc_index(id, "") else { s.notice("The source editor was closed."); return }
+            if !s.in_diff() || s.live_index() != .Some(target) { s.notice("Review the change again."); return }
+            s.stage_change(exe, n, .Some(target))
+            s.track_changes(target)
+            let _ = s.refresh_comparison()
+        }
+        .Prepare => s.prepare_commit(exe)
+        .Commit => s.commit_staged(exe)
+        .History | .Show(_) => {}
+        .Stage(i) | .Diff(i) => {
+            if i >= s.repo.changes.len() { return }
+            let change = s.repo.changes[i].clone()
+            if operation is .Stage(_) {
+                let args: Vec<str> = []
+                if change.staged {
+                    let head = std.sys.Process.run(git_command(exe, s.repo.root, ["rev-parse", "--verify", "HEAD"])) ?? return
+                    if head.status == (std.sys.Exit.Code { code: 0 }) { args = ["restore", "--staged", "--"] }
+                    else { args = ["rm", "--cached", "--"] }
+                } else { args = ["add", "--"] }
+                args.push(change.rel.clone())
+                if !change.old.is_empty() { args.push(change.old.clone()) }
+                if s.repo.run(exe, args).is_some() { s.repo.status(exe) }
+            } else if change.code == "U" {
+                let path = join(s.repo.root, change.rel)
+                let _ = s.open_file(path)
+            } else {
+                let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]
+                if change.staged { args.push("--cached") }
+                args.push("--")
+                args.push(change.rel.clone())
+                if !change.old.is_empty() { args.push(change.old.clone()) }
+                let .Some(out) = s.repo.run(exe, args) else { return }
+                let kind = if change.staged { "Index" } else { "Working Tree" }
+                s.document("${base(change.rel)} ($kind)", out, "diff")
+            }
+        }
+        .Idle => {}
+    }
+    if !s.repo.error.is_empty() && operation != .History && operation != .Status {
+        let reason = s.repo.error.clone()
+        s.notice(reason)
+    }
+}
+

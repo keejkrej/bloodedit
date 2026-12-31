@@ -1,0 +1,124 @@
+namespace bloodedit
+
+struct TreeDrag {
+    path: str = ""
+    additive: bool = false
+    copy: bool = false
+    moved: bool = false
+}
+
+fn Workbench.tree_click(mut s: Workbench, index: u64, x: f32, y: f32, clicks: u32, mods: ui.Mods) needs { std.sys.Fs } {
+    if index >= s.tree.rows.len() { return }
+    s.cancel()
+    let entry = s.tree.rows[index].clone()
+    let range = (mods.cmd || mods.shift) && !s.tree.guards_root(entry.path)
+    if range { s.tree.choose(index, mods.shift, mods.cmd) }
+    else if !s.tree.is_chosen(entry.path) { s.tree.select_one(entry.path) }
+    s.focus_tree = true
+    if clicks > 1 {
+        if range { return }
+        if !entry.dir { s.remember(); let _ = s.open_file(entry.path) }
+        return
+    }
+    s.tree_drag = TreeDrag { path: entry.path.clone(), additive: range, copy: mods.cmd }
+    s.anchor_x = x
+    s.anchor_y = y
+    s.mouse_x = x
+    s.mouse_y = y
+    s.drag = .Node(index)
+}
+
+fn Workbench.tree_destination(s: Workbench, action: Action) -> str {
+    if action is .Node(index) && index < s.tree.rows.len() {
+        let entry = s.tree.rows[index]
+        return if entry.dir { entry.path.clone() } else { parent(entry.path) }
+    }
+    if (action == .FocusRoot || action == .ToggleRoot) && !s.tree.grouped() { return s.tree.root.clone() }
+    ""
+}
+
+fn Workbench.node_drop(mut s: Workbench, action: Action, x: f32, y: f32, copy: bool) needs { std.sys.Fs } {
+    let drag = std.mem.replace(mut s.tree_drag, TreeDrag {})
+    s.drag = .None
+    if drag.path.is_empty() || !s.side_visible || s.side != .Explorer || s.mode != .Normal { return }
+    if !drag.moved && (s.anchor_x - x) * (s.anchor_x - x) + (s.anchor_y - y) * (s.anchor_y - y) < 25.0 {
+        if drag.additive { return }
+        let .Node(index) = action else { return }
+        if index >= s.tree.rows.len() || s.tree.rows[index].path != drag.path { return }
+        let folder = s.tree.rows[index].dir
+        s.tree.select_one(drag.path)
+        if folder { s.tree.toggle(drag.path) }
+        else { s.remember(); let _ = s.open_file(drag.path, true) }
+        s.focus_tree = true
+        return
+    }
+    if !s.tree.is_chosen(drag.path) || !s.tree.contains(drag.path) { return }
+    let l = s.dimensions()
+    if inside(l.area, x, y) || inside(l.other, x, y) {
+        let separate = s.split.is_none() && s.has_file() && l.area.w >= 390.0 && y > l.area.y + TABS &&
+            (x < l.area.x + l.area.w * 0.18 || x > l.area.x + l.area.w * 0.82)
+        let group: OpenGroup = if inside(l.other, x, y) { .Other }
+            else if !separate { .Active }
+            else if x > l.area.x + l.area.w * 0.5 { .NewRight }
+            else { .NewLeft }
+        s.open_selection(group)
+        return
+    }
+    let dest = s.tree_destination(action)
+    if dest.is_empty() || !workspace_dir(dest, s.tree.root_for(dest)) { return }
+    let paths = s.tree.selected_files(true)
+    if paths.is_empty() { return }
+    if paths.len() > 100 { s.notice("Drag up to 100 items at a time."); return }
+    if copy { s.copy_files(paths, dest); return }
+    let changes = false
+    for path in paths {
+        if same_path(dest, path) || in_folder(dest, path) { s.notice("A folder cannot be moved into itself."); return }
+        if !same_path(parent(path), dest) { changes = true }
+    }
+    if !changes { return }
+    let batch = CutItem.capture(paths) ?? { s.notice("Select regular workspace files or folders."); return }
+    s.pending = dest.clone()
+    s.pending_mark = file_stamp(dest)
+    s.drop_files = move batch
+    s.mode = .ConfirmMove
+}
+
+fn Workbench.move_drop(mut s: Workbench) needs { std.sys.Fs, FileMoves } {
+    if s.mode != .ConfirmMove { return }
+    let batch = std.mem.replace(mut s.drop_files, CutItem {})
+    let dest = s.pending.clone()
+    let mark = s.pending_mark
+    s.cancel()
+    if mark.is_none() || mark != file_stamp(dest) { s.notice("The destination folder changed. Drag the selection again."); return }
+    let _ = s.move_files(batch, dest)
+}
+
+fn draw_tree_drag(s: Workbench, l: Layout, mut p: Surface) {
+    if !(s.drag is .Node(_)) || !s.tree_drag.moved { return }
+    let n = std.num.max(1u64, s.tree.selection.len())
+    let title = if n > 1 { "$n selected" } else { base(s.tree_drag.path) }
+    let label = if s.tree_drag.copy { "Copy  $title" } else { title.clone() }
+    let w = std.f32.min(288.0, editor.display_width(label, 4).to_f32() * 7.3 + 30.0)
+    let x = std.f32.min(l.w - w, s.mouse_x + 12.0)
+    let y = std.f32.min(l.h - 26.0, s.mouse_y + 12.0)
+    let t = p.t
+    p.next()
+    let dest = s.tree_destination(s.hover)
+    if !dest.is_empty() {
+        let left = l.sidebar.x + ACTIVITY + 5.0
+        let top = l.sidebar.y + 39.0
+        for i in s.tree.top..s.tree.rows.len() {
+            if s.tree.rows[i].path == dest { top += (i - s.tree.top + 1).to_f32() * ROW; break }
+        }
+        p.box(rect(left, top, l.sidebar.w - ACTIVITY - 11.0, ROW), t.selection, 4.0, t.focus, 0.42)
+    } else if inside(l.full, s.mouse_x, s.mouse_y) {
+        let target = if inside(l.other, s.mouse_x, s.mouse_y) { l.other } else { l.area }
+        if s.split.is_none() && target.w >= 390.0 && s.mouse_y > target.y + TABS {
+            if s.mouse_x < target.x + target.w * 0.18 { target.w *= 0.5 }
+            if s.mouse_x > target.x + target.w * 0.82 { target.w *= 0.5; target.x += target.w }
+        }
+        p.box(rect(target.x, target.y + TABS, target.w, target.h - TABS), t.selection, 4.0, t.focus, 0.36)
+    }
+    p.box(rect(x, y, w, 26.0), t.popup, 4.0, t.key)
+    p.text(rect(x + 12.0, y, w - 18.0, 26.0), label, t.active)
+}

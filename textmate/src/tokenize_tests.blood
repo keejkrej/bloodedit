@@ -1,0 +1,53 @@
+namespace textmate
+
+struct Missing {}
+
+fn sample(source: str) -> Tokenizer fails { std.json.Bad, Missing } {
+    let doc = std.json.Value.parse(source)?
+    Tokenizer.new([doc]) ?? fail Missing {}
+}
+
+test "repository includes, recursion and overlapping rules use the earliest rule in source order" {
+    let tm = sample("{\"scopeName\":\"test\",\"patterns\":[{\"include\":\"#nodes\"}],\"repository\":{\"nodes\":{\"patterns\":[{\"include\":\"#nodes\"},{\"match\":\"let\",\"name\":\"keyword\"},{\"match\":\"[a-z]+\",\"name\":\"var\"}]}}}")?
+    let s = State.new()
+    let tokens = tm.line("let é tea", mut s)
+    assert tokens.len() == 3 && tokens[2].lo == 7 && tokens[2].hi == 10
+    assert tm.scopes[tokens[0].scope].name == "keyword"
+    assert tm.scopes[tokens[2].scope].name == "var"
+}
+
+test "begin captures become escaped delimiters and capture scopes apply inside the containing rule" {
+    let tm = sample("{\"scopeName\":\"src\",\"patterns\":[{\"name\":\"quoted\",\"contentName\":\"value\",\"begin\":\"<(.*?)>\",\"end\":\"</\\\\1>\",\"beginCaptures\":{\"1\":{\"name\":\"tag\"}}}]}")?
+    let s = State.new()
+    let opening = tm.line("a<a.b>hello", mut s)
+    assert opening.len() == 5 && tm.scopes[opening[2].scope].name == "tag"
+    let closing = tm.line("中</axb>!</a.b>x", mut s)
+    assert closing.len() == 3 && closing[0].hi == 10
+    assert tm.scopes[closing[0].scope].name == "value"
+    assert tm.scopes[closing[1].scope].name == "quoted"
+    assert tm.scopes[closing[2].scope].name == "src"
+}
+
+test "incremental tokenization restarts at a changed line and stops at state convergence" {
+    let tm = sample("{\"scopeName\":\"src\",\"patterns\":[{\"begin\":\"<\",\"end\":\">\",\"name\":\"block\"}]}")?
+    let w = Window.new()
+    assert w.update(mut tm, 1, ["a", "<", "yes", ">", "z"]) == 5
+    assert w.update(mut tm, 1, ["a", "<", "yes", ">", "z"]) == 0
+    assert w.update(mut tm, 1, ["a", "<", "no", ">", "z"]) == 1
+    assert w.update(mut tm, 1, ["a", "-", "no", ">", "z"]) == 3
+    assert w.rows[2].tokens[0].scope == 1
+    assert w.update(mut tm, 2, ["-", "no", ">", "z", "<n"]) == 1
+    assert w.update(mut tm, 7, ["after"]) == 1
+    assert tm.scopes[w.rows[0].tokens[0].scope].name == "block"
+}
+
+test "bad patterns and zero width loops do not trap the tokenizer" {
+    let tm = sample("{\"scopeName\":\"src\",\"patterns\":[{\"match\":\"(\"},{\"match\":\"(?=x)\"},{\"match\":\"x\",\"name\":\"ok\"}]}")?
+    let s = State.new()
+    let result = tm.line("x", mut s)
+    assert tm.refused > 0 && result.len() == 1 && tm.scopes[result[0].scope].name == "ok"
+    let _ = tm.line("x".repeat(9000), mut s)
+    assert tm.limited
+    let next = tm.line("x", mut s)
+    assert !tm.limited && tm.scopes[next[0].scope].name == "ok"
+}

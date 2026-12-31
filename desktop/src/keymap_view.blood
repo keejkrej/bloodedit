@@ -1,0 +1,181 @@
+namespace bloodedit
+
+fn key_rows(w: f32, h: f32, full: bool) -> u64 {
+    key_capacity(settings_frame(w, h, full).h)
+}
+
+fn key_capacity(height: f32) -> u64 {
+    std.num.max(1u64, (std.f32.max(1.0, height - 122.0) / 24.0).to_u64())
+}
+
+fn draw_keys(s: Workbench, l: Layout, mut p: Surface) {
+    keys_content(s, l, mut p, s.prompt, s.choices, s.first, s.selected, true)
+}
+
+fn keys_content(s: Workbench, l: Layout, mut p: Surface, prompt: editor.Model, choices: [Choice], first: u64, selected: u64, live: bool) {
+    let r = l.preference_bounds()
+    let t = p.t
+    let right = r.x + r.w
+    let input = field_box(l, .Keybindings, 0)
+    let rows = key_capacity(r.h)
+    let count = choices.len()
+    let x = input.x
+    let width = input.w
+    let compact = width < 715.0
+    let command = x + 50.0
+    let keys = command + width * if compact { 0.46f32 } else { 0.304f32 }
+    let source = right - if compact { 88.0f32 } else { 111.0f32 }
+    let condition = if compact { source } else { keys + width * 0.203 }
+    let head = r.y + 86.0
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    if !l.docked {
+        p.next()
+        p.box(screen, 0x000000, 0.0, 0, if t.light { 0.22 } else { 0.52 })
+        p.target(screen, .Dismiss)
+        shadow(mut p, r)
+        p.box(r, t.editor, 7.0, t.edge)
+        p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, 33.0), t.chrome, 6.0)
+        p.icon(rect(r.x + 11.0, r.y + 1.0, 18.0, 32.0), "keyboard", t.secondary, 14.0)
+        p.text(rect(r.x + 33.0, r.y + 1.0, 210.0, 32.0), "Keyboard Shortcuts", t.text)
+        p.button(rect(right - 116.0, r.y + 5.0, 23.0, 23.0), "go-to-file", .KeybindingsFile)
+        p.box(rect(right - 88.0, r.y + 8.0, 1.0, 17.0), t.guide)
+        p.button(rect(right - 84.0, r.y + 5.0, 23.0, 23.0), "open-in-product", .DockPreferences)
+        p.button(rect(right - 57.0, r.y + 5.0, 23.0, 23.0), if s.max_settings { "screen-normal" } else { "screen-full" }, .MaxSettings)
+        p.button(rect(right - 30.0, r.y + 5.0, 23.0, 23.0), "close", .Cancel)
+    }
+    let hint = if live && s.keymap.capturing { "Recording keys. Press Escape to stop." } else { "Type to search in keybindings (⇅ for history)" }
+    draw_field(mut p, input, prompt, hint, "", live && !s.keymap.recording && !s.keymap.row_focus, false, 0, 95.0)
+    let record = rect(right - 95.0, input.y + 3.0, 23.0, 24.0)
+    if live && s.keymap.capturing { p.box(record, t.selected, 4.0, t.focus) }
+    p.button(record, "keyboard", .CaptureKeys)
+    let sort = rect(right - 69.0, input.y + 3.0, 23.0, 24.0)
+    if s.keymap.precedence { p.box(sort, t.selected, 4.0, t.focus) }
+    p.button(sort, "sort-precedence", .SortKeys)
+    p.button(rect(right - 44.0, input.y + 3.0, 23.0, 24.0), "clear-all", .ClearKeys)
+    p.box(rect(x, head, width, 30.0), t.chrome)
+    p.text(rect(command, head, keys - command - 6.0, 30.0), "Command", t.active, 13.0, ui.FACE_SEMIBOLD)
+    p.text(rect(keys, head, condition - keys - 6.0, 30.0), "Keybinding", t.active, 13.0, ui.FACE_SEMIBOLD)
+    if !compact { p.text(rect(condition, head, source - condition, 30.0), "When", t.active, 13.0, ui.FACE_SEMIBOLD) }
+    let filter = rect(source - 5.0, head, right - source - 8.0, 30.0)
+    if s.keymap.modified_only || s.hover == .FilterKeys { p.box(filter, if s.keymap.modified_only { t.selected } else { t.hover }, 4.0) }
+    p.target(filter, .FilterKeys)
+    p.text(rect(source, head, right - source - 8.0, 30.0), "Source", t.active, 13.0, ui.FACE_SEMIBOLD)
+    p.box(rect(x, head + 29.0, width, 1.0), t.guide)
+    for j in 0..rows {
+        let i = first + j
+        if i >= count { break }
+        let choice = choices[i]
+        let top = head + 30.0 + j.to_f32() * 24.0
+        let box = rect(x, top, width, 24.0)
+        let hover = s.hover == .Command(i) || s.hover == .KeyCondition(i) || s.hover == .EditKey(i) || s.hover == .ResetKey(i) || s.hover == .RemoveKey(i)
+        let active = live && selected == i && (i > 0 || s.keymap.row_focus)
+        if hover || active { p.box(box, if active { t.selected } else { t.hover }, 4.0, if active && s.keymap.row_focus && !s.keymap.menu && !s.keymap.condition { t.focus } else { 0u32 }) }
+        else if i % 2 == 1 { p.box(box, t.chrome) }
+        p.target(box, .Command(i))
+        if hover || active {
+            p.button(rect(x + 19.0, top, 22.0, 24.0), if choice.shortcut.is_empty() { "add" } else { "pencil" }, .EditKey(i), 16.0)
+            if choice.before > 0 && hover { p.button(rect(x, top, 19.0, 24.0), "history", .ResetKey(i), 14.0) }
+        }
+        p.text(rect(command, top, keys - command - 12.0, 24.0), choice.title, t.text)
+        let _ = key_caps(mut p, rect(keys, top, condition - keys - 5.0, 24.0), choice.shortcut, false, false)
+        if !compact {
+            let when = rect(condition - 9.0, top, source - condition, 24.0)
+            if live && s.keymap.condition && selected == i { draw_field(mut p, when, s.keymap.condition_text, "", "", true, !s.status.is_empty(), 1) }
+            else {
+                p.text(rect(condition, top, source - condition - 12.0, 24.0), if choice.detail.is_empty() { "-" } else { choice.detail.clone() }, t.text, 12.0, CODE)
+                if !choice.shortcut.is_empty() { p.target(when, .KeyCondition(i)) }
+            }
+        }
+        p.text(rect(source, top, right - source - 12.0, 24.0), choice.group, t.text)
+    }
+    let table_h = r.h - 116.0
+    for left in [command, keys, condition, source] {
+        p.box(rect(left - 9.0, head + 30.0, 1.0, table_h), t.guide)
+    }
+    if count == 0 { p.text(rect(command, head + 38.0, width - 65.0, 24.0), "No matching keybindings.", t.secondary) }
+    if count > rows {
+        let h = rows.to_f32() * 24.0
+        let thumb = h * rows.to_f32() / count.to_f32()
+        p.box(rect(right - 9.0, head + 30.0 + (h - thumb) * first.to_f32() / (count - rows).to_f32(), 7.0, thumb), t.secondary, 3.0, 0, 0.55)
+    }
+    if !live || selected >= choices.len() { return }
+    if s.keymap.recording { draw_binding_recorder(s, r, screen, mut p) }
+    if s.keymap.menu { draw_binding_menu(s, choices[selected], screen, mut p) }
+    if s.keymap.condition && (compact || !s.status.is_empty()) {
+        p.next()
+        let box = s.condition_box()
+        if compact { draw_field(mut p, box, s.keymap.condition_text, "", "", true, !s.status.is_empty(), 1) }
+        if !s.status.is_empty() {
+            let message = rect(box.x, if box.y + 52.0 < l.h { box.y + box.h } else { box.y - 27.0 }, box.w, 27.0)
+            p.box(message, t.chrome, 3.0, t.error)
+            p.text(rect(message.x + 7.0, message.y, message.w - 14.0, message.h), s.status, t.text, 12.0)
+        }
+    }
+}
+
+fn Workbench.condition_box(s: Workbench) -> ui.Rect {
+    let l = s.dimensions()
+    let r = l.preference_bounds()
+    let field = field_box(l, .Keybindings, 0)
+    let top = r.y + 116.0 + s.selected.saturating_sub(s.first).to_f32() * 24.0
+    if field.w < 715.0 { return rect(field.x, top, field.w, 24.0) }
+    let left = field.x + 50.0 + field.w * 0.507
+    rect(left - 9.0, top, r.x + r.w - 111.0 - left, 24.0)
+}
+
+fn draw_binding_recorder(s: Workbench, frame: ui.Rect, screen: ui.Rect, mut p: Surface) {
+    let t = p.t
+    p.next()
+    p.target(screen, .Dismiss)
+    let w = std.f32.min(frame.w - 20.0, 422.0)
+    let x = std.f32.min(screen.w - w - 4.0, frame.x + (frame.w - w) * 0.5 + 38.0)
+    let y = std.f32.min(screen.h - 137.0, frame.y + (frame.h - 132.0) * 0.5 + 39.0)
+    let panel = rect(x, y, w, 132.0)
+    shadow(mut p, panel)
+    p.text(rect(x + 4.0, y + 8.0, w - 8.0, 24.0), "Press desired key combination and then press ENTER.", t.text, 13.0, ui.FACE_REGULAR, .Center)
+    let field = rect(x + 11.0, y + 39.0, w - 22.0, 30.0)
+    p.box(field, t.chrome, 4.0, t.focus)
+    let value = s.keymap.pending
+    let size = std.f32.min(field.w - 8.0, editor.display_width(value, 4).to_f32() * 6.38)
+    p.text(field, value, t.text, 14.0, ui.FACE_REGULAR, .Center)
+    p.box(rect(field.x + (field.w + size) * 0.5, field.y + 5.0, 1.0, field.h - 10.0), t.active)
+    let _ = key_caps(mut p, rect(field.x, y + 75.0, field.w, 26.0), display_keys(value), false, false, true)
+    let n = s.keymap.conflicts
+    if !s.status.is_empty() {
+        p.text(rect(field.x, y + 104.0, field.w, 22.0), s.status, t.secondary, 12.0, ui.FACE_REGULAR, .Center)
+    } else if n > 0 {
+        let msg = if n == 1 { "1 existing command has this keybinding" } else { "$n existing commands have this keybinding" }
+        let length = std.f32.min(field.w, 5.98 * msg.len().to_f32())
+        let box = rect(x + (w - length) * 0.5, y + 104.0, length, 21.0)
+        let ink = if p.hover == .KeyConflicts { t.link } else { t.text }
+        p.text(box, msg, ink, 12.0, ui.FACE_REGULAR, .Center)
+        p.box(rect(box.x, box.y + 17.0, length, 1.0), ink)
+        p.target(box, .KeyConflicts)
+    }
+}
+
+fn draw_binding_menu(s: Workbench, row: Choice, screen: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let items = binding_menu(row)
+    let w = std.f32.min(335.0, screen.w - 8.0)
+    let h = 52.0 + items.len().to_f32() * 24.0
+    let left = std.f32.clamp(s.anchor_x, 3.0, screen.w - w - 3.0)
+    let y = std.f32.max(2.0, if s.anchor_y + h + 4.0 > screen.h { s.anchor_y - h } else { s.anchor_y + 3.0 })
+    p.next()
+    p.target(screen, .Dismiss)
+    shadow(mut p, rect(left, y, w, h))
+    y += 6.0
+    for i in 0..items.len() {
+        let entry = items[i]
+        if entry.separate { p.box(rect(left + 1.0, y + 4.0, w - 2.0, 1.0), t.border); y += 10.0 }
+        let action = Action.KeyTask(entry.task)
+        let hover = if s.hover is .KeyTask(op) { op == entry.task } else { s.keymap.menu_item == i }
+        let at = rect(left + 5.0, y, w - 10.0, 24.0)
+        if entry.enabled && hover { p.box(at, t.accent, 4.0) }
+        let color = if !entry.enabled { mix_rgb(t.text, t.chrome, 90) } else if hover { 0xffffffu32 } else { t.text }
+        p.text(rect(left + 30.0, y, w - 143.0, 24.0), entry.title, color)
+        p.text(rect(left + w - 119.0, y, 89.0, 24.0), entry.shortcut, color, 12.0, ui.FACE_REGULAR, .Right)
+        p.target(at, if entry.enabled { action } else { .Separator })
+        y += 24.0
+    }
+}

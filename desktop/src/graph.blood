@@ -1,0 +1,153 @@
+namespace bloodedit
+
+// The graph is a bounded topological walk. Each column holds the next
+// ancestor expected on that lane, including the other parents of a merge.
+const GRAPH_LIMIT: u64 = 128
+const GRAPH_LANES: u64 = 8
+
+struct GraphCommit {
+    oid: git.Oid
+    tree: git.Oid
+    parent: Option<git.Oid> = .None
+    subject: str
+    author: str
+    width: f32 = 0.0
+    lane: u64 = 0
+    incoming: Vec<u64> = []
+    outgoing: Vec<u64> = []
+    parents: Vec<u64> = []
+}
+
+struct Graph {
+    head: str = ""
+    label: str = ""
+    error: str = ""
+    items: Vec<GraphCommit> = []
+    opened: Option<u64> = .None
+    files: Vec<git.diff.FileDiff> = []
+    top: u64 = 0
+}
+
+struct SourceView {
+    graph: Graph = Graph {}
+    split: f32 = 0.52
+    follow: str = ""
+    repositories: bool = false
+    changes: bool = true
+    graph_visible: bool = true
+    collapsed: bool = false
+    folded: bool = false
+    staged: bool = true
+    working: bool = true
+    active: str = ""
+    active_staged: bool = false
+}
+
+fn graph_lane(lanes: Vec<str>, id: str) -> Option<u64> {
+    for i in 0..lanes.len() { if lanes[i] == id { return .Some(i) } }
+    .None
+}
+
+fn new_lane(mut lanes: Vec<str>, id: str) -> u64 {
+    if graph_lane(lanes, "") is .Some(i) { lanes[i] = id.clone(); return i }
+    lanes.push(id.clone())
+    lanes.len() - 1
+}
+
+fn Graph.add(mut graph: Graph, entry: git.rev.Entry, mut lanes: Vec<str>) {
+    let c = entry.commit
+    let row = GraphCommit { oid: entry.oid, tree: c.tree, subject: c.summary.clone(), author: c.author.name.clone() }
+    let id = entry.oid.to_hex()
+    for i in 0..std.num.min(lanes.len(), GRAPH_LANES) { if !lanes[i].is_empty() { row.incoming.push(i) } }
+    let lane = graph_lane(lanes, id) ?? new_lane(mut lanes, id)
+    row.lane = lane
+    lanes[lane] = ""
+    for i in 0..c.parents.len() {
+        let parent = c.parents[i]
+        let target = parent.to_hex()
+        if i == 0 { row.parent = .Some(parent) }
+        let dest = graph_lane(lanes, target) ?? {
+            if i == 0 { lanes[lane] = target.clone(); lane } else { new_lane(mut lanes, target) }
+        }
+        if dest < GRAPH_LANES { row.parents.push(dest) }
+    }
+    for i in 0..std.num.min(lanes.len(), GRAPH_LANES) { if !lanes[i].is_empty() { row.outgoing.push(i) } }
+    graph.items.push(move row)
+}
+
+fn Graph.load(mut graph: Graph, repo: git.Repo, id: git.Oid, label: str) -> bool needs { std.sys.Fs } {
+    let head = id.to_hex()
+    if !graph.items.is_empty() && graph.head == head { graph.label = label.clone(); return true }
+    let store = git.object.Store.open(repo) ?? return false
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { order: .Topo, max_count: GRAPH_LIMIT, max_visited: GRAPH_LIMIT * 2 })
+    walk.push(id)
+    let entries = walk.walk(mut store) ?? return false
+    graph = Graph { head: move head, label: label.clone() }
+    let lanes: Vec<str> = []
+    for entry in entries { graph.add(entry, mut lanes) }
+    true
+}
+
+fn Repository.read_graph(mut r: Repository) needs { std.sys.Fs } {
+    let repo = git.open(r.root) ?? { r.view.graph = Graph { error: "Cannot open the local Git repository." }; return }
+    if !r.view.follow.is_empty() {
+        let ref_name = r.view.follow.clone()
+        let id = git.refs.resolve_ref(repo, ref_name) ?? { r.view.graph = Graph { error: "Cannot resolve the selected revision." }; return }
+        let name = ref_name.replace("refs/heads/", "").replace("refs/tags/", "")
+        if !r.view.graph.load(repo, id, name) { r.view.graph = Graph { error: "Cannot read commit history." } }
+        return
+    }
+    let head = git.refs.resolve_head(repo) ?? { r.view.graph = Graph { error: "Cannot resolve HEAD." }; return }
+    let .Some(id) = head else { r.view.graph = Graph {}; return }
+    if !r.view.graph.load(repo, id, r.branch) { r.view.graph = Graph { error: "Cannot read commit history." } }
+}
+
+fn Graph.toggle(mut graph: Graph, root: str, i: u64) -> bool needs { std.sys.Fs } {
+    if i >= graph.items.len() { return false }
+    if graph.opened == .Some(i) { graph.files.clear(); graph.opened = .None; return true }
+    let repo = git.open(root) ?? return false
+    let store = git.object.Store.open(repo) ?? return false
+    let before: Option<git.Oid> = .None
+    if graph.items[i].parent is .Some(id) {
+        let previous = store.read_commit(id) ?? return false
+        before = .Some(previous.tree)
+    }
+    let after = graph.items[i].tree
+    let files = git.diff.diff_trees(mut store, before, .Some(after), git.diff.TreeDiffOptions.default()) ?? return false
+    graph.files = move files
+    graph.opened = .Some(i)
+    true
+}
+
+fn revision_text(mut store: git.object.Store, id: Option<git.Oid>) -> Option<str> needs { std.sys.Fs } {
+    if id is .Some(oid) { return git_text(mut store, oid) }
+    .Some("")
+}
+
+fn Workbench.graph_file(mut s: Workbench, index: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = s.repo.view.graph.opened else { return false }
+    if index >= s.repo.view.graph.files.len() || i >= s.repo.view.graph.items.len() { return false }
+    let change = s.repo.view.graph.files[index].clone()
+    let row = s.repo.view.graph.items[i]
+    let id = row.oid.to_hex()
+    let before = if row.parent is .Some(oid) { oid.to_hex()[0..7].clone() } else { "Empty" }
+    let after = id[0..7].clone()
+    let repo = git.open(s.repo.root) ?? return false
+    let store = git.object.Store.open(repo) ?? return false
+    let a = revision_text(mut store, change.old_oid) ?? return false
+    let b = revision_text(mut store, change.new_oid) ?? return false
+    let name = base(change.path)
+    s.compare("$name ($after)", a, b, "$name ($before)", "$name ($after)", "", name)
+    s.in_diff()
+}
+
+fn Graph.count(g: Graph) -> u64 { g.items.len() + g.files.len() }
+
+fn Graph.row(g: Graph, n: u64) -> Action {
+    let i = n
+    if g.opened is .Some(k) && n > k {
+        if n <= k + g.files.len() { return .GraphFile(n - k - 1) }
+        i -= g.files.len()
+    }
+    if i < g.items.len() { .GraphCommit(i) } else { .None }
+}

@@ -1,0 +1,329 @@
+namespace bloodedit
+
+@derive(std.Json)
+struct Preferences {
+    editor: Options = Options {}
+    light: bool = false
+    quiet: bool = false
+    notifications_position: u64 = 0
+    color_theme: str = ""
+    extension_paths: Vec<str> = []
+    disabled_extensions: Vec<str> = []
+    hidden_snippets: Vec<str> = []
+    recent_snippets: Vec<str> = []
+    outline_height: u64 = 120
+    timeline_height: u64 = 120
+    outline_order: u64 = 0
+    outline_follow: bool = false
+    outline_numbers: bool = false
+    bindings: Vec<UserKey> = []
+    file_eol: str = "auto"
+    show_welcome: bool = true
+    zero_offset: bool = false
+    font_size: u64 = 14
+    font_family: str = DEFAULT_EDITOR_FONT
+    line_height: u64 = 0
+    tab_size: u64 = 4
+    spaces: bool = true
+    minimap: bool = true
+    numbers: bool = true
+    wrap: bool = false
+    whitespace: bool = false
+    auto_close: bool = true
+    auto_save: bool = false
+    backup: bool = true
+    local_history: bool = false
+    trim: bool = false
+    side_width: u64 = 300
+    auxiliary_width: u64 = 292
+    auxiliary_tab: u64 = 0
+    auxiliary_visible: bool = false
+    panel_height: u64 = 258
+}
+
+@derive(std.Json)
+struct SavedFile {
+    path: str
+    line: u64
+    column: u64
+    top: u64
+    left: u64
+    pinned: bool = false
+    anchor: Option<editor.Position> = .None
+    right: bool = false
+    shared: Option<SavedView> = .None
+}
+
+@derive(std.Json)
+struct SavedView {
+    anchor: editor.Position
+    caret: editor.Position
+    top: u64
+    left: u64
+}
+
+@derive(std.Json)
+struct Profile {
+    preferences: Preferences = Preferences {}
+    recent: Vec<str> = []
+    projects: Vec<str> = []
+    shortcut_searches: Vec<str> = []
+    breaks: Vec<Breakpoint> = []
+    folder: str = ""
+    files: Vec<SavedFile> = []
+    active: str = ""
+    other: str = ""
+    right: bool = false
+    divider: u64 = 500
+}
+
+fn profile_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODEDIT_HOME") is .Some(value) { return value.clone() }
+    let .Some(home) = std.sys.home_dir() else { return "" }
+    join(home, ".bloodedit")
+}
+
+fn load_profile(dir: str) -> Profile needs { std.sys.Fs } {
+    if dir.is_empty() { return Profile {} }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(join(dir, "state.json"), SEARCH_BYTES) ?? return Profile {}
+    std.json.decode_bytes<Profile>(bytes.view_of()) ?? Profile {}
+}
+
+fn Workbench.load_preferences(mut s: Workbench, stored: Preferences) {
+    s.prefs = stored.clone()
+    s.editor_options = s.prefs.editor
+    s.light = s.prefs.light
+    s.theme_name = if !stored.color_theme.is_empty() { stored.color_theme.clone() } else if s.light { "Light 2026" } else { "Dark 2026" }
+    s.custom_theme = .None
+    s.eol = if s.prefs.file_eol == "\n" { .LF } else if s.prefs.file_eol == "\r\n" { .CRLF } else { default_eol() }
+    s.font = std.num.clamp(s.prefs.font_size, 8u64, 40u64).to_f32()
+    s.font_family = s.prefs.font_family.clone()
+    s.line_height = std.num.min(s.prefs.line_height, 200u64)
+    s.side_w = std.num.clamp(s.prefs.side_width, 148u64, 2048u64).to_f32()
+    s.aux.width = std.num.clamp(s.prefs.auxiliary_width, 144u64, 2048u64).to_f32()
+    s.aux.visible = s.prefs.auxiliary_visible
+    s.aux.view = match s.prefs.auxiliary_tab { 1 => .OpenEditors, 2 => .Timeline, 3 => .Outline, _ => .Empty }
+    s.panel_h = std.num.clamp(s.prefs.panel_height, 95u64, 2160u64).to_f32()
+    s.minimap = s.prefs.minimap
+    s.numbers = s.prefs.numbers
+    s.wrap = s.prefs.wrap
+    s.whitespace = s.prefs.whitespace
+    s.auto_close = s.prefs.auto_close
+    s.tab_size = std.num.clamp(s.prefs.tab_size, 1u64, 16u64)
+    s.spaces = s.prefs.spaces
+}
+
+fn Workbench.read_workspace(mut s: Workbench) needs { std.sys.Fs } {
+    s.workspace_layers()
+    s.refresh_documents(true, true)
+}
+
+fn Workbench.apply_preferences(mut s: Workbench, settings: std.json.Value) needs { std.sys.Fs } {
+    s.editor_options.read(settings)
+    let families = string_field(settings, "editor.fontFamily")
+    if !font_names(families).is_empty() { s.font_family = families.clone() }
+    if number_field(settings, "editor.lineHeight") is .Some(n) && (n == 0 || n >= 8 && n <= 200) { s.line_height = n }
+    if (try settings.get("editor.fontSize")).ok() is .Some(v) && v.as_u64() is .Some(n) {
+        s.font = std.num.clamp(n, 8u64, 40u64).to_f32()
+    }
+    if (try settings.get("editor.tabSize")).ok() is .Some(v) && v.as_u64() is .Some(n) {
+        s.tab_size = std.num.clamp(n, 1u64, 16u64)
+    }
+    if (try settings.get("editor.insertSpaces")).ok() is .Some(v) { s.spaces = v.as_bool() ?? s.spaces }
+    if (try settings.get("editor.minimap.enabled")).ok() is .Some(v) { s.minimap = v.as_bool() ?? s.minimap }
+    let numbers = string_field(settings, "editor.lineNumbers")
+    if !numbers.is_empty() { s.numbers = numbers != "off" }
+    let wrap = string_field(settings, "editor.wordWrap")
+    if !wrap.is_empty() { s.wrap = wrap != "off" }
+    let whitespace = string_field(settings, "editor.renderWhitespace")
+    if !whitespace.is_empty() { s.whitespace = whitespace == "all" }
+    let auto = string_field(settings, "editor.autoClosingBrackets")
+    if !auto.is_empty() { s.auto_close = auto != "never" }
+    let theme_name = string_field(settings, "workbench.colorTheme")
+    if !theme_name.is_empty() { let _ = s.use_theme(theme_name) }
+    let eol = string_field(settings, "files.eol")
+    if eol == "\n" { s.eol = .LF } else if eol == "\r\n" { s.eol = .CRLF }
+}
+
+fn Workbench.preferences_changed(mut s: Workbench, action: Action) {
+    match action {
+        .ToggleTheme => { s.prefs.light = s.light; s.prefs.color_theme = s.theme_name.clone() }
+        .SwitchModifier => s.prefs.editor.ctrl_cursors = s.editor_options.ctrl_cursors
+        .ToggleColumn => s.prefs.editor.column_select = s.editor_options.column_select
+        .ToggleWrap => s.prefs.wrap = s.wrap
+        .ToggleMinimap => s.prefs.minimap = s.minimap
+        .ToggleNumbers => s.prefs.numbers = s.numbers
+        .ToggleWhitespace => s.prefs.whitespace = s.whitespace
+        .ToggleAutoClose => s.prefs.auto_close = s.auto_close
+        .FontFamily => s.prefs.font_family = s.font_family.clone()
+        .LineHeight => s.prefs.line_height = s.line_height
+        .FontUp | .FontDown | .ResetZoom => s.prefs.font_size = s.font.to_u64()
+        .Resize => s.prefs.side_width = s.side_w.to_u64()
+        .ResizeAuxiliary => s.prefs.auxiliary_width = s.aux.width.to_u64()
+        .ToggleAuxiliary | .Auxiliary(_) => {
+            s.prefs.auxiliary_visible = s.aux.visible
+            s.prefs.auxiliary_tab = match s.aux.view { .OpenEditors => 1, .Timeline => 2, .Outline => 3, .Empty => 0 }
+        }
+        .ResizePanel => s.prefs.panel_height = s.panel_h.to_u64()
+        .ToggleAutoSave | .ToggleTrim | .ToggleBackup | .ToggleHistory => {}
+        _ => return
+    }
+    if action == .FontUp || action == .FontDown || action == .ResetZoom || action == .LineHeight || action == .FontFamily ||
+        action == .ToggleWrap || action == .ToggleMinimap || action == .ToggleNumbers || action == .ToggleWhitespace ||
+        action == .ToggleAutoClose || action == .ToggleAutoSave || action == .SwitchModifier || action == .ToggleColumn || action == .ToggleTrim {
+        s.refresh_documents(false)
+    }
+    s.profile_dirty = true
+}
+
+fn Workbench.restore(mut s: Workbench, profile: Profile) needs { std.sys.Fs } {
+    if s.tree.root.is_empty() || !same_path(s.tree.identity(), profile.folder) { return }
+    for bp in profile.breaks {
+        if bp.line > 0 && s.tree.in_workspace(bp.path) { s.breaks.push(Breakpoint { path: bp.path.clone(), line: bp.line, disabled: bp.disabled }) }
+    }
+    if s.has_file() { return }
+    for saved in profile.files {
+        if saved.path.is_empty() || s.tabs.len() >= 24 { continue }
+        if !(std.sys.Fs.exists(saved.path) ?? false) { continue }
+        if !s.open_file(saved.path) { continue }
+        let i = s.active
+        let caret = s.tabs[i].model.buffer.offset(editor.Position { line: saved.line, column: saved.column })
+        let anchor = if saved.anchor is .Some(pos) { s.tabs[i].model.buffer.offset(pos) } else { caret }
+        s.tabs[i].model.select(editor.Selection { anchor, caret })
+        s.tabs[i].top = std.num.clamp(saved.top, 1u64, s.tabs[i].model.buffer.lines())
+        s.tabs[i].left = std.num.min(saved.left, 200000u64)
+        if saved.pinned && !s.tabs[i].pinned { s.pin(i) }
+    }
+    for i in 0..s.tabs.len() {
+        if same_path(s.tabs[i].path, profile.active) { s.activate(i); break }
+    }
+    s.restore_groups(profile)
+    s.reveal()
+}
+
+fn Workbench.write_profile(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.render || s.home.is_empty() { return true }
+    if !(std.sys.Fs.exists(s.home) ?? false) {
+        std.sys.Fs.create_dir_mode(s.home, 448) ?? return false
+    }
+    let updated = s.store_user_settings()
+    let data = Profile { preferences: s.prefs.clone(), recent: s.recent.clone(), folder: s.tree.identity() }
+    data.projects = s.recent_projects.clone()
+    if s.history.target == .Shortcuts { s.history.flush() }
+    data.shortcut_searches = s.history.shortcut_searches()
+    data.breaks = s.breaks.clone()
+    if s.has_file() { data.active = s.tabs[s.active].path.clone() }
+    if s.split is .Some(index) && index < s.tabs.len() && s.tabs[index].existed {
+        data.other = s.tabs[index].path.clone()
+        data.right = s.right
+        data.divider = std.f32.round(s.ratio * 1000.0).to_u64()
+    }
+    for tab in s.tabs {
+        if !tab.existed || (tab.readonly && tab.picture.is_none()) || tab.path.is_empty() || data.files.len() >= 24 { continue }
+        let pos = tab.model.position()
+        let item = SavedFile { path: tab.path.clone(), line: pos.line, column: pos.column, top: tab.top, left: tab.left, pinned: tab.pinned }
+        if !tab.model.primary().empty() { item.anchor = .Some(tab.model.buffer.position(tab.model.primary().anchor)) }
+        if s.split.is_some() {
+            item.right = tab.views.right
+            if tab.views.shared {
+                let v = tab.view_for(!tab.views.right)
+                item.shared = .Some(SavedView { anchor: tab.model.buffer.position(v.sel.anchor),
+                    caret: tab.model.buffer.position(v.sel.caret), top: v.top, left: v.left })
+            }
+        }
+        data.files.push(move item)
+    }
+    let file = join(s.home, "state.json")
+    let text = std.json.encode(data)
+    std.sys.Fs.write(file, std.bytes.of_str(text)) ?? return false
+    updated
+}
+
+fn Workbench.auto_save(mut s: Workbench) needs { std.sys.Fs } {
+    if s.save_ticks == 0 || is_dialog(s.mode) || s.render { return }
+    s.save_ticks -= 1
+    if s.save_ticks > 0 { return }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].existed && !s.tabs[i].readonly && s.tabs[i].model.dirty() {
+            if !s.document_options(s.tabs[i]).auto_save || s.tabs[i].saving.is_some() || s.tabs[i].restored_version { continue }
+            let before = s.tabs[i].model.version
+            s.cleanup_save(i, false, before)
+            let file = s.tabs[i].path.clone()
+            if !s.save_to(i, file, false) { return }
+        }
+    }
+}
+
+fn Workbench.init_profile(mut s: Workbench, args: [str]) -> Profile needs { std.sys.Fs, std.sys.Env } {
+    let name = requested_profile(args) ?? { s.profiles.failed = true; return Profile {} }
+    if name.is_empty() { return Profile {} }
+    let dir = profile_dir()
+    if dir.is_empty() { return Profile {} }
+    s.profiles.base = absolute(dir)
+    s.profiles.name = name.clone()
+    if name == "Default" { s.home = s.profiles.base.clone() }
+    else {
+        let home = s.profiles.directory(name, true) ?? { s.profiles.failed = true; return Profile {} }
+        s.home = move home
+    }
+    let data = load_profile(s.home)
+    s.load_preferences(data.preferences)
+    for term in data.shortcut_searches { s.history.remember(.Shortcuts, term) }
+    let _ = s.read_user_settings(true)
+    s.load_keys()
+    s.welcome = s.prefs.show_welcome
+    s.recent_projects = data.projects.clone()
+    s.recent_projects.truncate(std.num.min(30u64, s.recent_projects.len()))
+    if s.recent_projects.is_empty() && !data.folder.is_empty() { s.remember_project(data.folder) }
+    s.recent = data.recent.clone()
+    s.recent.truncate(std.num.min(30u64, s.recent.len()))
+    move data
+}
+
+fn Workbench.workspace_settings(s: Workbench, path: str) -> bool {
+    let root = s.tree.root_for(path)
+    !root.is_empty() && same_path(path, join(root, ".vscode/settings.json"))
+}
+
+fn Workbench.open_workspace_settings(mut s: Workbench) needs { std.sys.Fs } {
+    if s.tree.root.is_empty() { s.notice("Open a folder first."); return }
+    if !s.tree.workspace.is_empty() {
+        let path = s.tree.workspace.clone()
+        if s.open_file(path) { s.tabs[s.active].lang = "jsonc" }
+        return
+    }
+    let dir = join(s.tree.root, ".vscode")
+    let file = join(dir, "settings.json")
+    if (try std.sys.Fs.lstat(dir)).is_ok() && !workspace_dir(dir, s.tree.root) {
+        s.notice("Cannot use .vscode as a regular directory.")
+        return
+    }
+    if (try std.sys.Fs.lstat(file)).is_ok() && file_stamp(file).is_none() {
+        s.notice("Cannot open a linked workspace settings file.")
+        return
+    }
+    s.cancel()
+    if !s.open_file(file, false, true) { return }
+    let i = s.active
+    s.tabs[i].lang = "jsonc"
+    if !s.tabs[i].existed && s.tabs[i].model.buffer.len() == 0 {
+        let _ = s.tabs[i].model.insert("{\n    \n}\n")
+        s.tabs[i].model.goto(editor.Position { line: 2, column: 5 })
+        s.changed()
+    }
+}
+
+fn Workbench.reload_settings(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    let .Some(content) = read_config(path) else { s.notice("Workspace settings contain invalid JSON with comments."); return }
+    if !content.is_object() { s.notice("Workspace settings must be a JSON object."); return }
+    s.reapply_settings()
+}
+
+fn Workbench.reapply_settings(mut s: Workbench) needs { std.sys.Fs } {
+    let stored = s.prefs.clone()
+    s.load_preferences(stored)
+    let name = s.theme_name.clone()
+    let _ = s.use_theme(name)
+    s.read_workspace()
+    s.reveal()
+}

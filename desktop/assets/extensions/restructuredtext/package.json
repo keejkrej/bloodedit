@@ -1,0 +1,29 @@
+{
+  "name": "restructuredtext",
+  "displayName": "reStructuredText Language Basics",
+  "description": "Provides syntax highlighting in reStructuredText files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "restructuredtext",
+        "scopeName": "source.rst",
+        "path": "./syntaxes/rst.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "restructuredtext",
+        "aliases": [
+          "reStructuredText"
+        ],
+        "extensions": [
+          ".rst"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

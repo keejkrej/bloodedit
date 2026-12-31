@@ -1,0 +1,131 @@
+namespace bloodedit
+
+struct ExtensionPage {
+    root: str
+    pane: u64 = 0
+    top: u64 = 0
+}
+
+struct ExtensionIcons {
+    theme: ui.ImageId = ui.ImageId.none()
+    language: ui.ImageId = ui.ImageId.none()
+}
+
+// These two Code OSS artwork files ship with the application. External
+// extension icons and URLs never enter the image or SVG parser.
+fn ExtensionIcons.load(mut icons: ExtensionIcons, mut r: ui.app.Runner<ui.app.Main, Msg>, root: str) needs { std.sys.Fs, ui.WindowHost } {
+    let empty = ui.ImageId.none()
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(join(root, "theme-icon.png"), 65536) ?? return
+    let img = image.decode(bytes.view_of(), picture_caps()) ?? return
+    let id = empty
+    let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(empty, img.pixels, img.w.to_u64(), img.h.to_u64()) }
+    icons.theme = id
+    let data = std.sys.Fs.read_regular_bounded_nofollow(join(root, "language-icon.svg"), 65536) ?? return
+    let icon = svg.render(data.view_of(), 256, 256) ?? return
+    let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(empty, icon.pixels, 256, 256) }
+    icons.language = id
+}
+
+fn Addons.index_for(a: Addons, root: str) -> Option<u64> {
+    for i in 0..a.items.len() { if a.items[i].root == root { return .Some(i) } }
+    .None
+}
+
+fn Workbench.extension_menu(s: Workbench) -> Vec<Choice> {
+    let index = s.addons.gear
+    let items: Vec<Choice> = []
+    if index >= s.addons.items.len() { return move items }
+    let entry = s.addons.items[index]
+    items.push(item("Extension Details", .Extension(index)))
+    if entry.themes > 0 && !entry.disabled { items.push(item("Set Color Theme", .ExtensionTheme(index))) }
+    items.push(item(if entry.disabled { "Enable" } else { "Disable" }, .ExtensionToggle(index)))
+    if s.managed(entry) { items.push(item("Uninstall", .UninstallVsix(index))) }
+    items.push(item("Copy Extension ID", .ExtensionId(index)))
+    items.push(item("Reveal Extension in File Explorer", .ExtensionReveal(index)))
+    move items
+}
+
+fn Workbench.extension_toggle(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.addons.items.len() { return }
+    let id = s.addons.items[index].id.clone()
+    let disabled = s.addons.items[index].disabled
+    s.cancel()
+    if disabled {
+        let ids: Vec<str> = []
+        for existing in s.prefs.disabled_extensions { if existing != id { ids.push(existing.clone()) } }
+        s.prefs.disabled_extensions = move ids
+    } else { s.prefs.disabled_extensions.push(move id) }
+    s.profile_dirty = true
+    s.discover()
+    if s.theme_named(s.theme_name).is_none() {
+        let name = if s.light { "Light 2026" } else { "Dark 2026" }
+        let _ = s.use_theme(name)
+        s.preferences_changed(.ToggleTheme)
+    }
+}
+
+fn Workbench.extension_filter(mut s: Workbench, index: u64) {
+    let terms = ["", "@builtin", "@installed", "@disabled", "@enabled", "@category:themes", "@category:languages", "@category:snippets"]
+    if index >= terms.len { return }
+    s.side_visible = true
+    s.side = .Extensions
+    s.pick(.ExtensionFilter, terms[index])
+    s.prompt.navigate(.Bottom, false)
+}
+
+fn Workbench.extension_theme(mut s: Workbench, index: u64) {
+    if index >= s.addons.items.len() || s.addons.items[index].disabled || s.addons.items[index].labels.is_empty() { return }
+    let label = s.addons.items[index].labels[0].clone()
+    s.pick(.Theme)
+    for i in 0..s.choices.len() {
+        if s.choices[i].title == label { s.select_choice(i); break }
+    }
+}
+
+fn Workbench.extension_apply(mut s: Workbench, theme: u64) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let .Some(page) = s.tabs[s.active].extension else { return }
+    let .Some(i) = s.addons.index_for(page.root) else { return }
+    if s.addons.items[i].disabled || theme >= s.addons.items[i].labels.len() { return }
+    let name = s.addons.items[i].labels[theme].clone()
+    if s.use_theme(name) { s.preferences_changed(.ToggleTheme) }
+    else { s.notice("Cannot open this color theme.") }
+}
+
+fn Workbench.extension_tab(mut s: Workbench, pane: u64) {
+    if !s.has_file() { return }
+    let .Some(page) = s.tabs[s.active].extension else { return }
+    let root = page.root.clone()
+    s.cancel()
+    s.tabs[s.active].extension = .Some(ExtensionPage { root: move root, pane })
+}
+
+fn Workbench.scroll_extension(mut s: Workbench, index: u64, amount: f32, area: ui.Rect) {
+    if index >= s.tabs.len() { return }
+    let .Some(page) = s.tabs[index].extension else { return }
+    let .Some(i) = s.addons.index_for(page.root) else { return }
+    let entry = s.addons.items[i]
+    let pane = page.pane
+    let root = page.root.clone()
+    let limit = extension_scroll_limit(entry, pane, area)
+    let top = shift_index(page.top, amount, limit)
+    s.tabs[index].extension = .Some(ExtensionPage { root: move root, pane, top })
+}
+
+fn Workbench.extension_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !s.has_file() || mods.cmd || mods.opt || mods.shift { return false }
+    let .Some(page) = s.tabs[s.active].extension else { return false }
+    if key == .Left || key == .Right {
+        let next = if key == .Left || page.pane == 1 { 0u64 } else { 1u64 }
+        s.extension_tab(next)
+        return true
+    }
+    let delta = match key {
+        .PageUp => -8.0f32, .PageDown => 8.0f32, .Up => -1.0f32, .Down => 1.0f32,
+        .Home => -10000.0f32, .End => 10000.0f32, _ => return false
+    }
+    let area = s.dimensions().area
+    let index = s.active
+    s.scroll_extension(index, delta, area)
+    true
+}

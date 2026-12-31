@@ -1,0 +1,132 @@
+namespace editor
+
+/// A display row is a slice of a logical line, measured in cells from
+/// the actual start of the line. Never split a grapheme across two rows.
+@derive(Copy, Eq, Show)
+pub struct Band {
+    pub left: u64
+    pub right: u64
+    pub final_row: bool = false
+}
+
+pub fn wrap_line(text: str, width: u64, tab_size: u64) -> Vec<Band> {
+    wrap_decorated(text, width, tab_size, [], 0.0)
+}
+
+/// Extra display columns occupy space immediately before the grapheme at
+/// each sorted position. Band boundaries stay in document coordinates.
+pub fn wrap_decorated(text: str, width: u64, tab_size: u64, marks: [u64], mark_width: f32) -> Vec<Band> {
+    let extra: Vec<InlineGap> = []
+    for column in marks { extra.push(InlineGap { column, width: mark_width }) }
+    wrap_with_gaps(text, width, tab_size, extra.view_of())
+}
+
+@derive(Copy)
+pub struct InlineGap {
+    pub column: u64
+    pub width: f32
+}
+
+/// Sorted virtual gaps reserve fractional cells without changing the source.
+pub fn wrap_with_gaps(text: str, width: u64, tab_size: u64, marks: [InlineGap]) -> Vec<Band> {
+    let chunks: Vec<Band> = []
+    let extra = 0.0f32
+    let first = 0u64
+    let used = 0u64
+    let available = std.num.max(1u64, width)
+    let at: u64 = 0
+    let x: u64 = 0
+    let left: u64 = 0
+    let last_break: u64 = 0
+    while at < text.len() {
+        let c = std.text.cluster_in(text, at, text.len())
+        let b = text.byte(at)
+        let next = x + if b == 9 { tab_size - x % tab_size } else { c.width }
+        while used < marks.len && marks[used].column < next { extra += marks[used].width; used += 1 }
+        if (next - left).to_f32() + extra > available.to_f32() && x > left {
+            let stop = if last_break > left { last_break } else { x }
+            chunks.push(Band { left, right: stop })
+            left = stop
+            while first < used && marks[first].column < left { extra -= marks[first].width; first += 1 }
+            if first == used { extra = 0.0 }
+            if (next - left).to_f32() + extra > available.to_f32() && x > left {
+                chunks.push(Band { left, right: x })
+                left = x
+                while first < used && marks[first].column < left { extra -= marks[first].width; first += 1 }
+                if first == used { extra = 0.0 }
+            }
+        }
+        x = next
+        if b == 32 || b == 9 || b == 45 || b == 47 { last_break = x }
+        at = c.end
+    }
+    chunks.push(Band { left, right: x, final_row: true })
+    move chunks
+}
+
+@derive(Copy, Eq, Show)
+pub enum FoldKind { Code, Comment, Imports, Region, Manual }
+
+@derive(Copy, Eq, Show)
+pub struct Fold {
+    pub first: u64
+    pub last: u64
+    pub kind: FoldKind = .Code
+    pub level: u64 = 1
+}
+
+/// Indentation ranges follow the next nonblank child. The closing delimiter
+/// at the parent's indentation level remains visible.
+pub fn Buffer.fold_at(b: Buffer, line: u64, tab_size: u64) -> Option<Fold> {
+    if line == 0 || line >= b.lines() { return .None }
+    let text = b.line(line)
+    if text.trim().is_empty() { return .None }
+    let indent = display_width(text[0..indentation(text)], tab_size)
+    let last = line
+    let stop = std.num.min(b.lines(), line + 100000)
+    for i in line + 1..=stop {
+        let child = b.line(i)
+        let first = indentation(child)
+        if first == child.len() { continue }
+        if display_width(child[0..first], tab_size) <= indent { break }
+        last = i
+    }
+    if last > line { .Some(Fold { first: line, last }) } else { .None }
+}
+
+test "wrapping splits at words, then grapheme boundaries using logical tabs" {
+    let rows = wrap_line("abcd efgh🇬🇧abc", 6, 4)
+    assert rows.len() == 3 && rows[0].right == 5 && rows[1].right == 11
+    assert rows[2].left == 11 && rows[2].final_row
+    let tabbed = wrap_line("\ta\tbc", 5, 4)
+    assert tabbed[0].right == 4 && tabbed[1].right == 8
+    let empty = wrap_line("", 4, 4)
+    assert empty.len() == 1 && empty[0].right == 0
+    assert wrap_line("a\u{301}b", 1, 4).len() == 2
+}
+
+test "folding includes internal blank lines but never hides the closing line" {
+    let b = Buffer.new("fn f() {\n    a\n\n    b\n}\n")
+    let .Some(fold) = b.fold_at(1, 4) else { assert false; return }
+    assert fold.last == 4
+    assert b.fold_at(2, 4).is_none()
+}
+
+test "decorated wrapping reserves fractional widths and retains source coordinates" {
+    let chunks = wrap_decorated("a #abc #123", 8, 4, [2, 7], 2.2)
+    assert chunks.len() == 3
+    assert chunks[0].right == 2 && chunks[1].left == 2 && chunks[1].right == 7
+    assert chunks[2].left == 7 && chunks[2].right == 11 && chunks[2].final_row
+    let adjacent = wrap_decorated("abxy", 5, 4, [0, 2], 1.5)
+    assert adjacent.len() == 2 && adjacent[0].right == 2 && adjacent[1].left == 2
+    let wide = wrap_decorated("🇺🇸#abc", 1, 4, [2], 2.5)
+    assert wide.len() == 5 && wide[0].right == 2 && wide[1].left == 2
+}
+
+test "variable-width inline hints share rows with swatches without occupying source cells" {
+    let bands = wrap_with_gaps("abcdefghij", 6, 4,
+        [InlineGap { column: 1, width: 2.5 }, InlineGap { column: 4, width: 1.5 }, InlineGap { column: 5, width: 0.5 }])
+    assert bands.len() == 3 && bands[0].right == 3
+    assert bands[1].left == 3 && bands[1].right == 7
+    assert bands[2].left == 7 && bands[2].right == 10 && bands[2].final_row
+}

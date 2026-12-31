@@ -1,0 +1,156 @@
+namespace bloodedit
+
+// Keep warm servers when moving between languages and workspace folders.
+// The workbench owns the protocol state. The window loop exclusively owns
+// the matching pipes, in the same order, and closes all of them on exit.
+const PARKED_SERVERS: u64 = 3
+
+fn close_language_pipes(move pipes: Vec<Option<std.sys.PipeChild>>) needs { std.sys.Process } {
+    Vec.drain_with(move pipes) { move pipe => end_child(move pipe) }
+}
+
+fn language_key(id: str, root: str) -> str {
+    let group = if shares_server(id, "typescript") { "typescript" } else { id.clone() }
+    "${git_key(root)}\x00$group"
+}
+
+fn LanguageClient.matches(c: LanguageClient, id: str, root: str) -> bool {
+    c.running && same_path(c.root, root) && shares_server(c.language, id)
+}
+
+fn Workbench.discard_server_data(mut s: Workbench, c: LanguageClient) {
+    for doc in c.documents {
+        for i in 0..s.tabs.len() {
+            if s.tabs[i].path != doc.path { continue }
+            s.tabs[i].lenses = LensPage {}
+            s.tabs[i].inlays = InlayPage {}
+            if s.tabs[i].folding.supplied { s.tabs[i].folding = Folding {} }
+            if s.tabs[i].server_version != 0 {
+                s.tabs[i].server_version = 0
+                s.tabs[i].diagnose()
+            }
+        }
+    }
+}
+
+fn Workbench.drop_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.PipeChild>>, i: u64) needs { std.sys.Process } {
+    if i >= s.services.parked.len() { return }
+    end_child(pipes.remove(i) ?? .None)
+    let removed = s.services.parked.remove(i) ?? return
+    s.discard_server_data(removed)
+}
+
+fn Workbench.park_language(mut s: Workbench, mut active: Option<std.sys.PipeChild>, mut pipes: Vec<Option<std.sys.PipeChild>>)
+    needs { std.sys.Process, std.sys.Fs } {
+    if !s.ls.running { return }
+    let _ = s.expire_formats(true)
+    if s.services.parked.len() >= PARKED_SERVERS { s.drop_parked(mut pipes, 0) }
+    if s.ls.current != .None {
+        s.ls.notify("\x24/cancelRequest", "{\"id\":${s.ls.seq}}")
+        s.ls.current = .None
+    }
+    s.ls.pending = .None
+    s.ls.start = false
+    s.ls.tick = false
+    s.ls.cancel_highlights()
+    s.ls.background = true
+    s.services.parked.push(std.mem.replace(mut s.ls, LanguageClient {}))
+    pipes.push_linear(std.mem.replace(mut active, .None))
+}
+
+fn Workbench.pump_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.PipeChild>>, tick: bool)
+    -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let changed = false
+    let i = s.services.parked.len()
+    while i > 0 {
+        i -= 1
+        if !s.retain_language(s.services.parked[i]) {
+            s.drop_parked(mut pipes, i)
+            changed = true
+            continue
+        }
+        if !tick { continue }
+        let parked = std.mem.replace(mut s.services.parked[i], LanguageClient {})
+        let current = std.mem.replace(mut s.ls, move parked)
+        let pipe = std.mem.replace(mut pipes[i], .None)
+        if s.pump_language(mut pipe) { changed = true }
+        s.services.parked[i] = std.mem.replace(mut s.ls, move current)
+        end_child(std.mem.replace(mut pipes[i], move pipe))
+        if !s.services.parked[i].running { s.drop_parked(mut pipes, i) }
+    }
+    changed
+}
+
+fn Workbench.select_language_session(mut s: Workbench, mut active: Option<std.sys.PipeChild>,
+    mut pipes: Vec<Option<std.sys.PipeChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if s.render { return false }
+    if s.ls.stop {
+        let _ = s.services.stopped.insert(language_key(s.ls.language, s.ls.root))
+        return s.pump_language(mut active)
+    }
+    let explicit = s.ls.start
+    s.ls.start = false
+    let changed = false
+    if s.ls.running && !s.retain_language(s.ls) {
+        let _ = s.expire_formats(true)
+        s.stop_language(mut active)
+        changed = true
+    }
+    if s.restricted() {
+        if explicit { s.manage_trust() }
+        return changed || explicit
+    }
+    if !s.has_file() || !s.tabs[s.active].editable_source() || s.tabs[s.active].path.is_empty() {
+        if explicit { s.notice("Open a saved source file first.") }
+        return changed || explicit
+    }
+    let id = language_id(s.tabs[s.active].language_file())
+    let root = s.language_root()
+    if root.is_empty() { return changed }
+    let key = language_key(id, root)
+    if explicit { let _ = s.services.stopped.remove(key) }
+    if !explicit && s.services.previous == key { return changed }
+    s.services.previous = key.clone()
+    let same = s.ls.matches(id, root)
+    if same && !explicit { return changed }
+    if !same {
+        for n in 0..s.services.parked.len() {
+            if !s.services.parked[n].matches(id, root) { continue }
+            let client = s.services.parked.remove(n) ?? break
+            let pipe = pipes.remove(n) ?? .None
+            s.park_language(mut active, mut pipes)
+            s.ls = move client
+            s.ls.background = false
+            end_child(std.mem.replace(mut active, move pipe))
+            return true
+        }
+    }
+    if !explicit && (!s.language_allowed(root) || s.services.stopped.contains(key) || !s.services.configured.contains(id)) { return changed }
+    let .Some((job, options)) = s.language_job() else {
+        if explicit { s.notice("No language server configured for this file. See language-servers.json.") }
+        return explicit || changed
+    }
+    if !explicit && !std.path.is_abs_in(std.path.host_flavor(), job.exe) { return changed }
+    if !same { s.park_language(mut active, mut pipes) }
+    else { let _ = s.expire_formats(true) }
+    s.start_language(move job, options, mut active)
+    if s.ls.running {
+        s.ls.automatic = !explicit
+        let _ = s.pump_language(mut active)
+    }
+    true
+}
+
+fn Workbench.language_frame(mut s: Workbench, mut active: Option<std.sys.PipeChild>,
+    mut pipes: Vec<Option<std.sys.PipeChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if s.render { return false }
+    if !s.services.loaded { let _ = s.load_services() }
+    let tick = s.ls.tick
+    s.ls.tick = false
+    let changed = s.pump_parked(mut pipes, tick)
+    if s.select_language_session(mut active, mut pipes) { changed = true }
+    if (tick || (s.ls.ready && s.ls.pending != .None && s.ls.retry_delay == 0)) && s.ls.running {
+        if s.pump_language(mut active) { changed = true }
+    }
+    changed
+}

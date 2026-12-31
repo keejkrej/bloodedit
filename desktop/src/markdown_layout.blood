@@ -1,0 +1,387 @@
+namespace bloodedit
+
+// Logical measurements follow extensions/markdown-language-features/media/markdown.css.
+// Collect text and boxes once per revision or change of width. Scrolling
+// reuses the measured runs and never invokes the parser or the font host.
+const MD_LINE: f32 = 22.4
+const MD_ITEMS: u64 = 80000
+
+@derive(Copy, Eq)
+enum MdInk { Body, Muted, Link, Keyword, StringLit, Number, Comment, Inline, Background, Border, Header, Quote, Rule }
+
+struct MdItem {
+    at: ui.Rect
+    text: str = ""
+    size: f32 = 14.0
+    face: u8 = ui.FACE_REGULAR
+    ink: MdInk = .Body
+    link: str = ""
+    strike: bool = false
+    embedded: Option<u64> = .None
+    source: bool = false
+}
+
+struct MdRegion {
+    first: u64
+    last: u64
+    y: f32
+    bottom: f32
+    anchor: str = ""
+}
+
+struct MdPage {
+    width: f32 = 0.0
+    height: f32 = 0.0
+    items: Vec<MdItem> = []
+    regions: Vec<MdRegion> = []
+}
+
+struct TextMeter {
+    host: u64 = 0
+    widths: Map<u64, f32> = Map.new()
+}
+
+fn TextMeter.measure(mut m: TextMeter, value: str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    if value.is_empty() { return 0.0 }
+    if face == CODE { return size * 0.5498047 * editor.display_width(value, 4).to_f32() }
+    let seed = (face.to_u64() << 32) | (size * 32.0).to_u64()
+    let key = std.hash.wyhash(value, seed)
+    if m.widths.lookup(key) is .Some(width) { return width }
+    let w = if m.host == 0 { 0.0f32 } else { ui.WindowHost.measure_text(m.host, value.clone(), size, face.to_u64(), "") }
+    if !std.f32.is_finite(w) || w <= 0.0 { w = editor.display_width(value, 4).to_f32() * size * 0.51 }
+    if m.widths.len() < 16384 { m.widths.insert(key, w) }
+    w
+}
+
+fn MdPage.box(mut p: MdPage, x: f32, y: f32, w: f32, h: f32, ink: MdInk) {
+    if w > 0.0 && h > 0.0 && p.items.len() < MD_ITEMS { p.items.push(MdItem { at: rect(x, y, w, h), ink }) }
+}
+
+priv fn md_face(run: MdRun, bold: bool) -> u8 {
+    if run.code { CODE } else if bold || run.strong { ui.FACE_BOLD } else if run.italic { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+}
+
+priv fn md_ink(run: MdRun) -> MdInk {
+    if !run.link.is_empty() { .Link } else if run.code { .Muted } else { .Body }
+}
+
+priv fn MdPage.prose(mut p: MdPage, mut m: TextMeter, runs: [MdRun], x: f32, y: f32, w: f32,
+    size: f32, line: f32, bold: bool) -> f32 needs { ui.WindowHost } {
+    let cx = x
+    let cy = y
+    let gap = 0.0f32
+    let right = x + w
+    let image_last = false
+    for run in runs {
+        if run.embedded is .Some(img) {
+            if cx > x { cy += line }
+            let scale = std.f32.min(1.0, w / img.width)
+            let iw = std.f32.max(1.0, std.f32.round(img.width * scale))
+            let ih = std.f32.max(1.0, std.f32.round(img.height * scale))
+            p.items.push(MdItem { at: rect(x, cy, iw, ih), text: run.text.clone(), embedded: .Some(img.slot), link: run.link.clone() })
+            cx = x
+            cy += ih + 6.0
+            gap = 0.0
+            image_last = true
+            continue
+        }
+        if !run.text.trim().is_empty() { image_last = false }
+        let face = if bold && size > 14.0 && !run.code { ui.FACE_SEMIBOLD } else { md_face(run, bold) }
+        let ink = md_ink(run)
+        let pad = if run.code { 3.0f32 } else { 0.0f32 }
+        let at: u64 = 0
+        while at < run.text.len() && p.items.len() < MD_ITEMS {
+            let b = run.text.byte(at)
+            if b == 10 { cy += line; cx = x; gap = 0.0; at += 1; continue }
+            if b == 32 || b == 9 { gap = m.measure(" ", size, face); at += 1; continue }
+            let start = at
+            while at < run.text.len() && run.text.byte(at) > 32 { at += 1 }
+            if at == start { at += 1; continue }
+            let word = run.text[start..at].clone()
+            let width = m.measure(word, size, face)
+            if cx > x && cx + gap + width + pad * 2.0 > right { cy += line; cx = x }
+            if cx > x { cx += gap }
+            gap = 0.0
+            let pos: u64 = 0
+            while pos < word.len() && p.items.len() < MD_ITEMS {
+                let end = word.len()
+                let advance = width
+                if width + 2.0 * pad > w {
+                    end = pos
+                    advance = 0.0
+                    while end < word.len() {
+                        let c = std.text.cluster_in(word, end, word.len())
+                        let step = m.measure(word[end..c.end].clone(), size, face)
+                        if end > pos && advance + step + 2.0 * pad > w { break }
+                        end = c.end
+                        advance += step
+                    }
+                }
+                if run.code { p.box(cx, cy + 2.0, advance + 2.0 * pad, line - 4.0, .Inline) }
+                let at_text = rect(cx + pad, cy, advance + 2.0, line)
+                p.items.push(MdItem {
+                    at: at_text, text: word[pos..end].clone(), size, face, ink,
+                    strike: run.strike, link: run.link.clone()
+                })
+                cx += advance + 2.0 * pad
+                pos = end
+                if pos < word.len() { cy += line; cx = x }
+            }
+        }
+    }
+    if image_last { cy } else { cy + line }
+}
+
+priv fn MdPage.code_block(mut p: MdPage, b: MdBlock, x: f32, top: f32, w: f32) -> f32 {
+    let bg = p.items.len()
+    p.box(x, top, w, 1.0, .Background)
+    let y = top + 17.0
+    let lexer = syntax.start(b.language)
+    let spans: Vec<syntax.Span> = []
+    let lines = b.code.split("\n")
+    let width = std.f32.max(1.0, w - 34.0)
+    for i in 0..lines.len() {
+        if i + 1 == lines.len() && lines[i].is_empty() && i != 0 { break }
+        let text = lines[i].replace("\t", "    ")
+        spans.clear()
+        syntax.lex_line(mut lexer, text, mut spans)
+        let left = 0.0f32
+        for span in spans {
+            let ink: MdInk = match span.tone {
+                .Keyword => .Keyword
+                .StringLit => .StringLit
+                .Number => .Number
+                .Comment => .Comment
+                _ => .Body
+            }
+            let at = span.start
+            while at < span.end && p.items.len() < MD_ITEMS {
+                let end = at
+                let pixels = 0.0f32
+                while end < span.end {
+                    let cluster = std.text.cluster_in(text, end, span.end)
+                    let step = cluster.width.to_f32() * 7.697266
+                    if left + pixels + step > width {
+                        if end > at { break }
+                        y += 20.0
+                        left = 0.0
+                    }
+                    pixels += step
+                    end = cluster.end
+                }
+                if span.tone != .Space {
+                    p.items.push(MdItem { at: rect(x + 17.0 + left, y, pixels + 2.0, 20.0),
+                        text: text[at..end].clone(), face: CODE, ink })
+                }
+                left += pixels
+                at = end
+            }
+        }
+        y += 20.0
+        if p.items.len() >= MD_ITEMS { break }
+    }
+    y += 17.0
+    if bg < p.items.len() { p.items[bg].at.h = y - top }
+    y
+}
+
+priv fn MdPage.table_block(mut p: MdPage, mut m: TextMeter, b: MdBlock, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let n = b.columns.len()
+    if n == 0 { return y }
+    let widths: Vec<f32> = []
+    let actual: Vec<f32> = []
+    for _ in 0..n { widths.push(32.0) }
+    for i in 0..b.cells.len() {
+        let width = 0.0f32
+        for run in b.cells[i].runs {
+            width += m.measure(run.text, 14.0, md_face(run, i < n)) + if run.code { 6.0f32 } else { 0.0f32 }
+        }
+        actual.push(width)
+        let j = i % n
+        widths[j] = std.f32.max(widths[j], width + 20.0)
+    }
+    let total = 0.0f32
+    for amount in widths { total += amount }
+    if total > w {
+        let budget = w
+        for j in 0..n {
+            let min = std.f32.min(38.0, budget / (n - j).to_f32())
+            let amount = std.f32.max(min, widths[j] * w / total)
+            widths[j] = std.f32.min(amount, budget - min * (n - j - 1).to_f32())
+            budget -= widths[j]
+        }
+        total = w
+    }
+    let cy = y
+    for row in 0..(b.cells.len() / n) {
+        let bottom = cy + MD_LINE + 10.0
+        let cx = x
+        for j in 0..n {
+            let i = row * n + j
+            let pad = std.f32.min(10.0, widths[j] * 0.18)
+            let avail = std.f32.max(1.0, widths[j] - 2.0 * pad)
+            let spare = std.f32.max(0.0, avail - actual[i])
+            let dx = match b.columns[j] { .Right => spare, .Center => spare / 2.0, _ => 0.0f32 }
+            if widths[j] >= 13.0 {
+                let end = p.prose(mut m, b.cells[i].runs, cx + pad + dx, cy + 5.0, avail - dx + 0.5, 14.0, MD_LINE, row == 0)
+                bottom = std.f32.max(bottom, end + 5.0)
+            }
+            cx += widths[j]
+        }
+        if (row + 1) * n < b.cells.len() {
+            p.box(x, bottom, total, 1.0, if row == 0 { .Header } else { .Rule })
+            bottom += 1.0
+        }
+        cy = bottom
+    }
+    cy
+}
+
+priv fn md_slug(runs: [MdRun]) -> str {
+    let value = ""
+    for run in runs {
+        for c in run.text.chars() {
+            if c == 32 || c == 9 { value.push("-") }
+            else if c >= 128 || c == 45 || c == 95 || c >= 48 && c <= 57 ||
+                c >= 65 && c <= 90 || c >= 97 && c <= 122 { value.push_char(c) }
+        }
+    }
+    std.text.lower(value)
+}
+
+fn markdown_layout(blocks: [MdBlock], width: f32, host: u64) -> MdPage needs { ui.WindowHost } {
+    let p = MdPage { width }
+    let meter = TextMeter { host }
+    let used: Set<str> = Set.new()
+    let next: Map<str, u64> = Map.new()
+    let inset = std.f32.min(52.0, std.f32.max(10.0, width * 0.145))
+    let body = std.f32.max(30.0, width - 2.0 * inset - 15.0)
+    let y = 14.0f32
+    let gap = 0.0f32
+    let prior_tight = false
+    for b in blocks {
+        if p.items.len() >= MD_ITEMS { break }
+        let heading = b.kind is .Heading(_)
+        let margin = if heading && b.kind != .Heading(1) { 24.0f32 } else { 0.0f32 }
+        if prior_tight && b.tight { gap = 0.0 }
+        prior_tight = b.tight
+        y += std.f32.max(margin, gap)
+        let top = y
+        let indent = std.f32.min(body * 0.45, b.depth.to_f32() * 40.0)
+        let quote = std.f32.min(body * 0.25, b.quote.to_f32() * 15.0)
+        let x = inset + indent + quote
+        let w = std.f32.max(12.0, body - indent - quote - if b.quote > 0 { 16.0f32 } else { 0.0f32 })
+        let bg = p.items.len()
+        if b.quote > 0 {
+            p.box(inset + indent, y, body - indent, 1.0, .Quote)
+            p.box(inset + indent, y, 5.0, 1.0, .Border)
+        }
+        let extra = 0.0f32
+        if !b.marker.is_empty() {
+            let marker_width = meter.measure(b.marker, 14.0, ui.FACE_REGULAR)
+            if b.marker.contains("[") { extra = marker_width - 6.0 }
+            let start = std.f32.max(0.0, x + extra - marker_width - 4.0)
+            p.items.push(MdItem { at: rect(start, y, marker_width + 2.0, MD_LINE), text: b.marker.clone() })
+        }
+        let anchor = ""
+        match b.kind {
+            .Heading(level) => {
+                let size = match level {
+                    1 => 28.0f32, 2 => 21.0f32, 3 => 17.5f32, 4 => 14.0f32, 5 => 12.25f32, _ => 11.9f32
+                }
+                y = p.prose(mut meter, b.runs, x, y, w, size, size * 1.25, true)
+                if level <= 2 {
+                    y += size * 0.3
+                    p.box(x, y, w, 1.0, .Rule)
+                    y += 1.0
+                }
+                let base_name = md_slug(b.runs)
+                anchor = base_name.clone()
+                let id = next.lookup(base_name) ?? 0
+                while !used.insert(anchor.clone()) { id += 1; anchor = "$base_name-$id" }
+                next.insert(base_name, id)
+                gap = 16.0
+            }
+            .Rule => { p.box(x, y, w, 2.0, .Rule); y += 2.0; gap = 14.0 }
+            .Code => { y = p.code_block(b, x, y, w); gap = 14.0 }
+            .Table => { y = p.table_block(mut meter, b, x, y, w); gap = 9.8 }
+            .Paragraph | .Quote => {
+                y = p.prose(mut meter, b.runs, x + extra, y, w - extra, 14.0, MD_LINE, false)
+                gap = if b.depth > 0 { 9.8f32 } else { 16.0f32 }
+            }
+        }
+        if bg + 1 < p.items.len() && b.quote > 0 {
+            p.items[bg].at.h = y - top
+            p.items[bg + 1].at.h = y - top
+        }
+        p.regions.push(MdRegion { first: b.at, last: b.end, y: top, bottom: y, anchor: move anchor })
+    }
+    p.height = y + 14.0
+    move p
+}
+
+test "Markdown wraps graphemes and records unique heading anchors and source regions" {
+    provide { ui.WindowHost } {
+        let blocks = markdown_blocks("# Hello!\n\n# Hello!\n\n# Hello-1\n\n# Hello!\n\n**long** [label](#hello) 🦊字字字字字字字字字字字")
+        let page = markdown_layout(blocks, 600.0, 0)
+        let narrow = markdown_layout(blocks, 110.0, 0)
+        assert page.regions.len() == 5 && page.regions[0].y == 14.0
+        assert page.regions[0].anchor == "hello" && page.regions[1].anchor == "hello-1"
+        assert page.regions[2].anchor == "hello-1-1" && page.regions[3].anchor == "hello-2"
+        assert page.regions[4].first == blocks[4].at && page.regions[4].bottom < page.height
+        assert narrow.height > page.height && narrow.items.len() > page.items.len()
+    }
+}
+
+// Language-server hovers share the preview's text measurement and wrapping.
+// They do not resolve images or execute links provided in server responses.
+fn hover_layout(blocks: [MdBlock], width: f32, host: u64, font: f32) -> MdPage needs { ui.WindowHost } {
+    let page = MdPage {}
+    let height = font + 6.0
+    let cell = font * 0.5498047
+    let columns = std.num.max(1u64, (width / cell).to_u64())
+    let meter = TextMeter { host }
+    let y = 0.0f32
+    let previous_code = false
+    for b in blocks {
+        if page.items.len() >= 8192 { break }
+        if y != 0.0 {
+            y += if previous_code && b.kind == .Code { 2.0f32 } else { 6.0f32 }
+        }
+        let x = std.f32.min(b.depth.to_f32() * 18.0, width * 0.25)
+        let w = width - x
+        if !b.marker.is_empty() { page.items.push(MdItem { at: rect(std.f32.max(0.0, x - 16.0), y, 16.0, 20.0), text: b.marker.clone() }) }
+        match b.kind {
+            .Code => {
+                let lines = b.code.split("\n")
+                for i in 0..lines.len() {
+                    if i + 1 == lines.len() && lines[i].is_empty() && i != 0 { break }
+                    let line = lines[i].replace("\t", "    ")
+                    let start = 0u64
+                    for band in editor.wrap_line(line, columns, 4) {
+                        let count = band.right - band.left
+                        let end = if band.final_row { line.len() } else { start + editor.display_byte(line[start..].clone(), count, 4) }
+                        page.items.push(MdItem { at: rect(x, y, count.to_f32() * cell + 2.0, height),
+                            text: line[start..end].clone(), source: true, face: CODE, size: font })
+                        start = end
+                        y += height
+                    }
+                    if page.items.len() >= 8192 { break }
+                }
+            }
+            .Table => y = page.table_block(mut meter, b, x, y, w)
+            .Rule => { page.box(0.0, y, width, 1.0, .Rule); y += 1.0 }
+            .Heading(_) => y = page.prose(mut meter, b.runs, x, y, w, font, height, true)
+            _ => y = page.prose(mut meter, b.runs, x, y, w, font, height, false)
+        }
+        previous_code = b.kind == .Code
+    }
+    let right = 0.0f32
+    for item in page.items {
+        if item.ink == .Rule { continue }
+        right = std.f32.max(right, item.at.x + item.at.w)
+    }
+    page.width = std.f32.min(width, std.f32.max(114.0, right))
+    page.height = y
+    move page
+}

@@ -1,0 +1,208 @@
+namespace textmate
+
+// Translate a few differences between TextMate's Oniguruma dialect and
+// Blood's bounded backtracking matcher. No grammar-provided code is loaded.
+fn adapt_pattern(source: str) -> str {
+    let text = source.clone()
+    if text.contains("\\x{") && text.contains(" ") {
+        let start: u64 = 0
+        let result = ""
+        while start < text.len() {
+            let at = text[start..].find("\\x{") ?? break
+            let i = start + at
+            let end = text[i+3..].find("}") ?? break
+            let stop = i + 3 + end
+            result.push(text[start..i])
+            let digits = text[i+3..stop].clone()
+            for hex in digits.split(" ") {
+                if !hex.is_empty() { result.push("\\x{$hex}") }
+            }
+            start = stop + 1
+        }
+        result.push(text[start..])
+        text = move result
+    }
+    // Text is valid UTF-8. Surrogates cannot occur in a scalar class.
+    if text.contains("\\p{Surrogate}") { text = text.replace("\\p{Surrogate}", "") }
+    if text.contains("\\p{Cntrl}") { text = text.replace("\\p{Cntrl}", "\\p{Cc}") }
+    if text.contains("[^") && text.contains("]]") { text = class_unions(text) }
+    if text.contains("\\g<") { text = expand_calls(text) }
+    text
+}
+
+fn compile(pattern: str) -> Option<regex.PcreMatcher> {
+    let matcher = try { regex.compile_pcre(pattern)? }
+        catch { regex.Refused { why, .. } => {
+            if !why.starts_with("lookbehind must") { return .None }
+            let bounded = bound_lookbehind(pattern)
+            regex.compile_pcre(bounded) ?? return .None
+        } }
+    .Some(move matcher)
+}
+
+// Oniguruma accepts unbounded whitespace in lookbehind. Restrict only the
+// assertion's lookback, preserving all other repetition and matching order.
+fn bound_lookbehind(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let inside: u64 = 0
+    let class: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 92 { i += 2; continue }
+        if c == 91 { class += 1 }
+        else if class != 0 && c == 93 { class -= 1 }
+        else if class == 0 {
+            if c == 40 {
+                if inside > 0 || text[i..].starts_with("(?<=") || text[i..].starts_with("(?<!") { inside += 1 }
+            } else if c == 41 { inside = inside.saturating_sub(1) }
+            else if inside > 0 && (c == 42 || c == 43) && i > 0 && text.byte(i-1) != 42 && text.byte(i-1) != 43 {
+                out.push(text[from..i])
+                out.push(if c == 42 { "{0,96}" } else { "{1,96}" })
+                from = i + 1
+            }
+        }
+        i += 1
+    }
+    out.push(text[from..])
+    out
+}
+
+struct Subroutine {
+    start: u64
+    body: u64
+    stop: u64 = 0
+    name: str = ""
+}
+
+// Grammar subroutines describe balanced constructs such as List<List<T>>.
+// Expand a bounded number of levels, keeping the outer capture indices stable.
+fn subroutines(text: str) -> Vec<Subroutine> {
+    let groups: Vec<Subroutine> = []
+    let nesting: Vec<u64> = []
+    let class: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 92 { i += 2; continue }
+        if c == 91 { class += 1 }
+        else if c == 93 { class = class.saturating_sub(1) }
+        else if class == 0 && c == 40 {
+            let capture: u64 = 0
+            let named = text[i..].starts_with("(?<") && !text[i..].starts_with("(?<=") && !text[i..].starts_with("(?<!")
+            if named || !text[i..].starts_with("(?") {
+                let body = i + 1
+                let name = ""
+                if named {
+                    let end = text[i + 3..].find(">") ?? break
+                    name = text[i + 3..i + 3 + end].clone()
+                    body = i + 4 + end
+                }
+                groups.push(Subroutine { start: i, body, name: move name })
+                capture = groups.len()
+            }
+            nesting.push(capture)
+        } else if class == 0 && c == 41 && !nesting.is_empty() {
+            let n = nesting.pop() ?? break
+            if n > 0 { groups[n - 1].stop = i }
+        }
+        i += 1
+    }
+    groups
+}
+
+fn inline_calls(text: str, groups: [Subroutine], lo: u64, hi: u64, levels: u64, outer: bool, mut out: str) -> bool {
+    let start = lo
+    let i = lo
+    while i < hi {
+        if out.len() > 32768 { return false }
+        let c = text.byte(i)
+        if c == 92 && text[i..].starts_with("\\g<") {
+            let end = text[i+3..hi].find(">") ?? return false
+            let label = text[i+3..i+3+end]
+            let number = std.num.parse_u64(label) ?? 0
+            let idx = if number != 0 { number - 1 } else {
+                for j in 0..groups.len { if groups[j].name == label { break j } } else { groups.len }
+            }
+            if idx >= groups.len || groups[idx].stop < groups[idx].body { return false }
+            out.push(text[start..i])
+            if levels == 0 { out.push("(?!)") }
+            else {
+                out.push("(?:")
+                if !inline_calls(text, groups, groups[idx].body, groups[idx].stop, levels - 1, false, mut out) { return false }
+                out.push(")")
+            }
+            i += 4 + end
+            start = i
+            continue
+        }
+        if c == 92 { i += 2; continue }
+        if !outer && c == 40 {
+            for group in groups {
+                if group.start != i { continue }
+                out.push(text[start..i])
+                out.push("(?:")
+                i = group.body - 1
+                start = group.body
+                break
+            }
+        }
+        i += 1
+    }
+    out.push(text[start..hi])
+    out.len() <= 32768
+}
+
+fn expand_calls(text: str) -> str {
+    let groups = subroutines(text)
+    for levels in [4u64, 2u64, 1u64, 0u64] {
+        let out = ""
+        if inline_calls(text, groups, 0, text.len(), levels, true, mut out) { return out }
+    }
+    text.clone()
+}
+
+// Oniguruma accepts the union of a scalar class with a nested negated
+// class. PCRE treats the second opening bracket as a literal. Translate
+// [A[^B]] to (?:[A]|[^B]) without adding a capturing group.
+fn class_unions(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 92 { i += 2; continue }
+        if c != 91 { i += 1; continue }
+        let start = i
+        i += 1
+        if i < text.len() && text.byte(i) == 94 { i += 1 }
+        if i < text.len() && text.byte(i) == 93 { i += 1 }
+        let inner = start
+        while i < text.len() {
+            if text.byte(i) == 92 { i += 2; continue }
+            if text.byte(i) == 93 { break }
+            if text.byte(i) == 91 && text[i..].starts_with("[^") { inner = i }
+            i += 1
+        }
+        if inner > start + 1 && text.byte(start + 1) != 94 && i + 1 < text.len() && text.byte(i + 1) == 93 {
+            out.push(text[from..start])
+            out.push("(?:")
+            if inner > start + 2 && text.byte(inner - 1) == 38 && text.byte(inner - 2) == 38 {
+                out.push("(?=")
+                out.push(text[start..inner - 2])
+                out.push("])")
+            } else {
+                out.push(text[start..inner])
+                out.push("]|")
+            }
+            out.push(text[inner..i + 1])
+            out.push(")")
+            from = i + 2
+            i += 1
+        }
+        i += 1
+    }
+    out.push(text[from..])
+    out
+}

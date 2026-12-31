@@ -1,0 +1,195 @@
+namespace bloodedit
+
+fn Workbench.spawn_window(s: Workbench) -> bool needs { std.sys.Process } {
+    let binary = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.command(binary)
+    cmd.args.push("--new-window")
+    if s.home.is_empty() { cmd.args.push("--no-profile") }
+    else {
+        let current = s.profiles.next.is_empty()
+        let name = if current { s.profiles.name.clone() } else { s.profiles.next.clone() }
+        if name != "Default" { cmd.args.push("--profile"); cmd.args.push(move name) }
+        if !current && !s.tree.root.is_empty() {
+            cmd.args.push("--")
+            if !s.tree.workspace.is_empty() { cmd.args.push(s.tree.workspace.clone()) }
+            else if s.tree.grouped() {
+                for project in s.tree.projects { cmd.args.push(project.path.clone()) }
+            } else { cmd.args.push(s.tree.root.clone()) }
+        }
+    }
+    if !s.window_path.is_empty() { cmd.args.push("--"); cmd.args.push(s.window_path.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true
+    }) ?? return false
+    match std.sys.IoChild.detach(move child) {
+        .Ok { .. } => true
+        .Err { error: std.sys.IoDetachError { child: handle, .. } } => { handle.abort(); false }
+    }
+}
+
+fn menu_break(group: u64, action: Action) -> bool {
+    match group {
+        0 => action == .Open || action == .AddFolder || action == .Save || action == .ToggleAutoSave || action == .Revert || action == .Quit
+        1 => action == .Cut || action == .Find || action == .SearchFiles || action == .Comment || action == .Suggest || action == .FoldHere
+        2 => action == .CopyUp || action == .CursorUp || action == .SwitchModifier
+        3 => action == .Activity(.Explorer) || action == .ShowProblems || action == .ToggleSide || action == .Fullscreen
+        4 => action == .GoLine || action == .GoDefinition || action == .NextTab
+        5 => action == .StepOver || action == .Breakpoint(0) || action == .DebugRepl
+        6 => action == .SplitTerminal || action == .NextTerminal || action == .RunTask
+        9 => action == .GoDefinition || action == .Commands || action == .Cut || action == .RenameSymbol || action == .ShowHover
+        10 => action == .SelectCompare || action == .ComparePair || action == .FileReferences || action == .SearchName || action == .OpenTimeline || action == .CopyPath ||
+            action == .Cut || action == .Rename || action == .Refresh
+        11 => action == .CopyPath || action == .ReopenWith || action == .RevealFile || action == .Pin ||
+            action == .Split || action == .CopyWindow || action == .SearchName
+        16 | 17 => action == .Keep || action == .CopyPath || action == .Close
+        14 => action == .Split || action == .ToggleMinimap
+        15 => action == .ToggleOutline
+        20 => action == .ImportProfile || action == .LanguageConfig || action == .RevealProfile
+        21 => action == .Profiles || action == .ExportProfile
+        23 => action == .ImageIn
+        34 => action is .LanguageAutomatic(_) || action == .LanguageConfig || action == .ShowHover
+        31 => action == .HistoryAction(.Select) || action == .HistoryAction(.Show) || action == .HistoryAction(.Reveal) || action == .HistoryAction(.Rename)
+        _ => false
+    }
+}
+
+fn Workbench.checked_item(s: Workbench, action: Action) -> bool {
+    match action {
+        .ToggleColumn => s.active_options().editor.column_select,
+        .TimelineSaved => s.versions.show_saved, .TimelineGit => s.versions.show_git,
+        .ToggleAutoSave => s.prefs.auto_save, .ToggleSide => s.side_visible, .ToggleAuxiliary => s.aux.visible, .TogglePanel => s.panel_visible,
+        .ToggleNumbers => s.numbers, .ToggleWrap => s.wrap, .ToggleMinimap => s.minimap,
+        .SortOutline(n) => n == s.prefs.outline_order,
+        .FollowOutline => s.prefs.outline_follow, .OutlineNumbers => s.prefs.outline_numbers,
+        .ToggleOutline => s.outline, .ToggleTimeline => s.timeline, .Zen => s.zen,
+        .Pin => s.has_file() && s.tabs[s.active].pinned,
+        .ProblemErrors => s.problems.errors, .ProblemWarnings => s.problems.warnings, .ProblemInfo => s.problems.info,
+        .SourceChanges => s.repo.view.changes, .SourceGraph => s.repo.view.graph_visible, .SourceRepos => s.repo.view.repositories,
+        .CurrentProblems => s.problems.current_only,
+        _ => false
+    }
+}
+
+fn menu_anchor(s: Workbench, l: Layout, index: u64, width: f32, height: f32) -> ui.Rect {
+    let x = s.anchor_x
+    let y = s.anchor_y
+    if index < 9 {
+        x = menu_x(std.num.min(index, menu_count(l.w)))
+        y = 29.0
+    } else if index == 20 || index == 21 {
+        x = l.sidebar.x + 40.0
+        y = l.sidebar.y + l.sidebar.h - height - if index == 20 { 48.0f32 } else { 2.0f32 }
+    } else if index == 34 { x -= width - 18.0; y -= height }
+    else if index == 31 { if y + height > l.h { y -= height } }
+    else if index >= 14 && index != 23 && index != 24 { x -= width - 18.0 }
+    rect(std.f32.clamp(x, 2.0, l.w - width - 2.0), std.f32.clamp(y, 2.0, std.f32.max(2.0, l.h - height - 4.0)), width, height)
+}
+
+fn draw_menu(s: Workbench, l: Layout, mut p: Surface, menu: u64) {
+    let t = p.t
+    let n = s.choices.len()
+    let last = std.num.min(n, s.first + s.max_choices())
+    let width = if menu == 31 { 246.0f32 } else if menu == 24 { 163.0f32 } else if menu == 8 { 183.0f32 } else if menu == 0 || menu == 10 || menu == 11 { 332.0f32 } else if menu == 9 { 304.0f32 } else if menu == 2 { 339.0f32 } else if menu == 21 { 302.0f32 } else if menu == 20 { 348.0f32 } else { 279.0f32 }
+    let height = 12.0f32
+    let breaks: u64 = 0
+    for i in s.first..last {
+        let c = s.choices[i]
+        height += 24.0
+        if i > s.first && menu_break(menu, c.action) { breaks += 1 }
+        width = std.f32.max(width, 70.0 + 6.7 * editor.display_width(c.title, 4).to_f32() + 6.1 * c.shortcut.len().to_f32())
+    }
+    let gap = std.f32.clamp((l.h - 37.0 - height) / std.num.max(1u64, breaks).to_f32(), 0.0, 11.0)
+    height += gap * breaks.to_f32()
+    let at = menu_anchor(s, l, menu, std.f32.min(width, l.w - 8.0), height)
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    if menu < 9 {
+        let visible = menu_count(l.w)
+        for i in 0..visible { p.target(rect(menu_x(i), 4.0, MENU_WIDTH[i], 26.0), .Menu(i)) }
+        if visible < 8 { p.target(rect(menu_x(visible), 4.0, 38.0, 26.0), .Menu(8)) }
+    }
+    shadow(mut p, at)
+    let y = at.y + 6.0
+    for i in s.first..last {
+        let c = s.choices[i]
+        if i > s.first && menu_break(menu, c.action) {
+            if gap >= 2.0 { p.box(rect(at.x + 1.0, y + std.f32.round(gap * 0.5), at.w - 2.0, 1.0), t.key) }
+            y += gap
+        }
+        let row = rect(at.x + 5.0, y, at.w - 10.0, 24.0)
+        let active = s.menu_hot && s.selected == i
+        let color = if active { 0xffffffu32 } else { t.text }
+        if active { p.box(row, t.accent, 4.0) }
+        p.target(row, .Command(i))
+        if s.checked_item(c.action) { p.icon(rect(row.x + 4.0, y, 18.0, 24.0), "check", color, 15.0) }
+        let right = at.x + at.w - 29.0
+        let shortcut = shortcut_label(c.shortcut)
+        let sw = shortcut.len().to_f32() * 6.8 + 5.0
+        p.text(rect(row.x + 26.0, y, right - row.x - 26.0 - sw, 24.0), c.title, color)
+        if c.action is .Menu(_) {
+            p.icon(rect(right + 1.0, y, 17.0, 24.0), "chevron-right", color, 14.0)
+        } else if !c.shortcut.is_empty() {
+            p.text(rect(right - sw, y, sw, 24.0), shortcut, if active { color } else { t.secondary }, 12.5, ui.FACE_REGULAR, .Right)
+        }
+        y += 24.0
+    }
+    if last < n || s.first > 0 {
+        let h = height - 12.0
+        let thumb = h * (last - s.first).to_f32() / n.to_f32()
+        let top = at.y + 6.0 + h * s.first.to_f32() / n.to_f32()
+        p.box(rect(at.x + at.w - 5.0, top, 4.0, thumb), t.secondary, 2.0)
+    }
+}
+
+test "responsive menus retain access to every label and let the pointer move between menus" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        assert menu_count(740.0) == 0 && menu_count(940.0) == 3 && menu_count(1024.0) == 4
+        assert menu_count(1136.0) == 5 && menu_count(1280.0) == 6 && menu_count(1440.0) == 8
+        for width in [540.0f32, 640.0, 740.0, 1024.0, 1280.0, 1600.0] {
+            s.width = width
+            let l = s.dimensions()
+            let (x, w) = title_search(width)
+            assert x + w <= title_right(width) - 106.0
+            let p = render(s, l)
+            assert p.hit(x + w * 0.5, 17.0) == .QuickOpen
+            let count = menu_count(width)
+            if count == 8 { continue }
+            assert p.hit(menu_x(count) + 10.0, 17.0) == .Menu(8)
+            s.command(.Menu(8))
+            assert s.choices.len() == 8 - count
+            s.accept(0)
+            assert s.mode == .Menu(count)
+            s.cancel()
+        }
+        s.width = 1280.0
+        s.command(.Menu(0))
+        handle(mut s, .Move { x: 81.0, y: 17.0, action: .Menu(1) })
+        assert s.mode == .Menu(1) && s.choices[0].action == .Undo
+    }
+}
+
+fn Workbench.selection_menu(s: Workbench) -> Vec<Choice> {
+    let modifier = if s.active_options().editor.ctrl_cursors { "Alt" } else { "Ctrl" }
+    [
+        item("Select All", .SelectAll, "Ctrl+A"),
+        item("Expand Selection", .ExpandSelection, "Shift+Alt+Right"),
+        item("Shrink Selection", .ShrinkSelection, "Shift+Alt+Left"),
+        item("Copy Line Up", .CopyUp, "Shift+Alt+Up"), item("Copy Line Down", .CopyDown, "Shift+Alt+Down"),
+        item("Move Line Up", .LineUp, "Alt+Up"), item("Move Line Down", .LineDown, "Alt+Down"),
+        item("Duplicate Selection", .Duplicate),
+        item("Add Cursor Above", .CursorUp, "Ctrl+Alt+Up"), item("Add Cursor Below", .CursorDown, "Ctrl+Alt+Down"),
+        item("Add Cursors to Line Ends", .CursorsAtEnds, "Shift+Alt+I"),
+        item("Add Next Occurrence", .AddNext, "Ctrl+D"), item("Add Previous Occurrence", .AddPrevious),
+        item("Select All Occurrences", .SelectMatches, "Ctrl+Shift+L"),
+        item("Switch to $modifier+Click for Multi-Cursor", .SwitchModifier),
+        item("Column Selection Mode", .ToggleColumn)
+    ]
+}
+
+fn shortcut_label(sequence: str) -> str {
+    if sequence.ends_with("Up") || sequence.ends_with("Down") || sequence.ends_with("Left") || sequence.ends_with("Right") {
+        if !sequence.ends_with("PageUp") && !sequence.ends_with("PageDown") { return "${sequence}Arrow" }
+    }
+    sequence.clone()
+}

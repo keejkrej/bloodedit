@@ -1,0 +1,9 @@
+{
+  "folders": [
+    { "path": "notes", "name": "Notes" },
+    { "path": "before", "name": "Baseline" }
+  ],
+  "settings": {
+    "editor.tabSize": 2
+  }
+}

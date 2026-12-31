@@ -1,0 +1,100 @@
+namespace bloodedit
+
+// Workspace symbol providers report into the same picker as the local
+// scanner. They own a separate request so hovering or updating diagnostics
+// cannot accidentally consume Ctrl+T responses.
+const FIRST_SYMBOL_REQUEST: u64 = 100000000
+const PROVIDER_SYMBOL_LIMIT: u64 = 1024
+
+struct WorkspaceQuery {
+    text: str = ""
+    generation: u64 = 0
+    due: u64 = 0
+    items: Vec<Choice> = []
+    seen: Set<str> = Set.new()
+}
+
+struct SymbolRequest {
+    generation: u64 = 0
+    id: u64 = 0
+    next: u64 = FIRST_SYMBOL_REQUEST
+}
+
+fn symbol_identity(item: Choice) -> str {
+    "${git_key(item.path)}\x00${item.pos.line}\x00${item.title}"
+}
+
+fn Workbench.workspace_choices(mut s: Workbench, text: str) -> Vec<Choice> {
+    if text != s.work.symbols.live.text {
+        s.io.epoch += 1
+        s.work.symbols.live = WorkspaceQuery { text: text.clone(), generation: s.io.epoch, due: s.now_ns + 125000000 }
+    }
+    let local = s.work.symbols.choices(text)
+    let query = s.work.symbols.live
+    if query.items.is_empty() { return move local }
+    let labels: Vec<str> = []
+    let include_container = text.contains(" ")
+    for item in query.items { labels.push(if include_container { "${item.title} ${item.container}" } else { item.title.clone() }) }
+    let extra: Vec<Choice> = []
+    for item in move local {
+        if query.seen.contains(symbol_identity(item)) { continue }
+        labels.push(if include_container { "${item.title} ${item.container}" } else { item.title.clone() })
+        extra.push(move item)
+    }
+    let matches: Vec<Choice> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for hit in matcher.rank_lines(text, labels.view_of(), 100, .Fuzzy) {
+        if hit.index < query.items.len() { matches.push(query.items[hit.index].clone()) }
+        else { matches.push(extra[hit.index - query.items.len()].clone()) }
+    }
+    move matches
+}
+
+fn Workbench.workspace_symbol_step(mut s: Workbench) {
+    if !s.ls.ready || !s.ls.supports(.AllSymbols) { return }
+    let query = s.work.symbols.live
+    let valid = s.mode == .AllSymbols && !query.text.is_empty() && query.text.len() <= 512
+    if (!valid || s.ls.lookup.generation != query.generation) && s.ls.lookup.id != 0 {
+        s.ls.notify("\x24/cancelRequest", "{\"id\":${s.ls.lookup.id}}")
+        s.ls.lookup.id = 0
+    }
+    if !valid || s.ls.lookup.generation == query.generation || s.now_ns < query.due { return }
+    s.ls.lookup.generation = query.generation
+    let id = s.ls.lookup.next
+    s.ls.lookup.id = id
+    s.ls.lookup.next = if id + 1 == FIRST_FOLD_REQUEST { FIRST_SYMBOL_REQUEST } else { id + 1 }
+    let param = std.json.encode(query.text.trim().split(" ")[0])
+    s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"workspace/symbol\",\"params\":{\"query\":$param}}")
+}
+
+fn Workbench.receive_workspace_symbols(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    if id != s.ls.lookup.id { return false }
+    s.ls.lookup.id = 0
+    if s.mode != .AllSymbols || s.work.symbols.live.generation != s.ls.lookup.generation { return false }
+    let .Some(list) = message.get_view("result") else { return false }
+    if !list.is_array() { return false }
+    let before = s.work.symbols.live.items.len()
+    for i in 0..std.num.min(list.len(), PROVIDER_SYMBOL_LIMIT) {
+        if s.work.symbols.live.items.len() >= PROVIDER_SYMBOL_LIMIT { break }
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(location) = item.get_view("location") else { continue }
+        let .Some(at) = location_choice(location) else { continue }
+        if !in_folder(at.path, s.ls.root) || !s.tree.in_workspace(at.path) { continue }
+        let title = single_line(limited(string_field(item, "name"), 256))
+        if title.is_empty() { continue }
+        let owner = single_line(limited(string_field(item, "containerName"), 256))
+        // Blood reports a qualified workspace name and an unqualified
+        // document symbol. Display the shared container exactly once.
+        if s.ls.language == "blood" && !owner.is_empty() && title.starts_with("$owner.") && title.len() > owner.len() + 1 {
+            title = title[owner.len() + 1..].clone()
+        }
+        let file = s.tree.relative(at.path)
+        let container = if owner.is_empty() { file.clone() } else { "$owner • $file" }
+        let kind = symbol_kind(number_field(item, "kind") ?? 13)
+        let entry = Choice { title: move title, detail: move kind, container: move container, pos: at.pos, path: at.path.clone() }
+        if s.work.symbols.live.seen.insert(symbol_identity(entry)) { s.work.symbols.live.items.push(move entry) }
+    }
+    if before == s.work.symbols.live.items.len() { return false }
+    s.refilter_symbols()
+    true
+}

@@ -1,0 +1,125 @@
+namespace bloodedit
+
+fn completion_fixture() -> Workbench {
+    let s = Workbench { welcome: false }
+    s.tabs.push(Tab { path: "/p/test.ts", name: "test.ts", model: editor.Model.new("// 🌍\npri") })
+    s.tabs[0].model.navigate(.Bottom, false)
+    s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript", seq: 44 }
+    s.ls.capabilities = std.json.Value.parse("{\"completionProvider\":{\"resolveProvider\":true}}") ?? .Null
+    let list = std.json.Value.parse("[{\"label\":\"print\",\"data\":10},{\"label\":\"private\",\"data\":20}]") ?? .Null
+    s.language_suggestions(list)
+    s
+}
+
+test "completion resolution accepts only the chosen item at its original revision and caret" {
+    provide { std.sys.Host } {
+        let reply = std.json.Value.parse("""
+            {"id":45,"result":{"label":"print","detail":"Print a note","documentation":{"value":"Detailed docs"},
+                "command":{"command":"unrelated.unsafeCommand"},
+                "additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"import { print } from './tools'\\r\\n"}]}}
+            """)?
+        let s = completion_fixture()
+        assert s.ls.pending == .ResolveSuggestion
+        s.accept_suggestion(0)
+        assert s.tabs[0].model.buffer.text() == "// 🌍\npri"
+        s.ls.dispatch(s.tabs[0])
+        assert s.ls.current == .ResolveSuggestion && s.ls.transport.out.len() == 1
+        assert s.receive_language(reply)
+        assert s.tabs[0].model.buffer.text() == "import { print } from './tools'\n// 🌍\nprint"
+        assert s.tabs[0].model.caret() == s.tabs[0].model.buffer.len()
+        assert s.ls.transport.out.len() == 1
+        assert s.tabs[0].model.undo()
+        assert s.tabs[0].model.buffer.text() == "// 🌍\npri"
+
+        let canceled = completion_fixture()
+        canceled.ls.dispatch(canceled.tabs[0])
+        canceled.accept_suggestion(0)
+        canceled.assist = Assist {}
+        let _ = canceled.receive_language(reply)
+        assert canceled.tabs[0].model.buffer.text() == "// 🌍\npri"
+        let stale = completion_fixture()
+        stale.ls.dispatch(stale.tabs[0])
+        stale.accept_suggestion(0)
+        let _ = stale.tabs[0].model.insert("v")
+        assert !stale.receive_language(reply)
+        assert stale.tabs[0].model.buffer.text() == "// 🌍\npriv"
+
+        let moved = completion_fixture()
+        moved.ls.dispatch(moved.tabs[0])
+        moved.accept_suggestion(0)
+        moved.tabs[0].model.navigate(.Left, false)
+        assert !moved.receive_language(reply)
+        assert moved.tabs[0].model.buffer.text() == "// 🌍\npri"
+
+        let other = completion_fixture()
+        other.ls.dispatch(other.tabs[0])
+        other.accept_suggestion(1)
+        other.ls.dispatch(other.tabs[0])
+        assert !other.receive_language(reply)
+        assert other.receive_language(std.json.Value.parse("{\"id\":46,\"result\":{\"label\":\"private\"}}")?)
+        assert other.tabs[0].model.buffer.text() == "// 🌍\nprivate"
+    }
+}
+
+test "completion resolution rejects invalid additional edits and maintains snippet tab stops" {
+    provide { std.sys.Host } {
+        let s = completion_fixture()
+        s.accept_suggestion(0)
+        s.ls.dispatch(s.tabs[0])
+        let broken = std.json.Value.parse("""
+            {"id":45,"result":{"label":"print","additionalTextEdits":[{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":5}},"newText":"oops"}]}}
+            """)?
+        assert s.receive_language(broken)
+        assert s.tabs[0].model.buffer.text() == "// 🌍\npri"
+        assert !s.assist.visible()
+        s.ls.capabilities = .Null
+        s.language_suggestions(std.json.Value.parse("""
+            [{"label":"print","insertTextFormat":2,"insertText":"print(\x24{1:note})\x240",
+              "additionalTextEdits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"newText":"import { print } from './tools'\\n"}]}]
+            """)?)
+        s.accept_suggestion(0)
+        assert s.tabs[0].model.buffer.text() == "// 🌍\nimport { print } from './tools'\nprint(note)"
+        assert s.tabs[0].model.selected() == "note"
+    }
+}
+
+test "live TypeScript completion resolution imports the selected symbol as one undoable edit" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(cli) = std.sys.Env.var("BLOODEDIT_TEST_TS") else { std.r#test.skip("Set BLOODEDIT_TEST_TS to typescript-language-server/lib/cli.mjs"); return }
+        let node = std.sys.Env.var("BLOODEDIT_TEST_NODE") ?? "node"
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-autoimport")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "notes.ts")
+        let config = "{\"typescript\":{\"command\":${std.json.encode(node)},\"args\":[${std.json.encode(cli)},\"--stdio\"],\"initializationOptions\":{\"tsserver\":{\"useSyntaxServer\":\"never\"}}}}"
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        std.sys.Fs.write(join(root, "tsconfig.json"), std.bytes.of_str("{\"compilerOptions\":{\"module\":\"esnext\",\"target\":\"es2022\"},\"include\":[\"*.ts\"]}"))?
+        std.sys.Fs.write(join(root, "library.ts"), std.bytes.of_str("/** Filter the notebook. */\nexport function uniqueNotebookFilter(value: string) { return value; }\n"))?
+        let before = "const title = '🌍';\nuniqueNotebookFi"
+        std.sys.Fs.write(file, std.bytes.of_str(before))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.PipeChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.can_request(.ResolveSuggestion)
+        s.tabs[0].model.navigate(.Bottom, false)
+        s.command(.Suggest)
+        drive_client(mut s, mut server)
+        assert !s.assist.items.is_empty()
+        assert s.assist.items[0].label == "uniqueNotebookFilter"
+        assert !s.assist.items[0].extra.is_empty()
+        assert s.assist.items[0].documentation.contains("Filter the notebook")
+        s.accept_suggestion(0)
+        let after = s.tabs[0].model.buffer.text()
+        assert after.contains("import { uniqueNotebookFilter }") && after.contains("./library")
+        assert after.ends_with("uniqueNotebookFilter") && s.tabs[0].model.caret() == after.len()
+        assert s.tabs[0].model.undo() && s.tabs[0].model.buffer.text() == before
+        assert s.tabs[0].model.redo() && s.tabs[0].model.buffer.text() == after
+        assert std.sys.Fs.read(file)? == std.bytes.of_str(before)
+        s.command(.LanguageStop)
+        drive_client(mut s, mut server)
+        assert !s.ls.running
+    }
+}

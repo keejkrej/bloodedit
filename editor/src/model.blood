@@ -1,0 +1,343 @@
+/// A model owns the piece tree and the edit stack. A transaction can edit
+/// several cursors at once. All incoming offsets refer to the same snapshot.
+/// History stores the actual execution order, so undo replays its reverse.
+namespace editor
+
+pub struct Edit {
+    pub lo: u64
+    pub hi: u64
+    pub text: str
+    /// Optional selection relative to the inserted text.
+    pub select: Option<Selection> = .None
+}
+
+struct Patch {
+    at: u64
+    removed: str
+    inserted: str
+}
+
+@derive(Copy)
+struct StoredFormat {
+    original_eol: Eol
+    original_encoding: Encoding
+    restored_eol: Eol
+    restored_encoding: Encoding
+}
+
+struct Step {
+    format: Option<StoredFormat> = .None
+    regions_before: Vec<ResultRegion> = []
+    regions_after: Vec<ResultRegion> = []
+    patches: Vec<Patch> = []
+    before: Vec<Selection>
+    after: Vec<Selection>
+    from: u64
+    to: u64
+    weight: u64
+    typing: bool
+    group: u64 = 0
+}
+
+pub struct Model {
+    pub buffer: Buffer = Buffer {}
+    pub selections: Vec<Selection> = [Selection {}]
+    pub tab_size: u64 = 4
+    pub spaces: bool = true
+    pub eol: Eol = .LF
+    pub encoding: Encoding = .Utf8
+    /// Monotonic even across undo. Use to invalidate computed views.
+    pub version: u64 = 1
+    priv alternative: u64 = 1
+    priv saved: u64 = 1
+    priv saved_eol: Eol = .LF
+    priv saved_encoding: Encoding = .Utf8
+    priv past: Vec<Step> = []
+    priv future: Vec<Step> = []
+    priv weight: u64 = 0
+    priv goal: Option<u64> = .None
+    stops: Vec<Stop> = []
+    stop_id: u64 = 0
+    /// Optional second view. Track its endpoints on edits and history replay.
+    pub tracked: Option<Selection> = .None
+    /// Regions in a three-way merge result. Empty for regular documents.
+    pub regions: Vec<ResultRegion> = []
+    // Collapsed and manually defined ranges follow the same text mutations
+    // as selections. Their visibility is independent of undo history.
+    pub folds: Vec<Fold> = []
+    pub manual_folds: Vec<Fold> = []
+}
+
+pub fn Model.new(text: str) -> Model {
+    let eol = detect_eol(text, .LF)
+    Model { buffer: Buffer.new(normalized(text)), eol, saved_eol: eol }
+}
+
+pub fn Model.open(bytes: [u8], fallback: Eol) -> Model fails { std.Malformed } {
+    let f = decode(bytes, fallback)?
+    Model {
+        buffer: Buffer.new(f.text)
+        eol: f.eol, saved_eol: f.eol
+        encoding: f.encoding, saved_encoding: f.encoding
+    }
+}
+
+pub fn Model.bytes(m: Model) -> Vec<u8> { encode(m.buffer.text(), m.eol, m.encoding) }
+
+pub fn Model.dirty(m: Model) -> bool {
+    m.alternative != m.saved || m.eol != m.saved_eol || m.encoding != m.saved_encoding
+}
+
+pub fn Model.mark_saved(mut m: Model) {
+    m.saved = m.alternative
+    m.saved_eol = m.eol
+    m.saved_encoding = m.encoding
+}
+
+pub fn Model.primary(m: Model) -> Selection { m.selections[0] }
+pub fn Model.caret(m: Model) -> u64 { m.selections[0].caret }
+pub fn Model.position(m: Model) -> Position { m.buffer.position(m.caret()) }
+pub fn Model.selected(m: Model) -> str { m.buffer.slice(m.primary().lo(), m.primary().hi()) }
+pub fn Model.can_undo(m: Model) -> bool { !m.past.is_empty() }
+pub fn Model.can_redo(m: Model) -> bool { !m.future.is_empty() }
+
+pub fn Model.select(mut m: Model, s: Selection) {
+    if !m.buffer.boundary(s.anchor) || !m.buffer.boundary(s.caret) { return }
+    m.selections = [s]
+    m.goal = .None
+}
+
+pub fn Model.goto(mut m: Model, pos: Position) {
+    let at = m.buffer.offset(pos)
+    m.select(Selection.at(at))
+}
+
+pub fn Model.select_all(mut m: Model) {
+    let last = m.buffer.len()
+    m.select(Selection { caret: last })
+}
+
+pub fn Model.add_cursor(mut m: Model, s: Selection) -> bool {
+    if m.selections.len() >= CURSOR_LIMIT { return false }
+    if !m.buffer.boundary(s.anchor) || !m.buffer.boundary(s.caret) { return false }
+    for old in m.selections {
+        if old == s || (s.lo() < old.hi() && s.hi() > old.lo()) { return false }
+    }
+    m.selections.push(s)
+    m.goal = .None
+    true
+}
+
+priv fn shifted(at: u64, lo: u64, hi: u64, size: u64) -> u64 {
+    if at < lo { return at }
+    if at >= hi { return at - (hi - lo) + size }
+    lo
+}
+
+priv fn Model.splice(mut m: Model, lo: u64, hi: u64, text: str) {
+    if !m.folds.is_empty() || !m.manual_folds.is_empty() { m.track_folds(lo, hi, text) }
+    if !m.stops.is_empty() { m.track_stops(lo, hi, text.len()) }
+    if !m.regions.is_empty() { m.track_regions(lo, hi, text.len()) }
+    if m.tracked is .Some(mark) {
+        m.tracked = .Some(Selection {
+            anchor: shifted(mark.anchor, lo, hi, text.len())
+            caret: shifted(mark.caret, lo, hi, text.len())
+        })
+    }
+    let _ = m.buffer.splice(lo, hi, text)
+}
+
+/// Attach a workbench transaction to the last edit. The tag follows the
+/// actual history entry across undo, redo, new branches and history trimming.
+pub fn Model.tag_edit(mut m: Model, group: u64) {
+    if m.past.is_empty() || !m.future.is_empty() { return }
+    let i = m.past.len() - 1
+    m.past[i].typing = false
+    m.past[i].group = group
+}
+
+pub fn Model.history_group(m: Model, redo: bool) -> u64 {
+    if redo { return if m.future.is_empty() { 0 } else { m.future[m.future.len() - 1].group } }
+    if m.past.is_empty() { 0 } else { m.past[m.past.len() - 1].group }
+}
+
+pub fn Model.undo(mut m: Model) -> bool {
+    m.end_snippet()
+    if m.past.is_empty() { return false }
+    let step = m.past.pop() ?? return false
+    for j in 0..step.patches.len() {
+        let p = step.patches[step.patches.len() - 1 - j]
+        m.splice(p.at, p.at + p.inserted.len(), p.removed)
+    }
+    m.version += 1
+    if step.format is .Some(f) { m.eol = f.original_eol; m.encoding = f.original_encoding }
+    m.regions = step.regions_before.clone()
+    m.alternative = step.from
+    m.selections = step.before.clone()
+    m.goal = .None
+    m.weight -= step.weight
+    m.future.push(move step)
+    true
+}
+
+pub fn Model.redo(mut m: Model) -> bool {
+    m.end_snippet()
+    if m.future.is_empty() { return false }
+    let step = m.future.pop() ?? return false
+    for p in step.patches {
+        m.splice(p.at, p.at + p.removed.len(), p.inserted)
+    }
+    m.version += 1
+    if step.format is .Some(f) { m.eol = f.restored_eol; m.encoding = f.restored_encoding }
+    m.regions = step.regions_after.clone()
+    m.alternative = step.to
+    m.selections = step.after.clone()
+    m.goal = .None
+    m.weight += step.weight
+    m.past.push(move step)
+    true
+}
+
+priv fn compare_edit(a: Edit, b: Edit) -> Ordering {
+    if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal }
+}
+
+pub fn Model.apply(mut m: Model, move edits: Vec<Edit>, typing: bool = false) -> bool {
+    m.edit_step(move edits, typing, .None)
+}
+
+/// Restore a snapshot including its file format. Keep view state, the model
+/// identity and existing undo history. An absent, empty file also needs a
+/// history entry to distinguish a pending creation from a clean buffer.
+pub fn Model.restore_contents(mut m: Model, snapshot: Model, missing: bool = false) -> bool {
+    let text = snapshot.buffer.text()
+    let same = text.len() == m.buffer.len() && text == m.buffer.text()
+    if same && !missing && snapshot.eol == m.eol && snapshot.encoding == m.encoding { return false }
+    let format = StoredFormat {
+        original_eol: m.eol, original_encoding: m.encoding
+        restored_eol: snapshot.eol, restored_encoding: snapshot.encoding
+    }
+    let edits: Vec<Edit> = []
+    m.end_snippet()
+    if !same { edits.push(Edit { lo: 0, hi: m.buffer.len(), text: move text, select: .Some(Selection.at(0)) }) }
+    m.edit_step(move edits, false, .Some(format))
+}
+
+priv fn Model.edit_step(mut m: Model, move edits: Vec<Edit>, typing: bool, format: Option<StoredFormat>, resolution: bool = false) -> bool {
+    if edits.is_empty() && format.is_none() && !resolution { return false }
+    edits.sort_by(compare_edit)
+    let end: u64 = 0
+    let inserted: u64 = 0
+    let removed: u64 = 0
+    let after: Vec<Selection> = []
+    let changed = false
+    for e in edits {
+        if e.lo < end || e.hi < e.lo || !m.buffer.boundary(e.lo) || !m.buffer.boundary(e.hi) { return false }
+        let rel = e.select ?? Selection.at(e.text.len())
+        if rel.hi() > e.text.len() || !e.text.is_char_boundary(rel.anchor) || !e.text.is_char_boundary(rel.caret) { return false }
+        if e.text.contains("\r") { return false }
+        let base = e.lo - removed + inserted
+        after.push(Selection { anchor: base + rel.anchor, caret: base + rel.caret })
+        inserted += e.text.len()
+        removed += e.hi - e.lo
+        end = e.hi
+        if e.text.len() != e.hi - e.lo || e.text != m.buffer.slice(e.lo, e.hi) { changed = true }
+    }
+    if !changed && format.is_none() && !resolution { m.selections = move after; return false }
+    if after.is_empty() { after = m.selections.clone() }
+    let group = typing && m.future.is_empty() && m.alternative != m.saved && !m.past.is_empty()
+        && m.past[m.past.len() - 1].typing && m.past[m.past.len() - 1].after == m.selections
+        && m.past[m.past.len() - 1].patches.len() < 128
+    let history_cost = if group { 0u64 } else { m.regions.len() * 64 }
+    let step = Step { before: m.selections.clone(), after: after.clone(), from: m.alternative,
+        to: m.version + 1, weight: inserted + removed + history_cost, typing, format, regions_before: m.regions.clone() }
+    if format is .Some(f) { m.eol = f.restored_eol; m.encoding = f.restored_encoding }
+    if group {
+        if (try m.past.pop()).ok() is .Some(old) {
+            step.before = old.before.clone()
+            step.regions_before = move old.regions_before
+            step.patches = move old.patches
+            step.from = old.from
+            step.weight += old.weight
+        }
+    }
+    while !edits.is_empty() {
+        let e = edits.pop() ?? break
+        let old = m.buffer.slice(e.lo, e.hi)
+        m.splice(e.lo, e.hi, e.text)
+        step.patches.push(Patch { at: e.lo, removed: move old, inserted: move e.text })
+    }
+    m.future.clear()
+    m.version += 1
+    m.alternative = m.version
+    m.selections = move after
+    m.goal = .None
+    step.regions_after = m.regions.clone()
+    m.past.push(move step)
+    m.weight += inserted + removed + history_cost
+    let drop: u64 = 0
+    while m.past.len() - drop > 1 && (m.past.len() - drop > 2000 || m.weight > 33554432) {
+        m.weight -= m.past[drop].weight
+        drop += 1
+    }
+    if drop > 0 { m.past.drop_front(drop) }
+    true
+}
+
+fn Model.commit_resolution(mut m: Model, move changes: Vec<Edit>, move next: Vec<ResultRegion>) -> bool {
+    m.end_snippet()
+    if !m.edit_step(move changes, false, .None, true) { return false }
+    m.regions = move next
+    let i = m.past.len() - 1
+    m.past[i].regions_after = m.regions.clone()
+    true
+}
+
+pub fn Model.replace(mut m: Model, start: u64, end: u64, text: str) -> bool {
+    let edits: Vec<Edit> = [Edit { lo: start, hi: end, text: normalized(text) }]
+    m.apply(move edits)
+}
+
+pub fn Model.insert(mut m: Model, text: str, typing: bool = false) -> bool {
+    let edits: Vec<Edit> = []
+    for s in m.selections {
+        edits.push(Edit { lo: s.lo(), hi: s.hi(), text: normalized(text) })
+    }
+    m.apply(move edits, typing && text.trim() != "")
+}
+
+/// Set the final selection of a compound command, including its redo state.
+pub fn Model.finish_edit(mut m: Model, sel: Selection) {
+    m.select(sel)
+    m.finish_selections()
+}
+
+fn Model.finish_selections(mut m: Model) {
+    if !m.past.is_empty() && m.future.is_empty() {
+        let last = m.past.len() - 1
+        m.past[last].after = m.selections.clone()
+    }
+}
+
+test "local history restore replays text, encoding and line endings together" {
+    let m = Model.new("before\nsecond\n")
+    m.goto(Position { line: 2, column: 3 })
+    m.mark_saved()
+    let original = m.primary()
+    let incoming = Model.new("after\n🌱\n")
+    incoming.eol = .CRLF
+    incoming.encoding = .Utf16BE
+    assert m.restore_contents(incoming)
+    assert m.bytes() == incoming.bytes() && m.dirty()
+    assert m.undo() && m.encoding == .Utf8 && m.eol == .LF
+    assert m.primary() == original && !m.dirty()
+    assert m.redo() && m.bytes() == incoming.bytes()
+    m.mark_saved()
+    incoming.encoding = .Utf8Bom
+    assert m.restore_contents(incoming) && m.dirty() && m.encoding == .Utf8Bom
+    assert m.undo() && !m.dirty() && m.encoding == .Utf16BE
+    let empty = Model.new("")
+    assert !empty.restore_contents(Model.new(""))
+    assert empty.restore_contents(Model.new(""), true) && empty.dirty()
+    assert empty.undo() && !empty.dirty()
+}

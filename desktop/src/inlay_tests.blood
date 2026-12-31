@@ -1,0 +1,111 @@
+namespace bloodedit
+
+test "inlay hints accept label parts, trim by UTF-16 budget and stay out of source offsets" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        let text = "let art = f(1)\n🌍 test"
+        s.on_text(text)
+        let list = std.json.Value.parse("""
+            [{"position":{"line":0,"character":12},"label":"index:","kind":2,"paddingRight":true},
+             {"position":{"line":0,"character":7},"label":[{"value":": "},{"value":"number","tooltip":"Type"}],"kind":1,"paddingLeft":true,
+              "textEdits":[{"range":{"start":{"line":0,"character":7},"end":{"line":0,"character":7}},"newText":": number"}]},
+             {"position":{"line":1,"character":1},"label":"bad position"},
+             {"position":{"line":1,"character":2},"label":"ok"},
+             {"position":{"line":2,"character":1},"label":"bad line"}]
+            """)?
+        let hints = parse_inlays(s.tabs[0].model, list, 1, 2, 11)
+        assert hints.len() == 3 && hints[0].label == ": number" && hints[1].label == "ind…" && hints[2].offset == 19
+        assert hints[0].tooltip == "Type" && hints[1].tooltip == "index:"
+        let version = s.tabs[0].model.version
+        s.tabs[0].inlays = InlayPage { version, hints: move hints }
+        let l = s.dimensions()
+        let y = l.content.y + l.line_h / 2.0
+        let hit = l.content.x + 9.0 * l.cell
+        let p = render(s, l)
+        assert p.hit(hit, y) == .Inlay(0)
+        assert s.hit_editor(hit, y) == 7 && s.hit_editor(l.content.x + 19.0 * l.cell + l.hint_gap, y) == 11
+        s.hover = .Inlay(0)
+        s.show_tip()
+        assert s.tooltip.contains("Type") && s.tooltip.contains("Double-click")
+        assert s.tabs[0].model.buffer.text() == text && s.tabs[0].model.version == version
+        s.pointer(.Inlay(0), hit, y, 2, ui.Mods {}, .Left)
+        assert s.tabs[0].model.buffer.line(1) == "let art: number = f(1)" && s.tabs[0].inlays.hints.is_empty()
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == text
+    }
+}
+
+test "inlay requests cover both sides of splits and discard late replies after changes" {
+    provide { std.sys.Host } {
+        let s = Workbench { welcome: false }
+        s.tabs.push(Tab { path: "/p/notes.ts", name: "notes.ts", model: editor.Model.new("abc\n".repeat(900)) })
+        s.create_group(0, false)
+        s.other.top = 800
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript", current: .References, seq: 44 }
+        s.ls.hints.enabled = true
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.inlay_step() }
+        assert s.ls.hints.jobs.len() == 2 && s.ls.hints.jobs[0].last < s.ls.hints.jobs[1].first
+        let a = s.ls.hints.jobs[0].id
+        let b = s.ls.hints.jobs[1].id
+        assert a != b && a >= FIRST_HINT_REQUEST && b >= FIRST_HINT_REQUEST
+        let first = "{\"id\":$a,\"result\":[{\"position\":{\"line\":0,\"character\":1},\"label\":\"test\"}]}"
+        let second = "{\"id\":$b,\"result\":[{\"position\":{\"line\":800,\"character\":2},\"label\":\"hint\"}]}"
+        assert s.receive_language(std.json.Value.parse(second)?)
+        assert s.receive_language(std.json.Value.parse(first)?)
+        assert s.tabs[0].inlays.hints.len() == 2 && s.tabs[0].inlays.hints[0].label == "test"
+        assert s.ls.current == .References && s.ls.seq == 44
+        s.other.top = 30
+        s.inlay_step()
+        assert s.ls.hints.jobs.len() == 1 && s.tabs[0].inlays.hints.len() == 1
+        assert s.receive_language(std.json.Value.parse("{\"id\":7,\"method\":\"workspace/inlayHint/refresh\"}")?)
+        assert s.tabs[0].inlays.hints.is_empty()
+        for _ in 0..4u64 { s.inlay_step() }
+        let stale = s.ls.hints.jobs[0].id
+        let _ = s.tabs[0].model.insert("edited")
+        assert !s.receive_language(std.json.Value.parse("{\"id\":$stale,\"result\":[]}")?)
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.inlay_step() }
+        s.editor_options.inlay = false
+        s.inlay_step()
+        assert s.ls.hints.jobs.is_empty() && s.ls.transport.out[s.ls.transport.out.len() - 1].contains("/cancelRequest")
+    }
+}
+
+test "live TypeScript server supplies variable and parameter inlay hints" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(cli) = std.sys.Env.var("BLOODEDIT_TEST_TS") else { std.r#test.skip("Set BLOODEDIT_TEST_TS to typescript-language-server/lib/cli.mjs"); return }
+        let node = std.sys.Env.var("BLOODEDIT_TEST_NODE") ?? "node"
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-inlays")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "notes.ts")
+        let config = """
+            {"typescript":{"command":${std.json.encode(node)},"args":[${std.json.encode(cli)},"--stdio"],
+                "initializationOptions":{"tsserver":{"useSyntaxServer":"never"},
+                "preferences":{"includeInlayParameterNameHints":"all","includeInlayVariableTypeHints":true}}}}
+            """
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        let source = "function title(index: number) { return index + 1; }\nconst value = title(5);\n"
+        std.sys.Fs.write(file, std.bytes.of_str(source))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.PipeChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready && s.ls.hints.enabled
+        for _ in 0..110u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            if !s.ls.hints.jobs.is_empty() && s.ls.hints.jobs[0].finished { break }
+        }
+        let hints = s.tabs[0].inlays.hints
+        assert hints.len() == 2
+        assert hints[0].label == ": number" && hints[0].column == 11
+        assert hints[1].label == "index:" && hints[1].column == 20
+        assert !s.tabs[0].model.dirty()
+        s.stop_language(mut server)
+        assert s.tabs[0].inlays.hints.is_empty()
+    }
+}

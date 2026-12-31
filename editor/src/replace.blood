@@ -1,0 +1,96 @@
+namespace editor
+
+// Port of the replacement syntax in editor/contrib/find/browser/replacePattern.ts.
+// The regex library has a different template language. Parse VS Code's $0,
+// $&, $nn, $$ and case modifiers here so substitution is independent of it.
+priv fn adjusted(text: str, ops: [u8]) -> str {
+    if ops.len == 0 { return text.clone() }
+    let out = ""
+    let pos: u64 = 0
+    let j: u64 = 0
+    while j < ops.len && pos < text.len() {
+        let op = ops[j]
+        let end = if op == 85 || op == 76 { text.len() } else { pos + std.text.decode_char(text, pos).len }
+        let part = text[pos..end]
+        if op == 85 || op == 117 { out.push(std.text.upper(part)) } else { out.push(std.text.lower(part)) }
+        pos = end
+        j += 1
+    }
+    out.push(text[pos..])
+    move out
+}
+
+pub fn Query.replacement(q: Query, hay: str, hit: Selection, value: str) -> Option<str> {
+    if hit.hi() > hay.len() || !hay.is_char_boundary(hit.lo()) || !hay.is_char_boundary(hit.hi()) { return .None }
+    if !q.regexp || (!value.contains("\x24") && !value.contains("\\")) {
+        let text = normalized(value)
+        if q.preserve { return .Some(preserve_case(hay[hit.lo()..hit.hi()], text)) }
+        return .Some(move text)
+    }
+    let .Some(caps) = q.matcher.captures_at(hay, hit.lo()) else { return .None }
+    let .Some(whole) = caps.get(0) else { return .None }
+    if whole.lo != hit.lo() || whole.hi != hit.hi() { return .None }
+    let result = ""
+    let dynamic = false
+    let ops: Vec<u8> = []
+    let i: u64 = 0
+    let limit: u64 = 67108864
+    while i < value.len() {
+        let b = value.byte(i)
+        let next = if i + 1 < value.len() { value.byte(i + 1) } else { 0u8 }
+        if b == 92 {
+            if next == 110 || next == 116 || next == 92 {
+                result.push(if next == 110 { "\n" } else if next == 116 { "\t" } else { "\\" })
+                i += 2
+                continue
+            }
+            if next == 85 || next == 117 || next == 76 || next == 108 {
+                ops.push(next)
+                i += 2
+                continue
+            }
+        }
+        if b == 36 {
+            if next == 36 { result.push("\x24"); i += 2; continue }
+            if next == 38 || next >= 48 && next <= 57 {
+                let index = if next == 38 { 0u64 } else { (next - 48).to_u64() }
+                let length: u64 = 2
+                if index > 0 && i + 2 < value.len() {
+                    let digit = value.byte(i + 2)
+                    if digit >= 48 && digit <= 57 {
+                        let pair = index * 10 + (digit - 48).to_u64()
+                        if pair < caps.len() { index = pair; length = 3 }
+                    }
+                }
+                if index < caps.len() {
+                    dynamic = true
+                    let capture = caps.text(hay, index) ?? ""
+                    if capture.len() > limit || result.len() > limit - capture.len() { return .None }
+                    result.push(adjusted(capture, ops))
+                    ops.clear()
+                    i += length
+                    continue
+                }
+            }
+        }
+        let end = i + std.text.decode_char(value, i).len
+        result.push(value[i..end])
+        i = end
+    }
+    if !dynamic && q.preserve { return .Some(preserve_case(hay[hit.lo()..hit.hi()], normalized(result))) }
+    .Some(normalized(result))
+}
+
+test "VS Code replace templates expand captures, case, escapes, and index fallback" {
+    let m = Model.new("hello Bob\nhello Eva")
+    let .Some(q) = Query.compile("(hello) (\\w+)", FindOptions { regexp: true }) else { assert false; return }
+    assert m.replace_all(q, "\\u\x241\\t\\U\x242 (\x24&)\x24\x24") == 2
+    assert m.buffer.text() == "Hello\tBOB (hello Bob)\x24\nHello\tEVA (hello Eva)\x24"
+    assert m.undo()
+    assert m.replace_all(q, "\x2415\x243") == 2
+    assert m.buffer.text() == "hello5\x243\nhello5\x243"
+    let plain = Model.new("foo")
+    let .Some(literal) = Query.compile("foo", FindOptions {}) else { assert false; return }
+    assert plain.replace_all(literal, "\x240\\n") == 1
+    assert plain.buffer.text() == "\x240\\n"
+}

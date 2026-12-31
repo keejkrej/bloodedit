@@ -1,0 +1,108 @@
+{
+  "name": "json",
+  "displayName": "JSON Language Basics",
+  "description": "Provides syntax highlighting & bracket matching in JSON files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "json",
+        "scopeName": "source.json",
+        "path": "./syntaxes/JSON.tmLanguage.json"
+      },
+      {
+        "language": "jsonc",
+        "scopeName": "source.json.comments",
+        "path": "./syntaxes/JSONC.tmLanguage.json"
+      },
+      {
+        "language": "jsonl",
+        "scopeName": "source.json.lines",
+        "path": "./syntaxes/JSONL.tmLanguage.json"
+      },
+      {
+        "language": "snippets",
+        "scopeName": "source.json.comments.snippets",
+        "path": "./syntaxes/snippets.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "json",
+        "aliases": [
+          "JSON",
+          "json"
+        ],
+        "extensions": [
+          ".json",
+          ".bowerrc",
+          ".jscsrc",
+          ".webmanifest",
+          ".js.map",
+          ".css.map",
+          ".ts.map",
+          ".har",
+          ".jslintrc",
+          ".jsonld",
+          ".geojson",
+          ".ipynb",
+          ".vuerc"
+        ],
+        "filenames": [
+          "composer.lock",
+          ".watchmanconfig"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "jsonc",
+        "aliases": [
+          "JSON with Comments"
+        ],
+        "extensions": [
+          ".jsonc",
+          ".eslintrc",
+          ".eslintrc.json",
+          ".jsfmtrc",
+          ".jshintrc",
+          ".swcrc",
+          ".hintrc",
+          ".babelrc",
+          ".toolset.jsonc"
+        ],
+        "filenames": [
+          "babel.config.json",
+          "bun.lock",
+          ".babelrc.json",
+          ".ember-cli",
+          "typedoc.json"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "jsonl",
+        "aliases": [
+          "JSON Lines"
+        ],
+        "extensions": [
+          ".jsonl",
+          ".ndjson"
+        ],
+        "filenames": [],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "snippets",
+        "aliases": [
+          "Code Snippets"
+        ],
+        "extensions": [
+          ".code-snippets"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

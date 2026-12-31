@@ -1,0 +1,59 @@
+namespace bloodedit
+
+// Export the same bounded, inert options that the editor can consume. A
+// language block may contain arbitrary extension settings or credentials,
+// so never forward an object taken directly from a user settings file.
+fn normalized_section(values: std.json.Value) -> std.json.Value {
+    let effective = EffectiveSettings { options: DocumentOptions {} }
+    effective.apply(values)
+    let o = effective.options
+    let prefs = Preferences {
+        editor: o.editor, font_size: o.font.to_u64(), font_family: effective.family.clone(), line_height: o.height
+        tab_size: o.size, spaces: o.spaces, minimap: o.minimap, numbers: o.numbers, wrap: o.wrap,
+        whitespace: o.whitespace, auto_close: o.auto_close, auto_save: o.auto_save, trim: o.trim
+        file_eol: if o.eol == .CRLF { "\r\n" } else { "\n" }
+    }
+    let text = prefs.settings_json()
+    let all = std.json.Value.parse(text) ?? return .Null
+    let .Some(keys) = object_properties(text) else { return .Null }
+    let result = std.json.object()
+    for entry in keys.fields {
+        let key = entry.key
+        if key.starts_with("workbench.") || values.get_view(key).is_none() { continue }
+        if key == "editor.fontFamily" && effective.family.is_empty() { continue }
+        if all.get_view(key) is .Some(value) { result.push(key, value) }
+    }
+    result.finish()
+}
+
+// Imported profiles without scoped settings continue to use state.json as
+// the fallback. If a settings file is needed, include the top-level options
+// as well, since removing a key there means reverting it to its default.
+fn profile_language_settings(prefs: Preferences, layer: SettingsLayer) -> str {
+    if layer.sections.is_empty() && layer.associations.is_empty() { return "" }
+    let base_text = prefs.settings_json()
+    let general = std.json.Value.parse(base_text) ?? return ""
+    let .Some(keys) = object_properties(base_text) else { return "" }
+    let result = std.json.object()
+    for entry in keys.fields {
+        if general.get_view(entry.key) is .Some(value) { result.push(entry.key, value) }
+    }
+    if !layer.associations.is_empty() {
+        let mappings = std.json.object()
+        for item in layer.associations {
+            mappings.push(item.pattern, .Str { value: item.language.clone() })
+        }
+        result.push("files.associations", mappings.finish())
+    }
+    let seen: Set<str> = Set.new()
+    for section in layer.sections {
+        let key = ""
+        for id in section.ids { key.push("[$id]") }
+        if seen.contains(key) { continue }
+        let options = normalized_section(section.values)
+        if options.is_null() || options.len() == 0 { continue }
+        result.push(key, options)
+        let _ = seen.insert(move key)
+    }
+    result.finish().encode()
+}

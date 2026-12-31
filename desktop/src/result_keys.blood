@@ -1,0 +1,249 @@
+namespace bloodedit
+
+// Keyboard traversal follows rows in the displayed order, including tree
+// mode, where sibling folders come before files. F4 expands only the path
+// traversed to reach the next match. Hidden subtrees stay collapsed.
+fn Workspace.closed_row(w: Workspace, index: u64) -> bool {
+    if index >= w.rows.len() { return false }
+    let row = w.rows[index]
+    match row.kind {
+        .Match => false
+        .Folder => w.hidden.contains(row.folder)
+        .File => w.hidden.contains(w.results[row.index].path)
+    }
+}
+
+fn Workspace.toggle_row(mut w: Workspace, index: u64) {
+    if index >= w.rows.len() { return }
+    let row = w.rows[index]
+    let key = if row.kind == .Folder { row.folder.clone() } else { w.results[row.index].path.clone() }
+    if row.kind != .Match { w.toggle_group(key) }
+}
+
+fn Workspace.next_match(mut w: Workspace, forward: bool) -> Option<u64> {
+    if w.rows.is_empty() || w.results.is_empty() { return .None }
+    let index = w.cursor
+    if forward && w.highlight && w.closed_row(index) { w.toggle_row(index) }
+    if !w.highlight { index = if forward { w.rows.len() - 1 } else { 0u64 } }
+    // A row can only expand once during this walk. Limit iterations even
+    // while incremental indexing appends more hits to the backing list.
+    for _ in 0..w.results.len() * 18 + 1 {
+        let n = w.rows.len()
+        if n == 0 { return .None }
+        index = if forward { (index + 1) % n } else { (index + n - 1) % n }
+        if w.rows[index].kind == .Match { return .Some(index) }
+        while w.closed_row(index) {
+            let old = w.rows.len()
+            w.toggle_row(index)
+            if forward || w.rows.len() <= old { break }
+            index += w.rows.len() - old
+            if w.rows[index].kind == .Match { return .Some(index) }
+        }
+    }
+    .None
+}
+
+fn Workbench.focus_result(mut s: Workbench, index: u64) {
+    if s.work.rows.is_empty() { s.work.highlight = false; s.mode = .Normal; return }
+    let at = std.num.min(index, s.work.rows.len() - 1)
+    s.mode = .SearchResults
+    s.work.cursor = at
+    s.work.highlight = true
+    s.selected = s.work.rows[at].index
+    s.focus_tree = false
+    s.console.focus = false
+    let visible = s.work.capacity(s.dimensions().sidebar.h)
+    if at < s.work.top { s.work.top = at }
+    if at >= s.work.top + visible { s.work.top = at + 1 - visible }
+}
+
+fn Workbench.visit_result(mut s: Workbench, index: u64, aside: bool) needs { std.sys.Fs } {
+    if index >= s.work.rows.len() { return }
+    s.focus_result(index)
+    let row = s.work.rows[index]
+    if row.kind != .Match { s.work.toggle_row(index); return }
+    let entry = s.work.results[row.index].clone()
+    if aside { s.open_to_side(entry.path) }
+    s.jump(entry)
+}
+
+fn Workbench.next_result(mut s: Workbench, forward: bool) needs { std.sys.Fs } {
+    s.side = .Search
+    s.side_visible = true
+    let .Some(index) = s.work.next_match(forward) else {
+        s.notice(if s.work.scanning() { "Searching…" } else { "No search results." })
+        return
+    }
+    s.visit_result(index, false)
+}
+
+fn Workspace.parent_row(w: Workspace, i: u64) -> u64 {
+    let child = w.rows[i]
+    if child.kind != .Match && child.depth == 0 { return i }
+    let k = i
+    while k > 0 {
+        k -= 1
+        let row = w.rows[k]
+        if child.kind == .Match && row.kind == .File { return k }
+        if row.kind == .Folder && row.depth < child.depth { return k }
+    }
+    i
+}
+
+fn Workbench.back_to_search(mut s: Workbench, last: bool) {
+    // Changing focus does not invalidate a finished query or its collapsed
+    // folders. Only editing the query or options schedules a fresh search.
+    if last && s.work.details { s.search_fields(3); return }
+    s.mode = .WorkspaceSearch
+    s.input = if last && s.work.replace { 1u64 } else { 0u64 }
+    s.prompt = editor.Model.new(s.work.needle)
+    s.replacement = editor.Model.new(s.work.replacement)
+    if s.input == 1 { s.replacement.select_all() } else { s.prompt.select_all() }
+}
+
+fn Workbench.result_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if !s.side_visible || s.side != .Search || s.in_terminal() { return false }
+    let field = s.mode == .WorkspaceSearch || s.mode == .SearchFilter
+    if !field && s.mode != .SearchResults && s.mode != .Normal { return false }
+    if key == (ui.KeyIn.F { n: 4 }) && !mods.opt && !mods.cmd {
+        s.next_result(!mods.shift)
+        return true
+    }
+    if field {
+        if key == .Down && mods.cmd || key == .Up && mods.cmd {
+            let end = if s.mode == .SearchFilter { s.input == 1 } else { !s.work.details && (!s.work.replace || s.input == 1) }
+            if key == .Down && end && !s.work.rows.is_empty() { let at = s.work.cursor; s.focus_result(at) }
+            else { s.search_tab(key == .Up) }
+            return true
+        }
+        if (key == .Down || key == .PageDown) && !s.work.rows.is_empty() {
+            let at = s.work.cursor
+            s.focus_result(at)
+            return true
+        }
+        return false
+    }
+    if s.mode != .SearchResults { return false }
+    let n = s.work.rows.len()
+    if key == .Escape { s.cancel(); return true }
+    if key == .Tab || (key == .Up && mods.cmd) || n == 0 { s.back_to_search(key != .Tab || mods.shift); return true }
+    let at = std.num.min(n - 1, s.work.cursor)
+    let step = s.work.capacity(s.dimensions().sidebar.h)
+    let row = s.work.rows[at]
+    if key == .Home { s.focus_result(0) }
+    else if key == .End { s.focus_result(n - 1) }
+    else if key == .Up { s.focus_result(at.saturating_sub(1)) }
+    else if key == .Down { s.focus_result(at + 1) }
+    else if key == .PageUp { s.focus_result(at.saturating_sub(step)) }
+    else if key == .PageDown { s.focus_result(at + step) }
+    else if key == .Enter || key == .Space { s.visit_result(at, mods.cmd) }
+    else if key == .Left || key == .Right {
+        let right = key == .Right
+        if row.kind != .Match && s.work.closed_row(at) == right { s.work.toggle_row(at) }
+        else if right && row.kind != .Match { s.focus_result(at + 1) }
+        else if !right { let parent = s.work.parent_row(at); s.focus_result(parent) }
+    } else if key == .Delete {
+        if row.kind != .Folder { s.remove_result(row.index, row.kind == .File); s.focus_result(at) }
+    } else if mods.cmd && key is .Char { ch } && std.text.lower(glyph(ch)) == "c" {
+        let hit = s.work.results[row.index]
+        let label = if row.kind == .File { hit.path.clone() } else if row.kind == .Folder { row.title.clone() }
+            else { "${hit.detail}:${hit.pos.line}:${hit.pos.column}: ${hit.title}" }
+        let _ = s.clip_write(label, false)
+    } else { return false }
+    true
+}
+
+// The path and ordinal are stable across the final sort and tree rebuild.
+// A row number is not stable while new files are arriving from the walker.
+struct ResultAnchor {
+    kind: ResultKind
+    path: str
+    ordinal: u64
+}
+
+fn Workspace.result_anchor(w: Workspace) -> Option<ResultAnchor> {
+    if !w.highlight || w.cursor >= w.rows.len() { return .None }
+    let row = w.rows[w.cursor]
+    if row.kind == .Folder { return .Some(ResultAnchor { kind: .Folder, path: row.folder.clone(), ordinal: 0 }) }
+    if row.index >= w.results.len() { return .None }
+    let hit = w.results[row.index]
+    .Some(ResultAnchor { kind: row.kind, path: hit.path.clone(), ordinal: hit.ordinal })
+}
+
+fn Workbench.restore_result(mut s: Workbench, selected: Option<ResultAnchor>) {
+    let .Some(anchor) = selected else { return }
+    for i in 0..s.work.rows.len() {
+        let row = s.work.rows[i]
+        if row.kind != anchor.kind { continue }
+        if row.kind == .Folder {
+            if anchor.path != row.folder { continue }
+        } else {
+            let item = s.work.results[row.index]
+            if item.path != anchor.path || item.ordinal != anchor.ordinal { continue }
+        }
+        let visible = s.work.capacity(s.dimensions().sidebar.h)
+        if i < s.work.top { s.work.top = i }
+        if i >= s.work.top + visible { s.work.top = i + 1 - visible }
+        s.work.cursor = i
+        if s.mode == .SearchResults { s.selected = row.index }
+        return
+    }
+    s.work.highlight = !s.work.rows.is_empty() && s.mode == .SearchResults
+}
+
+test "F4 walks collapsed folders in display order, and arrow navigation never changes a file" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-result-keys")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let code = join(home, "src")
+        let folder = join(code, "sub")
+        std.sys.Fs.create_dir(code)?
+        std.sys.Fs.create_dir(folder)?
+        let a = join(home, "a.txt")
+        let z = join(folder, "z.txt")
+        std.sys.Fs.write(a, std.bytes.of_str("nOTe"))?
+        std.sys.Fs.write(z, std.bytes.of_str("♥ Note and NOTE"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        s.work.as_tree = true
+        s.pick(.WorkspaceSearch, "note")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 3 && s.work.rows.len() == 7
+        s.command(.CollapseSearch)
+        assert s.work.rows.len() == 2
+        let key = ui.KeyIn.F { n: 4 }
+        s.on_key(key, ui.Mods {})
+        assert s.mode == .Normal && s.work.cursor == 3 && s.work.rows.len() == 6
+        assert same_path(s.tabs[s.active].path, z) && s.tabs[s.active].model.selected() == "Note"
+        s.on_key(key, ui.Mods {})
+        assert s.tabs[s.active].model.selected() == "NOTE"
+        s.on_key(key, ui.Mods {})
+        assert s.work.cursor == 6 && s.tabs[s.active].model.selected() == "nOTe"
+        s.command(.SearchNext)
+        assert s.tabs[s.active].model.selected() == "Note" && s.work.cursor == 3
+        s.on_key(key, ui.Mods { shift: true })
+        assert s.work.cursor == 6 && s.tabs[s.active].model.selected() == "nOTe"
+        s.command(.CollapseSearch)
+        s.work.highlight = false
+        s.on_key(key, ui.Mods { shift: true })
+        assert s.work.cursor == 2 && s.tabs[s.active].model.selected() == "nOTe"
+        s.on_key(key, ui.Mods { shift: true })
+        assert s.work.cursor == 4 && s.tabs[s.active].model.selected() == "NOTE"
+        s.back_to_search(false)
+        s.on_key(.Down, ui.Mods { cmd: true })
+        assert s.mode == .SearchResults && s.work.cursor == 4
+        s.on_key(.Left, ui.Mods {})
+        assert s.work.cursor == 2
+        s.on_key(.Left, ui.Mods {})
+        assert s.work.rows.len() == 5 && s.work.cursor == 2
+        s.on_key(.Right, ui.Mods {})
+        s.on_key(.Down, ui.Mods {})
+        s.on_text("q")
+        assert s.work.cursor == 3 && s.tabs[s.active].model.selected() == "NOTE"
+        assert !s.tabs[s.active].model.dirty()
+        s.on_key(.End, ui.Mods {})
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.split.is_some() && s.tabs[s.active].model.selected() == "nOTe"
+        assert same_path(s.tabs[s.active].path, a)
+    }
+}

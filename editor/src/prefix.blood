@@ -1,0 +1,119 @@
+// Line comments follow the alignment rules in VS Code's lineCommentCommand.ts
+// (Microsoft, MIT). Intersecting selections must never edit a line twice.
+namespace editor
+
+@derive(Copy)
+struct PrefixSpan {
+    first: u64
+    last: u64
+}
+
+priv fn Model.prefix_spans(m: Model) -> Vec<PrefixSpan> {
+    let ranges: Vec<PrefixSpan> = []
+    for sel in m.selections {
+        let first = m.buffer.line_at(sel.lo())
+        let last = m.buffer.line_at(sel.hi())
+        if last > first && sel.hi() == m.buffer.start(last) { last -= 1 }
+        ranges.push(PrefixSpan { first, last })
+    }
+    ranges.sort_by(|x: PrefixSpan, y: PrefixSpan| -> Ordering {
+        if x.first < y.first { .Less } else if x.first > y.first { .Greater } else { .Equal }
+    })
+    let merged: Vec<PrefixSpan> = []
+    for span in ranges {
+        let n = merged.len()
+        if n == 0 || span.first > merged[n - 1].last { merged.push(span) }
+        else { merged[n - 1].last = std.num.max(merged[n - 1].last, span.last) }
+    }
+    move merged
+}
+
+struct PrefixShift {
+    old: u64
+    end: u64
+    after: u64
+}
+
+priv fn translate_prefix(at: u64, changes: [PrefixShift]) -> u64 {
+    let lo: u64 = 0
+    let hi = changes.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if changes[mid].old > at { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return at }
+    let change = changes[lo - 1]
+    change.after + (std.num.max(at, change.end) - change.end)
+}
+
+fn Model.change_prefix(mut m: Model, marker: str, action: Comment) -> bool {
+    let edits: Vec<Edit> = []
+    let shifts: Vec<PrefixShift> = []
+    let removed: u64 = 0
+    let added: u64 = 0
+    for span in m.prefix_spans() {
+        let remove = action != .Add
+        let min_indent: Option<u64> = .None
+        if !marker.is_empty() {
+            for i in span.first..=span.last {
+                let line = m.buffer.line(i)
+                let at = indentation(line)
+                if at == line.len() { continue }
+                if action == .Toggle && !line[at..line.len()].starts_with(marker) { remove = false }
+                let cells = display_width(line[0..at], m.tab_size)
+                min_indent = .Some(std.num.min(min_indent ?? cells, cells))
+            }
+            if min_indent.is_none() && action == .Toggle { remove = false }
+        }
+        let block = ""
+        let first = m.buffer.start(span.first)
+        let end = m.buffer.end(span.last)
+        let before = shifts.len()
+        for i in span.first..=span.last {
+            let line = m.buffer.line(i)
+            let indent = indentation(line)
+            let at: u64 = 0
+            let count: u64 = 0
+            let prefix = ""
+            if marker.is_empty() {
+                if remove {
+                    if line.starts_with("\t") { count = 1 }
+                    else { while count < std.num.min(m.tab_size, indent) && line.byte(count) == 32 { count += 1 } }
+                } else if !line.is_empty() || span.first == span.last { prefix = m.indent_unit() }
+            } else if remove {
+                at = indent
+                if line[at..line.len()].starts_with(marker) {
+                    count = marker.len()
+                    if at + count < line.len() && line.byte(at + count) == 32 { count += 1 }
+                }
+            } else if indent != line.len() || min_indent.is_none() {
+                let col = min_indent ?? display_width(line[0..indent], m.tab_size)
+                at = display_byte(line[0..indent], col - col % m.tab_size, m.tab_size)
+                prefix = "$marker "
+            }
+            if count > 0 || !prefix.is_empty() {
+                let old = m.buffer.start(i) + at
+                added += prefix.len()
+                shifts.push(PrefixShift { old, end: old + count, after: old - removed + added })
+                removed += count
+            }
+            block.push(line[0..at])
+            block.push(prefix)
+            block.push(line[at + count..line.len()])
+            if i < span.last { block.push("\n") }
+        }
+        if shifts.len() != before { edits.push(Edit { lo: first, hi: end, text: move block }) }
+    }
+    if edits.is_empty() { return false }
+    let next: Vec<Selection> = []
+    for sel in m.selections {
+        next.push(Selection {
+            anchor: translate_prefix(sel.anchor, shifts.view_of())
+            caret: translate_prefix(sel.caret, shifts.view_of())
+        })
+    }
+    if !m.apply(move edits) { return false }
+    m.selections = move next
+    m.finish_selections()
+    true
+}

@@ -1,0 +1,241 @@
+namespace bloodedit
+
+fn Workbench.hint(s: Workbench) -> str {
+    match s.hover {
+        .Activity(side) => match side {
+            .Explorer => "Explorer (Ctrl+Shift+E)"
+            .Search => "Search (Ctrl+Shift+F)"
+            .Source => "Source Control (Ctrl+Shift+G)"
+            .Run => "Run and Debug (Ctrl+Shift+D)"
+            .Extensions => "Extensions (Ctrl+Shift+X)"
+            .References => "References"
+        }
+        .QuickFix => "Show Code Actions (Ctrl+.)"
+        .ClearReferences => "Clear Results"
+        .RefreshReferences => "Refresh"
+        .CollapseReferences => "Collapse All"
+        .Notifications => if s.notifications.unread { "New Notifications" } else { "Notifications" }
+        .ClearNotifications => "Clear All Notifications"
+        .CopyNotification(_) => "Copy Notification"
+        .DismissNotification(_) => "Clear Notification"
+        .Quiet => if s.prefs.quiet { "Turn Off Do Not Disturb Mode" } else { "Turn On Do Not Disturb Mode" }
+        .PlaceNotifications => "Change Notification Position"
+        .ToggleSide => "Toggle Primary Side Bar (Ctrl+B)"
+        .ToggleAuxiliary => "Toggle Secondary Side Bar (Ctrl+Alt+B)"
+        .MaxAuxiliary => if s.aux.maximized { "Restore Secondary Side Bar Size" } else { "Maximize Secondary Side Bar" }
+        .Menu(19) => "Choose a View"
+        .Auxiliary(view) => view.title()
+        .TogglePanel => "Toggle Panel (Ctrl+J)"
+        .NextChange => "Go to Next Change (F7)"
+        .PreviousChange => "Go to Previous Change (Shift+F7)"
+        .ToggleDiff => "Toggle Inline View"
+        .DiffPosition | .OpenChange(_) => "Open File"
+        .DiffStage(_) => "Stage Change"
+        .DiffRestore(_) => "Revert Change"
+        .Split => "Split Editor Right (Ctrl+\\)"
+        .HideSplit => "Join All Editor Groups"
+        .OtherClose(_) | .CloseTab(_) | .Close => "Close (Ctrl+W)"
+        .KeybindingsFile => "Open Keyboard Shortcuts (JSON)"
+        .EditKey(_) => "Change Keybinding"
+        .RemoveKey(_) => "Remove Keybinding"
+        .ResetKey(_) => "Reset Keybinding"
+        .CaptureKeys => "Record Keys"
+        .SortKeys => "Sort by Precedence (Highest first)"
+        .FilterKeys => "Show User Keybindings"
+        .ClearKeys => "Clear Keybindings Search"
+        .ToggleSnippet(i) => if i < s.addons.snippets.len() && s.snippet_hidden(s.addons.snippets[i]) { "Show in IntelliSense" } else { "Hide from IntelliSense" }
+        .CollapseOutline => if s.hidden_symbols.is_empty() { "Collapse All" } else { "Expand All" }
+        .KeybindingsFor(_) => "Configure Keybinding"
+        .Menu(20) | .ManageAccounts => "Accounts"
+        .Menu(21) => if s.profiles.name == "Default" { "Manage" } else { "Manage (Profile: ${s.profiles.name})" }
+        .Settings => "Settings"
+        .OpenAside(_) => "Open to the Side (Ctrl+Enter)"
+        .ForgetRecent(_) => "Close or Remove from Recently Opened"
+        .QuickOpen => "Go to File (Ctrl+P)"
+        .Back => "Go Back (Alt+Left)"
+        .Forward => "Go Forward (Alt+Right)"
+        .SettingsGroup(_) => ""
+        .SettingsFilter => "Show Modified Settings"
+        .DockPreferences => "Open Modal Editor in Main Window"
+        .MaxSettings => if s.max_settings { "Restore" } else { "Maximize" }
+        .UserConfig => "Open Settings (JSON)"
+        .ImageZoom => "Select Zoom Level"
+        .ImageIn => "Zoom In"
+        .ImageOut => "Zoom Out"
+        .SvgPreview => "Reopen as Image Preview"
+        .SvgSource => "Reopen as Source Text"
+        .ImageScale(0) => "Zoom to Fit"
+        .Markdown | .MarkdownSide => "Open Preview to the Side (Ctrl+K V)"
+        .MarkdownSource => "Show Source"
+        .NewFile => "New File…"
+        .NewFolder => "New Folder…"
+        .LoadExtension => "Load Extension Folder"
+        .ReloadExtensions => "Refresh Extensions"
+        .ExtensionGear(_) => "Manage"
+        .ExtensionId(_) => "Copy Extension ID"
+        .ExtensionSnippet(_) => "Copy Snippet Body"
+        .ExtensionApply(_) => "Set Color Theme"
+        .ExtensionSearch(0) => "Clear Extensions Search"
+        .Menu(27) => "Views and More Actions..."
+        .Menu(28) => "Filter Extensions..."
+        .Refresh => "Refresh Explorer"
+        .Collapse => "Collapse Folders in Explorer"
+        .GoLine => "Go to Line/Column (Ctrl+G)"
+        .ZeroOffset => "Toggle Zero-Based Offset"
+        .ToggleEol => "Select End of Line Sequence"
+        .ToggleIndent => "Select Indentation"
+        .ToggleEncoding => "Select Encoding"
+        .ToggleLanguage => "Select Language Mode (Ctrl+K M)"
+        .DebugStart => if s.debug.paused { "Continue (F5)" } else { "Start Debugging (F5)" }
+        .DebugPause => "Pause (F6)"
+        .DebugStop => "Stop (Shift+F5)"
+        .StepOver => "Step Over (F10)"
+        .StepIn => "Step Into (F11)"
+        .StepOut => "Step Out (Shift+F11)"
+        .Breakpoint(_) => "Toggle Breakpoint (F9)"
+        .ClearBreaks => "Remove All Breakpoints"
+        .LanguageStart => "Language Server: Start for Current File"
+        .LanguageStop => "Stop Language Server"
+        .ManageTrust => "Restricted Mode\nManage Workspace Trust"
+        .LanguageStatus => s.language_hint()
+        .ProblemFilters => "More Filters"
+        .FocusProblemFilter => "Filter Problems (Ctrl+F)"
+        .CollapseProblems => "Collapse or Expand All"
+        .ProblemTable => if s.problems.table { "View as Tree" } else { "View as Table" }
+        .ShowProblems => "Show Problems (Ctrl+Shift+M)"
+        .InSelection => "Find in Selection (Alt+L)"
+        .PreserveCase => "Preserve Case (Alt+P)"
+        .MatchCase => "Match Case (Alt+C)"
+        .WholeWord => "Match Whole Word (Alt+W)"
+        .Regexp => "Use Regular Expression (Alt+R)"
+        .Next => "Next Match (F3)"
+        .Previous => "Previous Match (Shift+F3)"
+        .ReplaceOne => "Replace (Enter)"
+        .ReplaceAll => "Replace All (Ctrl+Alt+Enter)"
+        .SearchReplace => "Toggle Replace (Ctrl+Shift+H)"
+        .StageHunk => "Stage Change"
+        .RevertHunk => "Revert Change in Editor"
+        .OpenIndexDiff => "Open Changes"
+        .Hunk(_) => "Show Change"
+        .PeekNext => "Show Next Change (Alt+F3)"
+        .PeekPrevious => "Show Previous Change (Shift+Alt+F3)"
+        .SearchDetails => "Toggle Search Details"
+        .OpenEditorsOnly => "Search only in Open Editors"
+        .ChangedFilesOnly => "Search only in Changed Files (Source Control)"
+        .UseExcludes => "Use Exclude Settings and Ignore Files"
+        .SearchCancel => "Cancel Search"
+        .ReplaceResult(_) => "Replace"
+        .ReplaceGroup(_) => "Replace All in File"
+        .DismissResult(_) | .DismissGroup(_) => "Dismiss"
+        .PreviewReplace => "Replace All in Files (Ctrl+Alt+Enter)"
+        .SearchRefresh | .RefreshSource => "Refresh"
+        .Clear => "Clear Search Results"
+        .CollapseSearch => if s.work.hidden.is_empty() { "Collapse All" } else { "Expand All" }
+        .DocumentContext => "Toggle Context Lines (Alt+L)"
+        .DocumentRefresh => "Rerun Search"
+        .DocumentOption(0) => "Match Case (Alt+C)"
+        .DocumentOption(1) => "Match Whole Word (Alt+W)"
+        .DocumentOption(2) => "Use Regular Expression (Alt+R)"
+        .SearchAsTree => if s.work.as_tree { "View as List" } else { "View as Tree" }
+        .NewTerminal => "New Terminal (Ctrl+Shift+\x60)"
+        .KillTerminal | .RemoveSession(_) => "Kill Terminal"
+        .SwitchTerminal => "Switch Active Terminal"
+        .TerminalProfiles => "Launch Profile"
+        .SplitTerminal => "Split Terminal (Ctrl+\\)"
+        .MaxPanel => "Toggle Maximized Panel"
+        .Branches => "Checkout Branch or Tag..."
+        .GraphBranch => "Select a Branch or Tag..."
+        .SourceFold => "Changes"
+        .GraphFold => "Graph"
+        .GraphHome => "Go to Current Revision"
+        .GraphCopy(_) => "Copy Commit ID"
+        .GraphFile(_) => "Open Changes"
+        .GraphCommit(i) => if i < s.repo.view.graph.items.len() {
+            let item = s.repo.view.graph.items[i]
+            "${item.oid.to_hex()[0..7]} • ${item.author} • ${item.subject}"
+        } else { "" }
+        .StageGroup(staged) => if staged { "Unstage All Changes" } else { "Stage All Changes" }
+        .PrepareCommit => "Review Staged Changes (Ctrl+Enter)"
+        .Stage(i) => if i < s.repo.changes.len() && s.repo.changes[i].staged { "Unstage Changes" } else { "Stage Changes" }
+        .Node(i) => if i < s.tree.rows.len() { s.tree.rows[i].path.clone() } else { "" }
+        .Unpin(_) => "Unpin (Ctrl+K Shift+Enter)"
+        .OtherTab(i) | .Tab(i) => if i < s.tabs.len() { s.tabs[i].path.clone() } else { "" }
+        .Menu(14) => "Customize Layout"
+        .Menu(15) => "Views and More Actions…"
+        .Menu(16) | .Menu(17) => "More Actions…"
+        .Menu(8) => "More"
+        .Fold(line) => if s.has_file() && s.tabs[s.active].is_folded(line) { "Expand" } else { "Collapse" }
+        _ => ""
+    }
+}
+
+fn Workbench.show_tip(mut s: Workbench) needs { std.sys.Fs } {
+    s.hover_due = 0
+    if s.inspector != 0 && s.hover == .Edit { return }
+    if s.drag != .None || s.assist.visible() || is_dialog(s.mode) { return }
+    if s.hover == .InlineGhost && s.inline_visible() { s.ghost.toolbar = true; return }
+    if s.hover is .Inlay(i) { let text = s.inlay_tip(i); s.tooltip = move text; return }
+    if s.hover is .Swatch(n) && !s.color.keyboard { s.open_color(.Some(n)); return }
+    if s.has_picker() { return }
+    if s.hover != .Edit { s.tooltip = s.hint(); return }
+    if !s.has_file() || s.mode != .Normal { return }
+    let at = s.hit_editor(s.mouse_x, s.mouse_y)
+    let tab = s.tabs[s.active]
+    let pos = tab.model.buffer.position(at)
+    for i in 0..tab.issues.len() {
+        if tab.issues[i].includes(pos) {
+            let version = tab.model.version
+            let message = tab.issues[i].text.clone()
+            s.issue_hover = IssueHover { visible: true, tab: s.active, local: i, version }
+            s.tooltip = move message
+            if s.request_language(.Inspect) { s.ls.at = at }
+            return
+        }
+    }
+    let word = tab.word(at)
+    if word.is_empty() { return }
+    if s.request_language(.Inspect) { s.ls.at = at; return }
+    let hint = script_tip(s.tabs[s.active], at)
+    if !hint.is_empty() { s.tooltip = move hint; return }
+    if s.member_definition(at) is .Some(member) { s.tooltip = member.title.clone(); return }
+    for sym in s.symbols {
+        if sym.title == word || sym.title.ends_with(".$word") {
+            s.tooltip = s.tabs[s.active].model.buffer.line(sym.pos.line).trim().clone()
+            break
+        }
+    }
+}
+
+fn draw_tooltip(s: Workbench, l: Layout, mut p: Surface) {
+    if s.tooltip.is_empty() || s.drag != .None || s.assist.visible() || is_dialog(s.mode) { return }
+    if s.showing_documentation() && s.documentation.page.height > 0.0 { p.next(); draw_documentation(s, l, mut p); return }
+    if s.issue_hover.visible && s.has_file() {
+        draw_issue_hover(s, l, mut p)
+        return
+    }
+    if s.hover == .Edit && s.has_file() {
+        let at = s.hit_editor(s.mouse_x, s.mouse_y)
+        let start = s.tabs[s.active].model.buffer.identifier_at(at).lo()
+        p.next()
+        draw_signature(s, l, start, s.tooltip, false, mut p)
+        return
+    }
+    let lines = limited(s.tooltip, 2048).split("\n")
+    let n = std.num.min(lines.len(), 6u64)
+    let w = 48.0f32
+    for line in lines { w = std.f32.max(w, editor.display_width(line, 4).to_f32() * 7.2 + 19.0) }
+    w = std.f32.min(w, l.w - 24.0)
+    let h = n.to_f32() * 19.0 + 10.0
+    let x = std.f32.clamp(s.mouse_x + 9.0, 5.0, l.w - w - 5.0)
+    let y = if s.hover is .Activity(_) { s.mouse_y - 14.0 }
+        else if s.mouse_y > l.h - h - 25.0 || s.hover == .Edit { s.mouse_y - h - 12.0 }
+        else { s.mouse_y + 19.0 }
+    y = std.f32.clamp(y, 4.0, l.h - h - 4.0)
+    if s.hover is .Activity(_) { x = l.sidebar.x + ACTIVITY + 2.0 }
+    p.next()
+    shadow(mut p, rect(x, y, w, h))
+    for i in 0..n {
+        p.text(rect(x + 9.0, y + 5.0 + 19.0 * i.to_f32(), w - 17.0, 19.0), lines[i], p.t.text, 13.0,
+            if s.hover == .Edit { CODE } else { ui.FACE_REGULAR })
+    }
+}

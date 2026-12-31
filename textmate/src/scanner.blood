@@ -1,0 +1,185 @@
+namespace textmate
+
+// The tree of scope paths is shared by every tokenized line of a grammar.
+// A token or stack frame just needs the final node index.
+pub struct Scope {
+    pub parent: u64
+    pub name: str
+    depth: u64
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub lo: u64
+    pub hi: u64
+    pub scope: u64
+}
+
+@derive(Copy)
+struct Frame {
+    rule: u64
+    name: u64
+    content: u64
+    exit: Key = Key {}
+    start: u64 = 0
+    anchor: u64 = 0
+    previous_line: bool = false
+}
+
+pub struct State {
+    frames: Vec<Frame> = []
+    first: bool = true
+    after_break: bool = false
+}
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.same(a: State, b: State) -> bool {
+    if a.first != b.first || a.after_break != b.after_break || a.frames.len() != b.frames.len() { return false }
+    for i in 0..a.frames.len() {
+        let x = a.frames[i]
+        let y = b.frames[i]
+        if x.rule != y.rule || x.name != y.name || x.content != y.content { return false }
+        for j in 0..4u64 { if x.exit.variants[j] != y.exit.variants[j] { return false } }
+    }
+    true
+}
+
+@derive(Copy)
+struct Cached {
+    serial: u64 = 0
+    from: u64 = 0
+    hit: Option<regex.Span> = .None
+}
+
+@derive(Copy)
+struct Candidate {
+    index: u64
+    rule: u64
+    end: bool
+    span: regex.Span
+}
+
+pub struct Tokenizer {
+    pub scopes: Vec<Scope> = []
+    pub refused: u64
+    pub limited: bool = false
+    rules: Vec<Rule>
+    expressions: Expressions
+    scratch: regex.PcreScratch
+    cache: Vec<Cached> = []
+    paths: Map<str, u64> = Map.new()
+    serial: u64 = 0
+    dynamic: u64 = 0
+    remaining: u64 = 0
+}
+
+pub fn Tokenizer.new(grammars: [std.json.Value]) -> Option<Tokenizer> {
+    let c = build(grammars) ?? return .None
+    let scratch = c.expressions.patterns[0].matcher.scratch()
+    let refused = c.expressions.refused
+    let tokenizer = Tokenizer {
+        scratch: move scratch, refused,
+        rules: std.mem.replace(mut c.rules, []),
+        expressions: std.mem.replace(mut c.expressions, Expressions {})
+    }
+    tokenizer.scopes.push(Scope { name: "", parent: 0, depth: 0 })
+    tokenizer.scopes.push(Scope { name: tokenizer.rules[1].name.clone(), parent: 0, depth: 1 })
+    .Some(move tokenizer)
+}
+
+fn Tokenizer.child(mut tm: Tokenizer, parent: u64, names: str) -> u64 {
+    if names.is_empty() || names.len() > 1024 { return parent }
+    let id = parent
+    for name in names.split(" ") {
+        if name.is_empty() { continue }
+        let key = "$id:$name"
+        if tm.paths.lookup(key) is .Some(known) { id = known; continue }
+        if tm.scopes.len() >= 32768 || tm.scopes[id].depth >= 128 { return id }
+        let depth = tm.scopes[id].depth + 1
+        tm.scopes.push(Scope { parent: id, name: name.clone(), depth })
+        id = tm.scopes.len() - 1
+        tm.paths.insert(move key, id)
+    }
+    id
+}
+
+pub fn Tokenizer.path(tm: Tokenizer, id: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let i = id
+    while i != 0 && i < tm.scopes.len() {
+        names.push(tm.scopes[i].name.clone())
+        i = tm.scopes[i].parent
+    }
+    names.reverse()
+    names
+}
+
+fn new_cache(tm: Tokenizer, index: u64, from: u64) -> bool {
+    if index >= tm.cache.len() { return true }
+    let item = tm.cache[index]
+    if item.serial != tm.serial || item.from > from { return true }
+    if item.hit is .Some(hit) { return hit.lo < from }
+    false
+}
+
+// A scanner compares all applicable rules, with grammar order breaking ties.
+// Cache successful lookahead and failed searches as the cursor advances.
+fn Tokenizer.probe(mut tm: Tokenizer, index: u64, text: str, from: u64) -> Option<regex.Span> {
+    if index == 0 { return .None }
+    let expr = tm.expressions.patterns[index - 1]
+    if !expr.anchor && !new_cache(tm, index, from) { return tm.cache[index].hit }
+    if tm.remaining == 0 { tm.limited = true; return .None }
+    tm.remaining -= 1
+    let result = expr.matcher.find_at_scratch(std.bytes.of_str(text), from, mut tm.scratch)
+    if tm.scratch.budget_exceeded() { tm.limited = true }
+    if result is .Some(s) && (s.lo < from || s.hi < s.lo || s.hi > text.len() ||
+        !text.is_char_boundary(s.lo) || !text.is_char_boundary(s.hi)) { return .None }
+    if !expr.anchor {
+        while tm.cache.len() <= index { tm.cache.push(Cached {}) }
+        tm.cache[index] = Cached { serial: tm.serial, from, hit: result }
+    }
+    result
+}
+
+fn Tokenizer.scan(mut tm: Tokenizer, frame: Frame, text: str, from: u64, flags: u64, blocked: u64) -> Option<Candidate> {
+    let result: Option<Candidate> = .None
+    let at = text.len() + 1
+    let id = frame.rule
+    let ending = if tm.rules[id].guard { 0u64 } else { frame.exit.variants[flags] }
+    let end_last = tm.rules[id].end_last
+    if ending != 0 && !end_last {
+        if tm.probe(ending, text, from) is .Some(span) {
+            result = .Some(Candidate { span, index: ending, rule: id, end: true })
+            at = span.lo
+        }
+    }
+    for n in 0..tm.rules[id].children.len() {
+        if at == from || tm.limited { break }
+        let child = tm.rules[id].children[n]
+        if child == blocked { continue }
+        let index = tm.rules[child].entry.variants[flags]
+        if tm.probe(index, text, from) is .Some(span) && span.lo < at {
+            result = .Some(Candidate { span, index, rule: child, end: false })
+            at = span.lo
+        }
+    }
+    if ending != 0 && end_last && at != from && tm.probe(ending, text, from) is .Some(span) && span.lo < at {
+        return .Some(Candidate { span, index: ending, rule: id, end: true })
+    }
+    result
+}
+
+fn Tokenizer.captures(mut tm: Tokenizer, hit: Candidate, text: str, from: u64) -> Vec<Option<regex.Span>> {
+    let expr = tm.expressions.patterns[hit.index - 1]
+    expr.matcher.captures_at_scratch(std.bytes.of_str(text), from, mut tm.scratch) ?? []
+}
+
+fn Tokenizer.delimiter(mut tm: Tokenizer, rule: u64, text: str, groups: [Option<regex.Span>]) -> Key {
+    if tm.rules[rule].dynamic.is_empty() { return tm.rules[rule].exit }
+    let pattern = interpolate(tm.rules[rule].dynamic, text, groups, true)
+    if tm.expressions.known.lookup(pattern) is .Some(key) { return key }
+    if tm.dynamic >= 512 || pattern.len() > 4096 { tm.limited = true; return Key {} }
+    tm.dynamic += 1
+    tm.expressions.intern(pattern)
+}

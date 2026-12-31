@@ -1,0 +1,173 @@
+namespace textmate
+
+// Absolute UTF-8 positions throughout the tokenizer. Each output interval
+// represents the active scope path, including any scopes added by captures.
+fn emit(mut output: Vec<Token>, begin: u64, end: u64, scope: u64) {
+    if end <= begin { return }
+    let n = output.len()
+    if n > 0 && output[n - 1].scope == scope && output[n - 1].hi == begin {
+        output[n - 1].hi = end
+    } else {
+        output.push(Token { lo: begin, hi: end, scope })
+    }
+}
+
+@derive(Copy)
+struct Region { hi: u64, scope: u64 }
+
+fn Tokenizer.decorated(mut tm: Tokenizer, text: str, hit: Candidate, groups: [Option<regex.Span>], parent: u64,
+    mut output: Vec<Token>, depth: u64) {
+    let count = if hit.end { tm.rules[hit.rule].exit_groups.len() } else { tm.rules[hit.rule].enter_groups.len() }
+    if count == 0 || depth >= 12 {
+        emit(mut output, hit.span.lo, hit.span.hi, parent)
+        return
+    }
+    let nested: Vec<Region> = []
+    let pos = hit.span.lo
+    let scope = parent
+    for i in 0..count {
+        if pos >= hit.span.hi || tm.limited { break }
+        let cap = if hit.end { tm.rules[hit.rule].exit_groups[i] } else { tm.rules[hit.rule].enter_groups[i] }
+        if cap.group >= groups.len { continue }
+        let .Some(span) = groups[cap.group] else { continue }
+        if span.lo < pos || span.hi <= span.lo || span.hi > hit.span.hi ||
+            !text.is_char_boundary(span.lo) || !text.is_char_boundary(span.hi) { continue }
+        while !nested.is_empty() && nested[nested.len() - 1].hi <= span.lo {
+            let item = nested.pop() ?? break
+            emit(mut output, pos, item.hi, scope)
+            pos = item.hi
+            scope = item.scope
+        }
+        if !nested.is_empty() && span.hi > nested[nested.len() - 1].hi { continue }
+        emit(mut output, pos, span.lo, scope)
+        let sub = cap.sub
+        let name = interpolate(cap.name, text, groups, false)
+        let content = interpolate(cap.content, text, groups, false)
+        // Retokenizing a capture starts at the containing rule. Earlier
+        // nested capture labels describe the outer scan only.
+        let leaf = tm.child(if sub != 0 { parent } else { scope }, name)
+        if sub != 0 {
+            let body = tm.child(leaf, content)
+            let state = State { first: false }
+            state.frames.push(Frame { rule: sub, name: leaf, content: body })
+            tm.serial += 1
+            tm.region(text[0..span.hi], span.lo, mut state, mut output, depth + 1)
+            tm.serial += 1
+            pos = span.hi
+        } else {
+            nested.push(Region { hi: span.hi, scope })
+            pos = span.lo
+            scope = leaf
+        }
+    }
+    while !nested.is_empty() {
+        let item = nested.pop() ?? break
+        emit(mut output, pos, item.hi, scope)
+        pos = item.hi
+        scope = item.scope
+    }
+    emit(mut output, pos, hit.span.hi, scope)
+}
+
+fn flags(first: bool, anchored: bool) -> u64 {
+    (if first { FIRST } else { 0u64 }) + (if anchored { ANCHOR } else { 0u64 })
+}
+
+// A begin/while construct tests its continuation at the start of each new
+// line. Drop the whole nested suffix at the first failed continuation.
+fn Tokenizer.guards(mut tm: Tokenizer, text: str, mut state: State, mut output: Vec<Token>) -> u64 {
+    let pos: u64 = 0
+    for j in 1..state.frames.len() {
+        let frame = state.frames[j]
+        if !tm.rules[frame.rule].guard { continue }
+        let index = frame.exit.variants[flags(false, state.after_break)]
+        let span = tm.probe(index, text, pos)
+        if span is .Some(found) && found.lo == pos {
+            let hit = Candidate { rule: frame.rule, index, end: true, span: found }
+            let groups = tm.captures(hit, text, pos)
+            tm.decorated(text, hit, groups, frame.content, mut output, 0)
+            pos = found.hi
+            state.after_break = true
+        } else {
+            while state.frames.len() > j { let _ = state.frames.pop() ?? break }
+            break
+        }
+    }
+    pos
+}
+
+fn Tokenizer.region(mut tm: Tokenizer, text: str, start: u64, mut state: State, mut out: Vec<Token>, depth: u64) {
+    let pos = start
+    let unset = text.len() + 1
+    let anchor = if state.after_break { start } else { unset }
+    let blocked: u64 = 0
+    state.after_break = false
+    let still: u64 = 0
+    while pos <= text.len() && !tm.limited {
+        let frame = state.frames[state.frames.len() - 1]
+        let allow = flags(state.first && pos == 0, pos == anchor)
+        let .Some(hit) = tm.scan(frame, text, pos, allow, blocked) else { break }
+        blocked = 0
+        let id = hit.rule
+        let span = hit.span
+        if span.hi == pos { still += 1 } else { still = 0 }
+        if still > 32 || state.frames.len() > 96 || tm.remaining == 0 || out.len() > 8192 { tm.limited = true; break }
+        tm.remaining -= 1
+        emit(mut out, pos, span.lo, frame.content)
+        let groups = tm.captures(hit, text, pos)
+        if hit.end {
+            tm.decorated(text, hit, groups, frame.name, mut out, depth)
+            let _ = state.frames.pop() ?? break
+            if !frame.previous_line && frame.start == pos && span.hi == pos { blocked = id }
+            anchor = if frame.previous_line { unset } else { frame.anchor }
+        } else {
+            let name = interpolate(tm.rules[id].name, text, groups, false)
+            let leaf = tm.child(frame.content, name)
+            tm.decorated(text, hit, groups, leaf, mut out, depth)
+            if tm.rules[id].starts {
+                let content = interpolate(tm.rules[id].content, text, groups, false)
+                let body = tm.child(leaf, content)
+                let exit = tm.delimiter(id, text, groups)
+                state.frames.push(Frame { rule: id, name: leaf, content: body, start: span.lo, exit, anchor })
+                anchor = span.hi
+                if anchor == text.len() { state.after_break = true }
+            } else if span.hi == span.lo {
+                blocked = id
+            }
+        }
+        pos = span.hi
+    }
+    let top = state.frames[state.frames.len() - 1]
+    emit(mut out, pos, text.len(), top.content)
+}
+
+// Call once per logical line, without the file's line separator. The virtual
+// LF participates in grammar matches but is excluded from returned ranges.
+pub fn Tokenizer.line(mut tm: Tokenizer, source: str, mut state: State) -> Vec<Token> {
+    let out: Vec<Token> = []
+    tm.serial += 1
+    tm.remaining = 32768
+    tm.limited = false
+    if state.frames.is_empty() { state.frames.push(Frame { rule: 1, name: 1, content: 1 }) }
+    if source.len() <= 8192 {
+        let text = source.clone()
+        text.push("\n")
+        let start = tm.guards(text, mut state, mut out)
+        tm.region(text, start, mut state, mut out, 0)
+    } else { tm.limited = true }
+    if tm.limited {
+        out.clear()
+        emit(mut out, 0, source.len(), 1)
+        state.frames.clear()
+        state.after_break = false
+    } else {
+        let n = out.len()
+        if n != 0 {
+            if out[n - 1].lo >= source.len() { let _ = out.pop() ?? Token { lo: 0, hi: 0, scope: 0 } }
+            else { out[n - 1].hi = source.len() }
+        }
+        for i in 0..state.frames.len() { state.frames[i].previous_line = true }
+    }
+    state.first = false
+    out
+}

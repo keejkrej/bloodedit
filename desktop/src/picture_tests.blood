@@ -1,0 +1,120 @@
+namespace bloodedit
+
+test "image crop clamps at the file edges, copies whole RGBA pixels and resets on fit" {
+    let area = rect(0.0, 0.0, 640.0, 480.0)
+    let pic = Picture { width: 1200, height: 800 }
+    let fit = pic.bounds(area)
+    assert fit.w == 620.0 && fit.h == 413.0 && fit.x == 10.0 && fit.y == 34.0
+    assert pic.crop(area) == PhotoCrop { w: 1200, h: 800 }
+    pic.zoom = 2.0
+    assert pic.crop(area) == PhotoCrop { x: 440, y: 280, w: 320, h: 240 }
+    pic.pan(area, 3000.0, -3000.0)
+    assert pic.crop(area) == PhotoCrop { x: 880, y: 0, w: 320, h: 240 }
+    pic.zoom = 0.0
+    pic.pan(area, 0.0, 0.0)
+    assert pic.cx == 0.5 && pic.cy == 0.5
+    let bytes: Vec<u8> = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+    let patch = crop_pixels(bytes, 2, PhotoCrop { x: 1, y: 0, w: 1, h: 2 })
+    assert patch.len() == 8 && patch[0] == 4 && patch[3] == 7 && patch[4] == 12 && patch[7] == 15
+    assert next_zoom(1.0, true) == 1.5 && next_zoom(1.5, false) == 1.0
+    assert next_zoom(20.0, true) == 20.0 && next_zoom(0.1, false) == 0.1
+    assert picture_bytes(1249) == "1.22KB" && picture_bytes(1048576) == "1.00MB"
+}
+
+test "image tabs preserve bytes across Save As and reload and route clicks and wheel to zoom" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-media")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let source = join(home, "a.png")
+        let dest = join(home, "b.png")
+        let pixels: Vec<u8> = [255, 0, 0, 128, 0, 255, 0, 255]
+        let bytes = image.png_encode(image.Image { w: 2, h: 1, pixels: move pixels })?
+        std.sys.Fs.write(source, bytes)?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(home)
+        assert s.open_file(source)
+        assert s.tabs[0].readonly && s.tabs[0].picture.is_some()
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(800.0, 400.0) == .ImageBody(false)
+        s.command(.Copy)
+        let .Some(copy) = ui.desktop.clipboard_read_png()? else { assert false; return }
+        let decoded = image.decode(copy.view_of(), picture_caps())?
+        assert decoded.w == 2 && decoded.h == 1 && decoded.pixels[3] == 128 && decoded.pixels[5] == 255
+        let font = s.font
+        s.pointer(.ImageBody(false), 800.0, 400.0, 1, ui.Mods {}, .Left)
+        handle(mut s, .Up)
+        let .Some(clicked) = s.tabs[0].picture else { assert false; return }
+        assert clicked.zoom == 1.5
+        s.scroll(800.0, 400.0, 0.0, -45.0, ui.Mods { cmd: true })
+        let .Some(wheeled) = s.tabs[0].picture else { assert false; return }
+        assert wheeled.zoom == 2.0 && s.font == font
+        s.command(.ImageZoom)
+        assert s.mode == .ImageZoom && s.choices.len() == 7
+        s.accept(6)
+        let .Some(fit) = s.tabs[0].picture else { assert false; return }
+        assert fit.zoom == 0.0
+        s.on_text("ignored")
+        s.command(.Replace)
+        assert !s.tabs[0].model.dirty()
+        s.cancel()
+        assert s.save_to(0, dest, false)
+        let disk = std.sys.Fs.read(dest)?
+        assert disk.view_of() == bytes.view_of() && s.tabs[0].readonly
+        let changed = image.png_encode(image.Image { w: 1, h: 1, pixels: [0, 0, 255, 255] })?
+        std.sys.Fs.write(dest, changed)?
+        assert s.check_file(0)
+        let .Some(updated) = s.tabs[0].picture else { assert false; return }
+        assert updated.width == 1 && s.tabs[0].original.view_of() == changed.view_of()
+        assert s.tabs[0].readonly
+    }
+}
+
+
+test "SVG image preview reopens editable XML without losing dirty text, selection, zoom or disk safety" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-vector")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let source = join(home, "badge.svg")
+        let initial = "<svg viewBox=\"0 0 42 21\"><rect width=\"42\" height=\"21\" fill=\"#ff0000\"/></svg>"
+        let next = initial.replace("#ff0000", "#00ff00")
+        std.sys.Fs.write(source, std.bytes.of_str(initial))?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(home)
+        assert s.open_file(source)
+        let .Some(icon) = s.tabs[0].picture else { assert false; return }
+        assert icon.vector && icon.width == 42 && icon.height == 21
+        let pixels: Vec<u8> = []
+        assert s.tabs[0].decode_picture(icon, 2, mut pixels)
+        assert pixels.len() == 42 * 21 * 4 * 4 && pixels[0] == 255 && pixels[1] == 0
+        s.on_text("ignored")
+        s.on_key(.Delete, ui.Mods {})
+        assert !s.tabs[0].model.dirty()
+        s.command(.ReopenWith)
+        assert s.choices.len() == 2 && s.choices[0].action == .AsText
+        s.accept(0)
+        assert s.tabs[0].picture.is_none()
+        s.command(.SelectAll)
+        s.on_text(next)
+        assert s.tabs[0].model.dirty()
+        let caret = s.tabs[0].model.caret()
+        s.command(.SvgPreview)
+        let .Some(changed) = s.tabs[0].picture else { assert false; return }
+        assert s.tabs[0].decode_picture(changed, 1, mut pixels)
+        assert pixels.len() == 42 * 21 * 4 && pixels[0] == 0 && pixels[1] == 255
+        assert s.tabs[0].model.caret() == caret
+        s.command(.ImageIn)
+        s.command(.Save)
+        assert !s.tabs[0].model.dirty() && !s.tabs[0].readonly
+        assert std.sys.Fs.read(source)?.to_str()? == next
+        std.sys.Fs.write(source, std.bytes.of_str(initial.replace("42", "64")))?
+        assert s.check_file(0)
+        let .Some(reloaded) = s.tabs[0].picture else { assert false; return }
+        assert reloaded.width == 64 && reloaded.zoom == 1.5
+        s.command(.SvgSource)
+        std.sys.Fs.write(source, std.bytes.of_str(initial))?
+        assert s.check_file(0) && s.tabs[0].picture.is_none()
+        assert svg_picture("<svg width=\"8000\" height=\"8000\"/>").is_none()
+        assert svg_picture("no SVG markup").is_none()
+    }
+}

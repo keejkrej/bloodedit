@@ -1,0 +1,161 @@
+namespace bloodedit
+
+// Logical pixels. The two outer gutters and the inter-panel gap come from
+// workbench/browser/parts/media/floatingPanels.css in the Modern UI layout.
+const GAP: f32 = 4.0
+const TITLE: f32 = 35.0
+const STATUS: f32 = 32.0
+const ACTIVITY: f32 = 44.0
+const TABS: f32 = 33.0
+const CRUMBS: f32 = 22.0
+const ROW: f32 = 22.0
+const GUTTER: f32 = 68.0
+const CODICON: u8 = 16
+const SETI: u8 = 17
+const CODE: u8 = 18
+const BOLD_CODE: u8 = 19
+const ITALIC_CODE: u8 = 22
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect {
+    ui.Rect { x, y, w: std.f32.max(0.0, w), h: std.f32.max(0.0, h) }
+}
+
+fn inside(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+@derive(Copy)
+struct Layout {
+    max_settings: bool = false
+    other_search: bool = false
+    docked: bool = false
+    base_gutter: f32 = GUTTER
+    w: f32
+    h: f32
+    sidebar: ui.Rect
+    auxiliary: ui.Rect
+    area: ui.Rect
+    full: ui.Rect
+    other: ui.Rect
+    panel: ui.Rect
+    content: ui.Rect
+    line_h: f32
+    font: f32 = 14.0
+    cell: f32
+    rows: u64
+    columns: u64
+    gutter: f32
+    map_w: f32
+    find_space: f32 = 0.0
+    lens_h: f32 = 0.0
+    merge_lens: bool = true
+    merge_h: f32 = 0.0
+    swatch: f32 = 0.0
+    hint_gap: f32 = 0.0
+    face: u8 = CODE
+    strong: u8 = BOLD_CODE
+}
+
+fn layout(s: Workbench, width: f32, height: f32) -> Layout {
+    let w = std.f32.max(1.0, width)
+    let h = std.f32.max(1.0, height)
+    let top = if s.zen { 0.0f32 } else { TITLE }
+    let status = if s.zen { 0.0f32 } else { STATUS }
+    let body = std.f32.max(0.0, h - top - status)
+    let rail = if s.zen { 0.0f32 } else { ACTIVITY }
+    let secondary = s.aux.visible && !s.zen && w >= 510.0
+    let need = if secondary { 425.0f32 } else { 290.0f32 }
+    let side = if s.side_visible && !s.zen { std.f32.min(s.side_w, std.f32.max(120.0, w - need)) } else { 0.0f32 }
+    let sidebar = rect(GAP, top, rail + side, body)
+    let left = if s.zen { 0.0f32 } else { sidebar.x + sidebar.w + GAP }
+    let aw = if secondary && s.aux.maximized { std.f32.max(144.0, w - left - 213.0) }
+        else if secondary { std.f32.min(s.aux.width, std.f32.max(144.0, w - left - 213.0)) } else { 0.0f32 }
+    let auxiliary = rect(w - GAP - aw, top, aw, body)
+    let pw = w - left - if s.zen { 0.0f32 } else if secondary { aw + 2.0 * GAP } else { GAP }
+    let ph = if s.in_refactor() { std.f32.min(std.f32.max(124.0, s.panel_h), std.f32.max(124.0, body - 142.0)) }
+        else if s.panel_visible && !s.zen { std.f32.min(s.panel_h, std.f32.max(90.0, body - 200.0)) } else { 0.0f32 }
+    let full = rect(left, top, pw, body - ph - if ph > 0.0 { GAP } else { 0.0f32 })
+    let panel = rect(left, top + body - ph, pw, ph)
+    let area = full
+    let other = rect(0.0, 0.0, 0.0, 0.0)
+    if s.split.is_some() && s.has_file() && full.w >= 390.0 {
+        // VS Code splits the inside of a single frame. The two view layouts
+        // include their own one-pixel insets, with a shared separator.
+        let sw = std.f32.clamp(std.f32.round((full.w - 2.0) * s.ratio), 188.0, full.w - 190.0)
+        let a = rect(left, top, sw + 2.0, full.h)
+        let b = rect(left + sw, top, full.w - sw, full.h)
+        area = if s.right { b } else { a }
+        other = if s.right { a } else { b }
+    }
+    let cfg = s.active_options()
+    let base_gutter = if cfg.numbers { GUTTER } else { 18.0f32 }
+    let gutter = if s.in_merge() || s.in_search_doc() { 45.0f32 } else { base_gutter }
+    let bar = if s.in_search_doc() { SEARCH_HEADER } else { CRUMBS }
+    let other_search = s.split is .Some(i) && i < s.tabs.len() && s.tabs[i].search_page.is_some()
+    let line_h = s.line_pixels()
+    let cell = cfg.font * s.editor_font.em
+    let map_w = minimap_width(area.w, cell, cfg.minimap && !s.in_merge())
+    let content = rect(area.x + 1.0 + gutter, area.y + TABS + bar,
+        area.w - gutter - map_w - 16.0, area.h - TABS - bar - 1.0)
+    let merge_h = 0.0f32
+    if s.has_file() && s.tabs[s.active].merge is .Some(m) {
+        merge_h = std.f32.clamp(std.f32.round(content.h * m.ratio), 74.0, std.f32.max(74.0, content.h - 108.0))
+        content.y += merge_h + 30.0
+        content.h = std.f32.max(1.0, content.h - merge_h - 30.0)
+    }
+    // The Find widget can occupy a view zone above the first line. Only
+    // this group's content and hit coordinates move with it.
+    let find_space = if is_find(s.mode) && s.find_zone && s.has_file() && s.tabs[s.active].top == 1 {
+        std.f32.min(if s.mode == .Replace { 66.0 } else { 37.0 }, std.f32.max(0.0, content.h - line_h))
+    } else { 0.0f32 }
+    content.y += find_space
+    content.h -= find_space
+    Layout {
+        hint_gap: if cfg.editor.inlay { (cfg.font / 3.0).to_u64().to_f32() } else { 0.0f32 }
+        lens_h: if cfg.editor.code_lens { std.f32.round(line_h * 0.85) } else { 0.0f32 }
+        merge_h, merge_lens: cfg.editor.merge_lens
+        swatch: if cfg.editor.swatches { cfg.font * 1.2 } else { 0.0f32 }
+        font: cfg.font, face: s.editor_font.face, strong: s.editor_font.strong, find_space, max_settings: s.max_settings, docked: s.docked, base_gutter, other_search, w, h, sidebar, auxiliary, area, full, other, panel, content, line_h, cell, map_w, gutter
+        rows: std.num.max(1u64, (content.h / line_h).to_u64())
+        columns: std.num.max(1u64, (content.w / cell).to_u64())
+    }
+}
+
+fn Workbench.dimensions(s: Workbench) -> Layout { layout(s, s.width, s.height) }
+
+fn minimap_width(width: f32, cell: f32, show: bool) -> f32 {
+    if !show || width <= 330.0 { return 0.0 }
+    std.f32.min(120.0, std.f32.round((width - 16.0) / (cell + 1.0)))
+}
+
+fn Workbench.inactive_layout(s: Workbench, l: Layout) -> Layout {
+    let .Some(index) = s.split else { return l.inactive(s.minimap) }
+    if index >= s.tabs.len() { return l.inactive(s.minimap) }
+    let cfg = s.document_options(s.tabs[index])
+    let copy = l
+    copy.font = cfg.font
+    copy.face = s.other_font.face
+    copy.strong = s.other_font.strong
+    copy.cell = cfg.font * s.other_font.em
+    copy.line_h = cfg.line_pixels()
+    copy.base_gutter = if cfg.numbers { GUTTER } else { 18.0f32 }
+    copy.lens_h = if cfg.editor.code_lens { std.f32.round(copy.line_h * 0.85) } else { 0.0f32 }
+    copy.merge_lens = cfg.editor.merge_lens
+    copy.hint_gap = if cfg.editor.inlay { (cfg.font / 3.0).to_u64().to_f32() } else { 0.0f32 }
+    copy.swatch = if cfg.editor.swatches { cfg.font * 1.2 } else { 0.0f32 }
+    copy.inactive(cfg.minimap)
+}
+
+fn Layout.inactive(l: Layout, minimap: bool) -> Layout {
+    let second = l
+    second.area = l.other
+    second.find_space = 0.0
+    second.other = l.area
+    second.map_w = minimap_width(l.other.w, l.cell, minimap)
+    second.gutter = if l.other_search { 45.0f32 } else { l.base_gutter }
+    let bar = if l.other_search { SEARCH_HEADER } else { CRUMBS }
+    second.content = rect(l.other.x + 1.0 + second.gutter, l.other.y + TABS + bar, l.other.w - second.gutter - second.map_w - 16.0, l.other.h - TABS - bar - 1.0)
+    second.rows = std.num.max(1u64, (second.content.h / l.line_h).to_u64())
+    second.columns = std.num.max(1u64, (second.content.w / l.cell).to_u64())
+    second
+}

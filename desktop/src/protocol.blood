@@ -1,0 +1,136 @@
+namespace bloodedit
+
+// LSP and the Debug Adapter Protocol use the same byte-counted framing.
+// A pipe read can split the header, UTF-8 scalar or body at any byte.
+const MAX_PACKET: u64 = 8388608
+
+struct Transport {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: Vec<str> = []
+    failed: bool = false
+}
+
+fn framed(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
+
+fn Transport.packet(mut tr: Transport) -> Option<std.json.Value> {
+    let n = tr.bytes.len()
+    if n < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < n && i < 8192 {
+        if tr.bytes.byte(i) == 13 && tr.bytes.byte(i + 1) == 10 && tr.bytes.byte(i + 2) == 13 && tr.bytes.byte(i + 3) == 10 { break }
+        i += 1
+    }
+    if i >= 8192 { tr.failed = true; return .None }
+    if i + 3 >= n { return .None }
+    let header = tr.bytes.to_str_range(0, i) ?? { tr.failed = true; return .None }
+    let length: u64 = 0
+    for line in header.split("\r\n") {
+        if std.text.lower(line).starts_with("content-length:") {
+            if length != 0 { tr.failed = true; return .None }
+            length = std.num.parse_u64(line[15..].trim()) ?? 0
+        }
+    }
+    if length == 0 || length > MAX_PACKET { tr.failed = true; return .None }
+    let start = i + 4
+    if n - start < length { return .None }
+    let msg = std.json.Value.parse_bytes(tr.bytes.view_range(start, start + length)) ?? { tr.failed = true; return .None }
+    tr.bytes.consume(start + length)
+    .Some(move msg)
+}
+
+fn Transport.flush(mut tr: Transport, mut child: std.sys.PipeChild) needs { std.sys.Process } {
+    let out = std.mem.replace(mut tr.out, [])
+    for msg in out {
+        let wire = framed(msg)
+        child.write_all(std.bytes.of_str(wire)) ?? { tr.failed = true; return }
+    }
+}
+
+fn Transport.receive(mut tr: Transport, mut child: std.sys.PipeChild, timeout_ns: u64) needs { std.sys.Process } {
+    for i in 0..16u64 {
+        let wait = if i == 0 { timeout_ns } else { 0u64 }
+        match try child.read_within(mut tr.bytes, wait) {
+            .Ok(n) => if n == 0 || tr.bytes.len() > MAX_PACKET + 65536 { tr.failed = true; return }
+            .Err(e) => { if e.kind != .TimedOut { tr.failed = true }; return }
+        }
+        if tr.bytes.len() >= 65536 { return }
+    }
+}
+
+fn end_child(move slot: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    if move slot is .Some(child) { child.abort() }
+}
+
+fn number_field(value: std.json.Value, key: str) -> Option<u64> {
+    let .Some(child) = value.get_view(key) else { return .None }
+    child.as_u64()
+}
+
+fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+
+fn file_uri(path: str) -> str {
+    let slash = clean(path).replace("\\", "/")
+    let uri = if slash.starts_with("/") { "file://" } else { "file:///" }
+    std.enc.push_percent(mut uri, slash, .Path)
+    move uri
+}
+
+fn uri_file(uri: str) -> Option<str> {
+    if !uri.starts_with("file:///") || uri.contains("?") || uri.contains("#") { return .None }
+    let path = ""
+    std.enc.push_percent_decode(mut path, uri[7..]) ?? return .None
+    if path.contains("\x00") || path.starts_with("//") { return .None }
+    if std.os.target() is .Windows {
+        if path.len() < 4 || path.byte(0) != 47 || !std.text.is_ascii_alpha(path.byte(1)) || path.byte(2) != 58 || path.byte(3) != 47 { return .None }
+        return .Some(clean(path[1..].clone()))
+    }
+    .Some(clean(path))
+}
+
+fn wire_position(pos: editor.Position) -> str {
+    "{\"line\":${pos.line - 1},\"character\":${pos.column - 1}}"
+}
+
+fn parse_wire_position(value: std.json.Value) -> Option<editor.Position> {
+    let line = number_field(value, "line") ?? return .None
+    let col = number_field(value, "character") ?? return .None
+    if line > 2147483647 || col > 2147483647 { return .None }
+    .Some(editor.Position { line: line + 1, column: col + 1 })
+}
+
+fn wire_range(m: editor.Model, range: std.json.Value) -> Option<editor.Selection> {
+    let start = parse_wire_position(field(range, "start")) ?? return .None
+    let end = parse_wire_position(field(range, "end")) ?? return .None
+    let lo = m.buffer.offset(start)
+    let hi = m.buffer.offset(end)
+    // Reject malformed edits instead of clamping them onto unrelated text.
+    if lo > hi || m.buffer.position(lo) != start || m.buffer.position(hi) != end { return .None }
+    .Some(editor.Selection { anchor: lo, caret: hi })
+}
+
+test "protocol frames split inside multibyte text, coalesce and enforce byte limits" {
+    let tr = Transport {}
+    let first = framed("{\"word\":\"🌏\"}")
+    let next = framed("{\"id\":9}")
+    let bytes = std.bytes.of_str(first)
+    tr.bytes.push_bytes(bytes[0..bytes.len() - 3])
+    assert tr.packet().is_none() && !tr.failed
+    tr.bytes.push_bytes(bytes[bytes.len() - 3..])
+    tr.bytes.push_str(next)
+    assert string_field(tr.packet() ?? .Null, "word") == "🌏"
+    assert number_field(tr.packet() ?? .Null, "id") == .Some(9)
+    assert tr.bytes.is_empty()
+    tr.bytes.push_str("Content-Length: 10000000\r\n\r\n")
+    assert tr.packet().is_none() && tr.failed
+}
+
+test "protocol file URIs and UTF-16 ranges round trip" {
+    let path = if std.os.target() is .Windows { "C:\\Notes #1\\über+.ts" } else { "/Notes #1/über+.ts" }
+    let uri = file_uri(path)
+    assert uri.contains("%20") && uri.contains("%23") && uri_file(uri) == .Some(path.clone())
+    assert uri_file("https://example.com").is_none()
+    assert uri_file("file://remote/path.txt").is_none()
+    let m = editor.Model.new("a🌍b")
+    let r = std.json.Value.parse("{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}}")?
+    assert wire_range(m, r) == .Some(editor.Selection { anchor: 1, caret: 5 })
+}

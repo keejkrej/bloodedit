@@ -1,0 +1,197 @@
+namespace bloodedit
+
+// An expanded change inserts the deleted rows before their replacements.
+// Keep the row map independent of the model so selecting a change, scrolling
+// through context or closing it cannot enter the undo history.
+@derive(Copy)
+struct InlineLine {
+    old: u64 = 0
+    new: u64 = 0
+    peer: u64 = 0
+}
+
+struct HunkPreview {
+    old: editor.Buffer = editor.Buffer.new("")
+    rows: Vec<InlineLine> = []
+    at: u64 = 0
+    left: u64 = 0
+}
+
+fn HunkPreview.create(tab: Tab, selected: u64) -> HunkPreview {
+    let .Some(before) = tab.lines.baseline else { return HunkPreview {} }
+    let peek = HunkPreview { old: editor.Buffer.new(before) }
+    let old = 1u64
+    let fresh = 1u64
+    for i in 0..tab.lines.hunks.len() {
+        let h = tab.lines.hunks[i]
+        while old < h.old_line && fresh <= tab.model.buffer.lines() {
+            peek.rows.push(InlineLine { old, new: fresh })
+            old += 1
+            fresh += 1
+        }
+        if i == selected { peek.at = peek.rows.len() }
+        for j in 0..h.removed {
+            peek.rows.push(InlineLine { old: old + j, peer: if j < h.added { fresh + j } else { 0u64 } })
+        }
+        for j in 0..h.added {
+            peek.rows.push(InlineLine { new: fresh + j, peer: if j < h.removed { old + j } else { 0u64 } })
+        }
+        old += h.removed
+        fresh += h.added
+    }
+    while fresh <= tab.model.buffer.lines() && old <= peek.old.lines() {
+        peek.rows.push(InlineLine { old, new: fresh })
+        old += 1
+        fresh += 1
+    }
+    move peek
+}
+
+fn Hunk.anchor(h: Hunk, max_line: u64) -> u64 {
+    std.num.clamp((h.line + h.added).saturating_sub(1), 1u64, max_line)
+}
+
+// Same location and size as QuickDiffWidget. Reserve an arrow, header and
+// three lines on either side, with a one-third viewport cap for larger hunks.
+fn hunk_rows(l: Layout, h: Hunk) -> u64 {
+    std.num.min(h.removed + h.added + 6u64, std.num.max(1u64, (l.rows / 3).saturating_sub(2)))
+}
+
+fn Workbench.place_hunk(mut s: Workbench) {
+    let l = s.dimensions()
+    let tab = s.tabs[s.active]
+    let h = tab.lines.hunks[s.selected]
+    let capacity = hunk_rows(l, h)
+    let change = h.removed + h.added
+    let offset = capacity.saturating_sub(change) / 2
+    let preview = HunkPreview.create(tab, s.selected)
+    s.first = std.num.min(preview.at.saturating_sub(offset), preview.rows.len().saturating_sub(capacity))
+    s.hunk = move preview
+    let anchor = tab.model.buffer.end(h.anchor(tab.model.buffer.lines()))
+    s.place_zone(l, anchor, capacity)
+}
+
+fn Workbench.scroll_hunk(mut s: Workbench, down: bool) {
+    if !s.has_file() || s.selected >= s.tabs[s.active].lines.hunks.len() { return }
+    let h = s.tabs[s.active].lines.hunks[s.selected]
+    let end = s.hunk.rows.len().saturating_sub(hunk_rows(s.dimensions(), h))
+    s.first = shift_index(s.first, if down { 2.0 } else { -2.0 }, end)
+}
+
+fn hunk_text(s: Workbench, tab: Tab, row: InlineLine) -> str {
+    let line = if row.new == 0 { s.hunk.old.line(row.old) } else { tab.model.buffer.line(row.new) }
+    if line.len() > 16384 { return limited(line, 16384) }
+    move line
+}
+
+fn draw_hunk_lines(s: Workbench, tab: Tab, l: Layout, box: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let preview = s.hunk
+    let count = hunk_rows(l, tab.lines.hunks[s.selected])
+    let first = std.num.min(s.first, preview.rows.len().saturating_sub(count))
+    let start = first.saturating_sub(96)
+    let stop = std.num.min(preview.rows.len(), first + count)
+    let inner = l
+    let header = s.location_zone(l).header
+    inner.content = rect(box.x + 74.0, box.y + header, box.w - 88.0, box.h - header - 1.0)
+    inner.columns = std.num.max(1u64, (inner.content.w / l.cell).to_u64())
+    let lexer = syntax.start(language(tab.language_file()))
+    let removed = syntax.start(language(tab.language_file()))
+    let colors = ColorState.new(tab.language_file())
+    let prior = ColorState.new(tab.language_file())
+    let runs: Vec<InkSpan> = []
+    let spans: Vec<syntax.Span> = []
+    for i in start..stop {
+        let row = preview.rows[i]
+        let text = hunk_text(s, tab, row)
+        let changed = row.new == 0 || row.old == 0
+        if row.old > 0 {
+            spans.clear()
+            syntax.lex_line(mut removed, text, mut spans)
+            color_runs(text, spans, t, mut prior, mut runs)
+        }
+        if row.new > 0 {
+            spans.clear()
+            syntax.lex_line(mut lexer, text, mut spans)
+            color_runs(text, spans, t, mut colors, mut runs)
+        }
+        if i < first { continue }
+        let y = inner.content.y + (i - first).to_f32() * l.line_h
+        if y + l.line_h > box.y + box.h { break }
+        let line = rect(box.x, y, box.w, l.line_h)
+        if changed {
+            let added = row.new > 0
+            p.box(line, t.diff_line(added))
+            if row.peer > 0 {
+                let other = if added { s.hunk.old.line(row.peer) } else { tab.model.buffer.line(row.peer) }
+                let (from, to) = changed_span(text, other)
+                let begin = std.num.max(s.hunk.left, editor.display_width(text[0..from], tab.model.tab_size))
+                let end = std.num.min(s.hunk.left + inner.columns, editor.display_width(text[0..to], tab.model.tab_size))
+                if end > begin {
+                    p.box(rect(inner.content.x + (begin - s.hunk.left).to_f32() * l.cell, y, (end - begin).to_f32() * l.cell, l.line_h), t.diff_text(added))
+                }
+            }
+        }
+        if row.old > 0 { p.text(rect(box.x + 1.0, y, 22.0, l.line_h), "${row.old}", t.line_number, l.font, CODE, .Right) }
+        if row.new > 0 { p.text(rect(box.x + 27.0, y, 38.0, l.line_h), "${row.new}", t.line_number, l.font, CODE, .Right) }
+        let number = if row.new > 0 { row.new } else { row.old }
+        let current = ViewRow { line: number, sub: 0, band: editor.Band { left: s.hunk.left, right: s.hunk.left + inner.columns, final_row: true } }
+        paint_line(mut p, inner, tab, text, runs, current, y, l.font, s.whitespace)
+        if row.new > 0 { p.target(line, .HunkLine(row.new)) }
+    }
+    if preview.rows.len() > count {
+        let track = rect(box.x + box.w - 14.0, inner.content.y, 14.0, inner.content.h)
+        let bar = scrollbar(track, first, count, preview.rows.len().saturating_sub(count), false)
+        p.box(track, t.chrome, 1.0, 0, 0.3)
+        p.box(bar.thumb, t.secondary, 1.0, 0, 0.39)
+        p.target(track, .HunkScroll)
+    }
+}
+
+fn draw_hunk(s: Workbench, l: Layout, mut p: Surface) {
+    let zone = s.location_zone(l)
+    let r = zone.box
+    let hh = zone.header
+    if r.w < 1.0 || r.h < 1.0 { return }
+    let tab = s.tabs[s.active]
+    let t = p.t
+    let h = tab.lines.hunks[s.selected]
+    let right = r.x + r.w
+    let ink = change_ink(t, h)
+    p.next()
+    p.box(r, t.editor)
+    p.box(rect(r.x, r.y, r.w, hh), t.current)
+    for i in 0..zone.arrow.to_u64() {
+        let dx = i.to_f32()
+        p.box(rect(l.content.x + zone.arrow - 1.0 - dx, r.y - zone.arrow + dx, 1.0 + dx * 2.0, 1.0), ink)
+    }
+    p.box(rect(r.x, r.y, r.w, 1.0), ink)
+    p.box(rect(r.x, r.y + hh - 1.0, r.w, 1.0), ink)
+    p.box(rect(r.x, r.y + r.h - 1.0, r.w, 1.0), ink)
+    p.target(r, .Separator)
+    let width = std.f32.min(std.f32.max(1.0, r.w - 172.0), editor.display_width(tab.name, 4).to_f32() * 5.8 + 4.0)
+    let title = rect(r.x + 20.0, r.y, width, hh)
+    p.text(title, tab.name, t.text, 12.0, ui.FACE_SEMIBOLD)
+    p.target(title, .OpenIndexDiff)
+    let summary = if r.w > 480.0 { "Git Local Changes (Working Tree) - ${s.selected + 1} of ${tab.lines.hunks.len()} changes" }
+        else { "${s.selected + 1} / ${tab.lines.hunks.len()}" }
+    p.text(rect(title.x + width + 6.0, r.y, r.w - width - 146.0, hh), summary, t.secondary, 11.0)
+    p.button(rect(right - 112.0, r.y + 1.0, 22.0, hh - 2.0), "add", .StageHunk)
+    p.button(rect(right - 90.0, r.y + 1.0, 22.0, hh - 2.0), "discard", .RevertHunk)
+    p.button(rect(right - 68.0, r.y + 1.0, 22.0, hh - 2.0), "arrow-down", .PeekNext)
+    p.button(rect(right - 46.0, r.y + 1.0, 22.0, hh - 2.0), "arrow-up", .PeekPrevious)
+    p.button(rect(right - 24.0, r.y + 1.0, 22.0, hh - 2.0), "close", .Dismiss)
+    draw_hunk_lines(s, tab, l, r, mut p)
+}
+
+fn Workbench.move_hunk_thumb(mut s: Workbench, x: f32, y: f32, begin: bool) {
+    if !s.has_file() || s.mode != .Change || s.selected >= s.tabs[s.active].lines.hunks.len() { return }
+    let l = s.dimensions()
+    let zone = s.location_zone(l)
+    let box = zone.box
+    let count = hunk_rows(l, s.tabs[s.active].lines.hunks[s.selected])
+    let track = rect(box.x + box.w - 14.0, box.y + zone.header, 14.0, box.h - zone.header - 1.0)
+    let bar = scrollbar(track, s.first, count, s.hunk.rows.len().saturating_sub(count), false)
+    if begin { s.drag = .HunkScroll; s.grip = bar.grip(x, y) }
+    s.first = bar.value(x, y, s.grip)
+}

@@ -1,0 +1,157 @@
+namespace bloodedit
+
+// state.json holds session data and the preferences used by older builds.
+// Once a settings file exists its supported keys take precedence, including
+// the removal of a key to restore the default. Keep the original text so a
+// UI change cannot overwrite a concurrently edited settings file.
+struct UserSettings {
+    baseline: str = ""
+    source: str = ""
+    stamp: Option<FileMark> = .None
+    blocked: bool = false
+}
+
+fn Workbench.user_file(s: Workbench, path: str) -> bool {
+    !s.home.is_empty() && same_path(path, join(s.home, "settings.json"))
+}
+
+fn Preferences.merge_editor(mut p: Preferences, incoming: Preferences) {
+    p.editor = incoming.editor
+    p.light = incoming.light
+    p.color_theme = incoming.color_theme.clone()
+    p.font_size = incoming.font_size
+    p.font_family = incoming.font_family.clone()
+    p.line_height = incoming.line_height
+    p.tab_size = incoming.tab_size
+    p.spaces = incoming.spaces
+    p.minimap = incoming.minimap
+    p.numbers = incoming.numbers
+    p.wrap = incoming.wrap
+    p.whitespace = incoming.whitespace
+    p.auto_close = incoming.auto_close
+    p.auto_save = incoming.auto_save
+    p.trim = incoming.trim
+    p.file_eol = incoming.file_eol.clone()
+    p.show_welcome = incoming.show_welcome
+}
+
+fn Workbench.read_user_settings(mut s: Workbench, startup: bool) -> bool needs { std.sys.Fs } {
+    if s.home.is_empty() || s.render { return true }
+    let path = join(s.home, "settings.json")
+    let info = UserSettings { stamp: file_stamp(path), baseline: s.prefs.settings_json() }
+    if (try std.sys.Fs.lstat(path)).is_ok() {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SEARCH_BYTES) ?? {
+            info.blocked = true
+            s.user_settings = move info
+            s.notice("Cannot read user settings. Use a regular UTF-8 file up to 2 MiB.")
+            return false
+        }
+        let text = raw.to_str() ?? ""
+        let config = jsonc(text) ?? .Null
+        if !config.is_object() || object_properties(text).is_none() {
+            info.blocked = true
+            s.user_settings = move info
+            s.notice("User settings must be a JSON object with unique keys. Keeping the last valid settings.")
+            return false
+        }
+        s.resources.user = SettingsLayer.read(config)
+        s.prefs.merge_editor(preferences_from_json(config))
+        // Saving extra copies requires an explicit user setting in this profile.
+        s.prefs.local_history = read_bool(config, "workbench.localHistory.enabled", false)
+        s.versions.options = history_options(config)
+        info.source = text.clone()
+    } else {
+        s.resources.user = SettingsLayer {}
+        if !startup { s.prefs.merge_editor(Preferences {}) }
+        s.prefs.local_history = false
+        s.versions.options = HistoryOptions {}
+    }
+    info.baseline = s.prefs.settings_json()
+    s.user_settings = move info
+    if startup {
+        let prefs = s.prefs.clone()
+        s.load_preferences(prefs)
+    } else {
+        s.reapply_settings()
+        s.profile_dirty = true
+    }
+    true
+}
+
+fn Workbench.poll_user_settings(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.home.is_empty() || s.render || s.user_settings.baseline.is_empty() { return false }
+    let path = join(s.home, "settings.json")
+    if s.user_settings.stamp == file_stamp(path) { return false }
+    let _ = s.read_user_settings(false)
+    true
+}
+
+fn Workbench.store_user_settings(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.home.is_empty() || s.render || s.user_settings.baseline.is_empty() { return true }
+    let current = s.prefs.settings_json()
+    if current == s.user_settings.baseline { return true }
+    if s.user_settings.blocked { return false }
+    let path = join(s.home, "settings.json")
+    let tab = for i in 0..s.tabs.len() { if same_path(s.tabs[i].path, path) { break i } } else { s.tabs.len() }
+    if tab < s.tabs.len() && s.tabs[tab].model.dirty() {
+        s.notice("Save your pending settings.json edits before changing settings from the UI.")
+        return false
+    }
+    let .Some(guard) = std.sys.Fs.try_lock_path(path) ?? return false else { return false }
+    defer guard.release()
+    let fresh = s.user_settings.source.is_empty()
+    let next = if fresh {
+        let defaults = Preferences {}
+        patch_settings("{\n}\n", defaults.settings_json(), current) ?? return false
+    } else {
+        patch_settings(s.user_settings.source, s.user_settings.baseline, current) ?? return false
+    }
+    if fresh {
+        if (try std.sys.Fs.lstat(path)).is_ok() { return false }
+    } else {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, SEARCH_BYTES) ?? return false
+        if data.view_of() != std.bytes.of_str(s.user_settings.source) { return false }
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(next)) ?? return false
+    s.user_settings = UserSettings { source: move next, baseline: move current, stamp: file_stamp(path) }
+    if tab < s.tabs.len() {
+        let updated = Tab.load(path) ?? return false
+        s.replace_disk(tab, move updated)
+    }
+    true
+}
+
+fn Workbench.open_user_settings(mut s: Workbench) needs { std.sys.Fs } {
+    s.cancel()
+    if s.home.is_empty() || s.render { s.notice("User settings are disabled for this window."); return }
+    let path = join(s.home, "settings.json")
+    if (try std.sys.Fs.lstat(path)).is_ok() && file_stamp(path).is_none() {
+        s.notice("Cannot open a linked user settings file.")
+        return
+    }
+    if !(std.sys.Fs.exists(s.home) ?? false) {
+        std.sys.Fs.create_dir_mode(s.home, 448) ?? { s.notice("Cannot create the profile folder."); return }
+    }
+    if !s.open_file(path, false, true) { return }
+    let i = s.active
+    s.tabs[i].lang = "jsonc"
+    if !s.tabs[i].existed && s.tabs[i].model.buffer.len() == 0 {
+        let defaults = Preferences {}
+        let draft = patch_settings("{\n}\n", defaults.settings_json(), s.prefs.settings_json()) ?? "{\n}\n"
+        let _ = s.tabs[i].model.insert(if draft == "{\n}\n" { "{\n    \n}\n" } else { draft.clone() })
+        s.tabs[i].model.goto(editor.Position { line: 2, column: 5 })
+        s.changed()
+    }
+}
+
+fn Workbench.open_default_settings(mut s: Workbench) needs { std.sys.Fs } {
+    s.cancel()
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].readonly && s.tabs[i].name == "defaultSettings.json" { s.activate(i); return }
+    }
+    let defaults = Preferences {}
+    s.tabs.push(Tab { path: "", name: "defaultSettings.json", readonly: true, lang: "jsonc",
+        model: editor.Model.new(defaults.settings_json()) })
+    let index = s.tabs.len() - 1
+    s.activate(index)
+}

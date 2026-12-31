@@ -1,0 +1,219 @@
+namespace bloodedit
+
+// The Blood lexer knows lexical categories. Refine them using declarations in
+// the same bounded context that supplies bracket nesting and multiline comments.
+// This never changes text or offsets, and does not need a language server.
+struct LocalColor {
+    name: str
+    kind: syntax.Tone
+    scope: u64
+    parens: u64 = 0
+}
+
+struct ColorState {
+    script: bool = false
+    depth: u64 = 0
+    angles: u64 = 0
+    braces: u64 = 0
+    parens: u64 = 0
+    signature: u64 = 0
+    signature_braces: u64 = 0
+    functions: Set<str> = Set.new()
+    jsx: bool = false
+    fields: u64 = 0
+    locals: Vec<LocalColor> = []
+}
+
+fn ColorState.new(file: str) -> ColorState {
+    ColorState { script: syntax.lang_from_name(language(file)) == .WebScript, jsx: ext(file) == "tsx" || ext(file) == "jsx" }
+}
+
+fn ColorState.bind(mut c: ColorState, move name: str, kind: syntax.Tone, scope: u64, parens: u64 = 0) {
+    if name.len() > 128 || c.locals.len() >= 384 { return }
+    c.locals.push(LocalColor { name: move name, kind, scope, parens })
+}
+
+fn ColorState.lookup(c: ColorState, name: str) -> Option<syntax.Tone> {
+    for k in 0..c.locals.len() {
+        let local = c.locals[c.locals.len() - 1 - k]
+        if name == local.name { return .Some(local.kind) }
+    }
+    .None
+}
+
+priv fn space_at(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && (text.byte(i) == 32 || text.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn arrow_or_method(text: str, from: u64, method: bool) -> bool {
+    let count: u64 = 1
+    for i in from..std.num.min(from + 512, text.len()) {
+        let ch = text.byte(i)
+        if ch == 40 { count += 1 }
+        if ch != 41 { continue }
+        count -= 1
+        if count == 0 {
+            let at = space_at(text, i + 1)
+            if at == text.len() { return false }
+            return (method && text.byte(at) == 123) || text[at..].starts_with("=>")
+        }
+    }
+    false
+}
+
+// A comparison such as a < b > c is not a generic argument list. Only
+// color paired angle brackets in a tight type or invocation context.
+fn type_arguments(text: str, at: u64) -> bool {
+    if at == 0 || !editor.word_byte(text.byte(at - 1)) || at + 1 >= text.len() || !editor.word_byte(text.byte(at + 1)) { return false }
+    let depth: u64 = 1
+    for k in at + 1..std.num.min(at + 513, text.len()) {
+        let ch = text.byte(k)
+        if ch == 60 { depth += 1 }
+        if ch == 59 || ch == 61 || ch == 47 || ch == 34 || ch == 39 { return false }
+        if ch != 62 { continue }
+        depth -= 1
+        if depth == 0 {
+            let next = space_at(text, k + 1)
+            if next == text.len() { return true }
+            let after = text.byte(next)
+            return after == 40 || after == 41 || after == 91 || after == 93 || after == 123 ||
+                after == 125 || after == 59 || after == 44 || after == 61 || after == 46 || after == 58
+        }
+    }
+    false
+}
+
+fn ColorState.script_line(mut c: ColorState, text: str, t: Theme, mut runs: Vec<InkSpan>) {
+    if !c.script || text.len() > 8192 { return }
+    let a: u64 = 0
+    let b: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    let importing = false
+    let record = false
+    let arg = c.signature > 0
+    for k in 0..runs.len() {
+        let r = runs[k]
+        if r.kind == .Space || r.kind == .Comment || r.kind == .StringLit { continue }
+        let name = text[r.lo..r.hi]
+        let prior = text[a..b]
+        let previous = text[x..y]
+        let next = space_at(text, r.hi)
+        let ch = if next < text.len() { text.byte(next) } else { 0u8 }
+        if name == "import" { importing = true }
+        if name == "interface" || (name == "type" && !importing) { record = true }
+        if name == "(" {
+            if prior == "function" || previous == "function" || previous == "constructor" ||
+                arrow_or_method(text, r.hi, editor.identifier(previous) && previous != "for" && previous != "if" && previous != "while" && previous != "switch" && previous != "catch") {
+                c.signature = c.parens + 1
+                c.signature_braces = c.braces
+                arg = true
+            }
+            c.parens += 1
+        } else if name == ")" {
+            if c.signature == c.parens { c.signature = 0; arg = false }
+            c.parens = c.parens.saturating_sub(1)
+            while !c.locals.is_empty() && c.locals[c.locals.len() - 1].parens > c.parens { let _ = c.locals.pop() ?? break }
+        } else if name == "{" {
+            c.braces += 1
+            if record { c.fields = c.braces; record = false }
+        } else if name == "}" {
+            if c.braces == c.fields { c.fields = 0 }
+            c.braces = c.braces.saturating_sub(1)
+            let scope = if c.signature > 0 { std.num.max(c.braces, c.signature_braces + 1) } else { c.braces }
+            while !c.locals.is_empty() && c.locals[c.locals.len() - 1].scope > scope { let _ = c.locals.pop() ?? break }
+        } else if name == "," && c.signature > 0 { arg = true }
+        let ink = r.ink
+        if editor.identifier(name) {
+            let property = previous == "." || previous == "?."
+            if property || (importing && r.kind != .Keyword) {
+                ink = tone(t, if ch == 40 { .Function } else { .Plain })
+            } else if previous == "const" || previous == "let" || previous == "var" {
+                let kind = if previous == "const" { syntax.Tone.Constant } else { syntax.Tone.Variable }
+                ink = tone(t, kind)
+                c.bind(name.clone(), kind, c.braces)
+            } else if (arg && c.signature > 0 && r.kind != .Keyword) ||
+                (ch == 61 && text[next..].starts_with("=>") && r.kind != .Keyword) {
+                arg = false
+                let destructured = c.signature > 0 && c.braces > c.signature_braces
+                let kind = if destructured && c.functions.contains(name) { syntax.Tone.Function } else { syntax.Tone.Parameter }
+                ink = tone(t, kind)
+                // An expression callback can contain several sibling JSX
+                // expressions. Its parameter lives to the enclosing call's end.
+                let expression = c.signature == 0 && c.parens != 0 && !text[space_at(text, next + 2)..].starts_with("{")
+                let scope = if expression { c.braces } else if c.signature > 0 { c.signature_braces + 1 } else { c.braces + 1 }
+                let until = if expression { c.parens } else { 0u64 }
+                c.bind(name.clone(), kind, scope, until)
+            } else if ch == 58 && r.kind != .Keyword {
+                let after = space_at(text, next + 1)
+                if c.fields != 0 && after < text.len() && text.byte(after) == 40 && arrow_or_method(text, after + 1, false) {
+                    if c.functions.len() < 384 { c.functions.insert(name.clone()) }
+                    ink = tone(t, .Function)
+                } else { ink = tone(t, .Plain) }
+            } else if (name == "document" || name == "window" || name == "globalThis" || name == "navigator" ||
+                name == "console" || name == "location") && ch == 46 && c.lookup(name).is_none() {
+                ink = tone(t, .Constant)
+            } else if (previous == "new" || ((name == "Array" || name == "Map" || name == "Set" || name == "Promise" ||
+                name == "Date" || name == "RegExp" || name == "WeakMap" || name == "WeakSet") && ch == 46)) && t.tokens.plain == UNSET_RGB {
+                ink = if t.light { 0x267f99 } else { 0x4ec9b0 }
+            } else if ch == 40 && r.kind != .Keyword {
+                ink = tone(t, .Function)
+            } else if c.jsx && previous == "{" && c.lookup(name) is .Some(kind) {
+                ink = tone(t, kind)
+            } else if (previous == "{" || (previous.is_empty() && c.braces > 0) || previous == ",") && (ch == 44 || ch == 125) && c.signature == 0 {
+                ink = tone(t, .Plain)
+            } else if r.kind != .Keyword && c.lookup(name) is .Some(kind) {
+                ink = tone(t, kind)
+            }
+        } else if name == "=>" { ink = tone(t, .Keyword) }
+        else if name == "..." { ink = tone(t, .Operator) }
+        else if name == ":" && c.fields == 0 && c.signature == 0 && previous != ")" && editor.identifier(previous) &&
+            (prior == "{" || prior == "," || prior.is_empty()) && t.tokens.plain == UNSET_RGB {
+            ink = if t.light { 0x001080 } else { 0x9cdcfe }
+        }
+        runs[k].ink = ink
+        a = x
+        b = y
+        x = r.lo
+        y = r.hi
+    }
+}
+
+priv fn script_inks(mut c: ColorState, text: str) -> Vec<InkSpan> {
+    let lex = syntax.start("ts")
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    syntax.lex_line(mut lex, text, mut spans)
+    color_runs(text, spans, theme(false), mut c, mut runs)
+    move runs
+}
+
+priv fn color_at(runs: [InkSpan], at: u64) -> u32 {
+    for row in runs { if at >= row.lo && at < row.hi { return row.ink } }
+    UNSET_RGB
+}
+
+test "TypeScript colors distinguish scoped bindings, members, generics and comparisons" {
+    let c = ColorState.new("File.ts")
+    let t = theme(false)
+    let intro = script_inks(mut c, "function id(input: string) {")
+    assert color_at(intro, 12) == tone(t, .Parameter)
+    let decl = script_inks(mut c, "const data = new Map<string, number[]>();")
+    assert color_at(decl, 6) == tone(t, .Constant)
+    assert color_at(decl, 20) == bracket_color(t, 1)
+    assert color_at(decl, 35) == bracket_color(t, 2)
+    assert c.depth == 1
+    let usage = script_inks(mut c, "data.set(input, data.size);")
+    assert color_at(usage, 0) == tone(t, .Constant)
+    assert color_at(usage, 5) == tone(t, .Function)
+    assert color_at(usage, 9) == tone(t, .Parameter)
+    assert color_at(usage, 21) == tone(t, .Plain)
+    let _ = script_inks(mut c, "}")
+    assert c.lookup("input").is_none() && c.lookup("data").is_none() && c.depth == 0
+    assert !type_arguments("x < y && a > b", 2) && !type_arguments("x<y>z", 1)
+    let m = editor.Model.new("{\n    const n = 1;\n\n    return n;\n}\n")
+    let guides = editor.GuideCache.new(4, false)
+    assert guides.level(m.buffer, 3) == 1 && guides.level(m.buffer, 6) == 0
+}

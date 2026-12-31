@@ -1,0 +1,974 @@
+namespace bloodedit
+
+fn Workbench.tree_key(mut s: Workbench, key: ui.KeyIn, range: bool = false) -> bool needs { std.sys.Fs } {
+    let n = s.tree.rows.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    for j in 0..n { if s.tree.rows[j].path == s.tree.selected { i = j; break } }
+    let entry = s.tree.rows[i].clone()
+    match key {
+        .Up => if i > 0 { i -= 1 }
+        .Down => if i + 1 < n && !s.tree.selected.is_empty() { i += 1 }
+        .Home => i = 0
+        .End => i = n - 1
+        .Right => if entry.dir {
+            if !entry.open { s.tree.toggle(entry.path) } else if i + 1 < n { i += 1 }
+        }
+        .Left => {
+            if entry.dir && entry.open { s.tree.toggle(entry.path) }
+            else if entry.depth > 0 {
+                while i > 0 {
+                    i -= 1
+                    if s.tree.rows[i].depth < entry.depth { break }
+                }
+            }
+        }
+        .Enter | .Space => {
+            if s.tree.has_many() { s.open_selection(); return true }
+            if entry.dir { s.tree.toggle(entry.path) }
+            else { s.remember(); let _ = s.open_file(entry.path) }
+            return true
+        }
+        _ => return false
+    }
+    if i < s.tree.rows.len() {
+        let path = s.tree.rows[i].path.clone()
+        if range {
+            s.tree.choose(i, true, false)
+            let capacity = std.num.max(1u64, (std.f32.max(1.0, s.dimensions().sidebar.h - 108.0) / ROW).to_u64())
+            if i < s.tree.top { s.tree.top = i }
+            if i >= s.tree.top + capacity { s.tree.top = i + 1 - capacity }
+        } else { s.tree.reveal(path) }
+    }
+    true
+}
+
+fn Workbench.on_text(mut s: Workbench, text: str) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if s.has_picker() && s.color.keyboard && text == " " { return }
+    s.dismiss_color()
+    s.mark = ""
+    if s.mode == .Notifications || s.mode == .QuickFix || s.mode == .Switcher || s.mode == .References || s.mode == .SearchResults { return }
+    if s.in_terminal() { s.console.sessions[s.console.current].type_text(text, false); return }
+    if s.mode == .Change || s.mode == .Marker { s.cancel() }
+    if s.in_preferences() && s.mode == .Normal && !s.focus_tree && !s.chord { s.focus_preferences(true) }
+    if s.mode == .CommitInput { let _ = s.repo.message.insert(editor.normalized(text), true); return }
+    if s.mode == .Keybindings && s.keymap.menu { return }
+    if s.mode == .Keybindings && s.keymap.table_chord { s.keymap.table_chord = false; return }
+    if s.mode == .Keybindings && s.keymap.condition {
+        if s.keymap.condition_text.buffer.len() <= 2048 { let _ = s.keymap.condition_text.insert(single_line(text), true) }
+        s.status = ""
+        return
+    }
+    if s.mode == .Keybindings && s.keymap.capturing { s.capture_stroke(key_token(text)); return }
+    if s.mode == .Keybindings && s.keymap.recording { s.record_stroke(key_token(text)); return }
+    if s.chord { s.second_key(key_token(text)); return }
+    if s.options_row.is_some() || s.mode == .ProblemList || text.is_empty() || is_dialog(s.mode) || s.mode is .Menu(_) { return }
+    if s.mode != .Normal {
+        if s.input == 1 { let _ = s.replacement.insert(single_line(text), true) }
+        else { let _ = s.prompt.insert(single_line(text), true) }
+        s.prompt_changed()
+        return
+    }
+    if s.focus_tree || !s.has_file() { return }
+    if s.tabs[s.active].markdown.is_some() || s.tabs[s.active].picture.is_some() { return }
+    if s.editing_comparison() { s.live_input(text); return }
+    if s.tabs[s.active].readonly { s.notice("This editor is read-only."); return }
+    if s.inline_type(text) { return }
+    let cfg = s.active_options()
+    let _ = s.tabs[s.active].model.type_text(text, cfg.auto_close)
+    s.changed()
+    if cfg.editor.suggest && text.len() == 1 && editor.word_byte(text.byte(0)) { s.suggest(false) }
+    if cfg.editor.suggest && text == "." { s.suggest(false); let _ = s.request_language(.Suggest) }
+    if text == "(" || text == "," { let _ = s.request_language(.Signature) }
+    else { s.queue_inline() }
+}
+
+fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if s.documentation.keyboard && (key == .PageDown || key == .PageUp) && s.showing_documentation() {
+        let amount = s.documentation_box(s.dimensions()).h - 34.0
+        s.scroll_documentation(if key == .PageDown { amount } else { -amount })
+        return
+    }
+    if s.word_refs.active && key == .Escape { s.word_refs = WordReferences {}; return }
+    if s.mode == .WorkspaceTrust { s.trust_key(key); return }
+    if s.color_key(key, mods) { return }
+    let i = s.active
+    if s.mode == .Switcher {
+        if key == .Escape { s.cancel() }
+        else if key == .Enter { let n = s.selected; s.accept(n) }
+        else if key == .Tab { s.step_choice(!mods.shift) }
+        else if key == .Up || key == .Down { s.step_choice(key == .Down) }
+        else if key == .PageUp || key == .PageDown { s.step_choice(key == .PageDown, true) }
+        return
+    }
+    if s.mode == .Keybindings && s.binding_key(key, mods) { return }
+    if s.reference_key(key, mods) { return }
+    if !s.keymap.capturing && s.query_key(key, mods) { return }
+    if s.result_key(key, mods) { return }
+    if s.mode == .SearchResults {
+        if shortcut(key, mods) == .None { return }
+        s.cancel()
+    }
+    if s.mode == .QuickFix { s.fix_key(key); return }
+    if s.mode == .Notifications { s.notification_key(key, mods); return }
+    if s.in_terminal() {
+        if s.chord { s.second_key(pressed_key(key, mods)); return }
+        if s.first_key(key, mods) { return }
+        let cmd = shortcut(key, mods)
+        if cmd == .Find { s.find_terminal() }
+        else if cmd == .Split { s.split_terminal() }
+        else if mods.cmd && (key == .PageUp || key == .PageDown) { s.cycle_terminal(key == .PageDown) }
+        else if cmd == .Terminal || cmd == .NewTerminal || cmd == .TogglePanel || cmd == .Commands || cmd == .QuickOpen || cmd == .FocusEditor {
+            s.command(cmd)
+        } else { s.terminal_key(key, mods) }
+        return
+    }
+    if s.options_row.is_some() { s.value_key(key); return }
+    if s.mode == .Keybindings && s.keymap.recording { s.record_key(key, mods); return }
+    if s.mode == .Keybindings && s.keymap.capturing {
+        if key == .Escape { s.command(.CaptureKeys) }
+        else { s.capture_stroke(pressed_key(key, mods)) }
+        return
+    }
+    if s.inspector != 0 && key == .Escape && s.mode == .Normal { s.inspector = 0; return }
+    if key == .Escape { s.ls.current = .None; s.ls.pending = .None }
+    if s.inline_key(key, mods) { return }
+    if s.mode == .Normal && s.suggest_key(key, mods) { return }
+    if s.mode == .Settings && s.input == 1 && (key == .Enter || key == .Escape || key == .Tab) {
+        if key == .Escape { s.input = 0 } else { s.finish_font() }
+        return
+    }
+    if key == .Escape {
+        if s.drag == .TextMove { s.reset_text_drag() }
+        else if s.drag is .Tab(_) || s.drag is .Node(_) { s.drag = .None; s.tree_drag = TreeDrag {} }
+        else if s.chord || s.mode != .Normal { s.cancel() }
+        else if !s.cut.items.is_empty() { s.cut = CutItem {} }
+        else if s.focus_tree { s.focus_tree = false }
+        else if s.has_file() && (s.tabs[i].model.has_snippet() || s.tabs[i].model.selections.len() > 1 || !s.tabs[i].model.primary().empty()) {
+            let at = s.tabs[i].model.caret()
+            s.tabs[i].model.end_snippet()
+            s.tabs[i].model.select(editor.Selection.at(at))
+        } else if s.zen { s.zen = false }
+        else { s.message = "" }
+        return
+    }
+    if is_dialog(s.mode) {
+        if s.in_refactor() { s.refactor_key(key); return }
+        if s.mode == .ConfirmUndo { s.undo_key(key, mods); return }
+        if (s.mode == .ConfirmDebug || s.mode == .ConfirmRun) && (key == .Down || key == .Up) { s.scroll_confirm(key == .Down) }
+        if s.mode == .Review && !s.review.is_empty() {
+            if s.review_compact && (key == .Tab || key == .Space || key == .Up || key == .Down) {
+                s.review_compact = false
+                return
+            }
+            if key == .Down || key == .Up {
+                s.review_cursor = shift_index(s.review_cursor, if key == .Down { 1.0 } else { -1.0 }, s.review.len() - 1)
+                let rows = review_rows(s.height)
+                if s.review_cursor < s.review_top { s.review_top = s.review_cursor }
+                if s.review_cursor >= s.review_top + rows { s.review_top = s.review_cursor + 1 - rows }
+            }
+            if key == .Space { let index = s.review_cursor; s.confirm(.ToggleReview(index)) }
+        }
+        if s.mode == .ConfirmCommit && (key == .Down || key == .Up) {
+            let count = s.repo.staged()
+            s.review_top = shift_index(s.review_top, if key == .Down { 1.0 } else { -1.0 }, count - std.num.min(count, review_rows(s.height)))
+        }
+        if key == .Enter {
+            s.confirm(if s.mode == .ConfirmMerge { .MergeSave(true) } else if s.mode == .ConfirmVersion && !s.versions.deleting { .ConfirmHistory } else if s.mode == .ConfirmExtension { .ConfirmVsix } else if s.mode == .ConfirmBranch { .Checkout } else if s.mode == .ConfirmMove { .MoveFiles } else if s.mode == .ConfirmCommit { .CommitStaged } else if s.mode == .ConfirmDebug { .DebugLaunch } else if s.mode == .Review { .ApplyReview } else if s.mode == .Unsaved { .Save } else if s.mode == .ConfirmRun { .StartProgram } else { .Cancel })
+        }
+        return
+    }
+    if s.chord { s.second_key(pressed_key(key, mods)); return }
+    if s.first_key(key, mods) { return }
+    if key is .Char { ch } && mods.cmd && !mods.shift && !mods.opt && std.text.lower(glyph(ch)) == "k" {
+        s.chord = true
+        s.keymap.prefix = "ctrl+k"
+        s.status = "(Ctrl+K) was pressed. Waiting for second key of chord..."
+        return
+    }
+    let action = if s.debug.paused && key == (ui.KeyIn.F { n: 11 }) && !mods.shift { Action.StepIn } else { shortcut(key, mods) }
+    if s.docked && (action == .NextTab || action == .PrevTab || action == .RecentEditor || action == .ReverseRecent ||
+        action == .FirstGroup || action == .SecondGroup || action == .ToggleSide || action == .Split ||
+        action == .SearchFiles || action == .Terminal || action == .Settings || action == .Keybindings) {
+        s.cancel()
+        s.command(action)
+        return
+    }
+    if s.in_preferences() && s.mode == .Normal && !s.focus_tree && (key == .Enter || key == .Up ||
+        key == .Down || key == .PageDown || key == .PageUp || action == .Find) {
+        s.focus_preferences(true)
+        if action == .Find { s.prompt.select_all(); return }
+    }
+    if s.mode == .References {
+        if s.peek_key(key, mods) { return }
+        if action == .Commands || action == .QuickOpen || action == .GoLine { s.cancel(); s.command(action) }
+        return
+    }
+    if s.mode == .Marker {
+        if marker_key(action) { s.command(action); return }
+        s.cancel()
+    }
+    if s.mode == .Change {
+        if action == .PeekNext || action == .PeekPrevious || action == .GoNextChange || action == .GoPreviousChange { s.command(action); return }
+        if key == .Down || key == .Up { s.scroll_hunk(key == .Down); return }
+        if key == .Enter { s.open_index_diff(); return }
+        s.cancel()
+    }
+    if s.document_key(key, mods, action) { return }
+    if s.mode == .TerminalFind {
+        if key == .Enter || key == (ui.KeyIn.F { n: 3 }) { s.terminal_match(!mods.shift) }
+        else { s.field_key(key, mods) }
+        return
+    }
+    if problem_focus(s.mode) { s.problem_key(key, mods, action); return }
+    if s.mode == .CommitInput {
+        if key == .Enter && mods.cmd { s.command(.PrepareCommit) }
+        else if action == .Commands || action == .QuickOpen || action == .FocusEditor { s.cancel(); s.command(action) }
+        else { s.field_key(key, mods) }
+        return
+    }
+    if debug_focus(s.mode) && action == .Find { s.command(.DebugFind); return }
+    if s.mode == .DebugFilter || s.mode == .DebugFind {
+        if key == .Enter || key == (ui.KeyIn.F { n: 3 }) {
+            if s.mode == .DebugFilter { s.cancel() }
+            else { s.debug.seek_console(mods.shift, s.panel_h) }
+        } else if key is .F { .. } { s.cancel(); s.command(action) }
+        else { s.field_key(key, mods) }
+        return
+    }
+    if s.mode == .DebugInput {
+        if key == .Enter {
+            let expression = s.prompt.buffer.text()
+            if !expression.is_empty() { s.debug.evaluate(expression); s.prompt = editor.Model.new("") }
+        } else if key == .Up || key == .Down {
+            let n = s.debug.history.len()
+            let next = shift_index(s.debug.history_at, if key == .Up { -1.0 } else { 1.0 }, n)
+            s.debug.history_at = next
+            s.prompt = editor.Model.new(if next < n { s.debug.history[next].clone() } else { "" })
+            s.prompt.navigate(.Bottom, false)
+        } else if key is .F { .. } { s.cancel(); s.command(action) }
+        else { s.field_key(key, mods) }
+        return
+    }
+    if s.mode != .Normal {
+        if s.mode is .Menu(menu) {
+            if key == .Down && !s.menu_hot { s.menu_hot = true; return }
+            if key == .Up || key == .Down || key == .Tab { s.menu_hot = true }
+            if key == .Right && s.selected < s.choices.len() && s.choices[s.selected].action is .Menu(index) {
+                s.pick(.Menu(index))
+                return
+            }
+            if menu >= 9 && key == .Left { s.cancel(); return }
+        }
+        if s.mode == .Breadcrumbs && s.prompt.buffer.len() == 0 {
+            if key == .Left {
+                let folder = s.pending.clone()
+                if !s.tree.is_root(folder) && parent(folder) != folder { s.crumb_menu(parent(folder), folder) }
+                return
+            }
+            if key == .Right && s.selected < s.choices.len() && s.choices[s.selected].action == .Folder {
+                let index = s.selected
+                s.accept(index)
+                return
+            }
+        }
+        let find = is_find(s.mode)
+        let search = s.mode == .WorkspaceSearch
+        if key == .Tab && (search || s.mode == .SearchFilter) { s.search_tab(mods.shift); return }
+        if key == .Enter {
+            if s.mode == .RenameSymbol && mods.cmd { s.rename_in_file(true); return }
+            if s.mode == .OpenRecent && mods.cmd { let i = s.selected; s.recent_window(i); return }
+            if (s.mode == .QuickOpen || s.mode == .AllSymbols || s.mode == .Symbols || s.mode == .Breadcrumbs) && mods.cmd { let selected = s.selected; s.command(.OpenAside(selected)); return }
+            if search && s.work.replace && (s.input == 1 || (mods.cmd && mods.opt)) {
+                s.preview_replace()
+            } else if find {
+                if s.input == 1 { s.replace_matches(mods.cmd || mods.opt) }
+                else { s.find_step(!mods.shift) }
+            } else { let selected = s.selected; s.accept(selected) }
+            return
+        }
+        if find || search {
+            if mods.opt && key is .Char { ch } {
+                let cmd: Action = match std.text.lower(glyph(ch)) {
+                    "c" => .MatchCase, "w" => .WholeWord, "r" => .Regexp, "p" => .PreserveCase, "l" => .InSelection, _ => .None
+                }
+                if cmd != .None { s.command(cmd); return }
+            }
+            if action == .Find || action == .Replace || action == .Next || action == .Previous || action == .SearchFiles {
+                s.command(action)
+                return
+            }
+            if key == .Tab && s.mode == .Replace { s.input = 1 - s.input; return }
+        }
+        if !find && (key == .Down || key == .Up || key == .PageDown || key == .PageUp || key == .Tab) {
+            let down = key == .Down || key == .PageDown || (key == .Tab && !mods.shift)
+            s.step_choice(down, key == .PageDown || key == .PageUp)
+            return
+        }
+        if s.mode is .Menu(n) {
+            if key == .Left || key == .Right {
+                let next = if key == .Left { (n + 7) % 8 } else { (n + 1) % 8 }
+                s.pick(.Menu(next))
+            } else if action != .None { s.cancel(); s.command(action) }
+            return
+        }
+        if key == .Backspace && s.prompt.buffer.len() == 0 && (s.mode == .Commands || s.mode == .Symbols || s.mode == .AllSymbols || s.mode == .GoLine) {
+            s.pick(.QuickOpen)
+            return
+        }
+        if action == .Commands || action == .QuickOpen || action == .Save || action == .Close {
+            s.cancel()
+            s.command(action)
+            return
+        }
+        s.field_key(key, mods)
+        return
+    }
+    if s.focus_tree && !mods.cmd && !mods.opt && s.tree_key(key, mods.shift) { return }
+    if s.focus_tree && mods.cmd && key == .Enter { s.command(.OpenSide); return }
+    if s.focus_tree && key == .Delete { s.command(.Trash); return }
+    if s.focus_tree && action == .RenameSymbol { s.command(.Rename); return }
+    if !s.focus_tree && s.extension_key(key, mods) { return }
+    if !s.focus_tree && s.picture_key(key, action) { return }
+    if !s.focus_tree && s.live_key(key, mods, action) { return }
+    if !s.focus_tree && !mods.cmd && !mods.opt && s.diff_key(key, mods) { return }
+    if action != .None { s.command(action); return }
+    if s.focus_tree || !s.has_file() { return }
+    let l = s.dimensions()
+    if s.tabs[i].markdown.is_some() { s.markdown_key(key, mods); return }
+    if s.tabs[i].picture.is_some() || s.tabs[i].extension.is_some() { return }
+    if s.tabs[i].readonly && (key == .Space || key == .Enter || key == .Backspace || key == .Delete || key == .Tab) { return }
+    if s.active_options().editor.column_select && mods.shift && !mods.cmd && !mods.opt && s.column_key(key, l.rows) { return }
+    if (s.wrapped(s.tabs[i]) || !s.tabs[i].model.folds.is_empty() || s.tabs[i].decorated(l)) && s.move_display(key, mods.shift) { return }
+    if model_key(mut s.tabs[i].model, key, mods, l.rows, false) { s.changed() } else { s.reveal() }
+}
+
+fn shift_index(current: u64, change: f32, limit: u64) -> u64 {
+    if change < 0.0 { current - std.num.min(current, (-change).to_u64()) }
+    else { std.num.min(limit, current + change.to_u64()) }
+}
+
+fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods) {
+    let l = s.dimensions()
+    if s.picture_wheel(x, y, dx, dy, mods) { return }
+    if s.mode == .QuickFix { s.step_fix(if dy < 0.0 { -1.0 } else { 1.0 }); return }
+    if s.mode == .Notifications {
+        let i = s.notifications.selected
+        s.select_notification(if dy > 0.0 { i + 1 } else { i.saturating_sub(1) })
+        return
+    }
+    if s.mode == .Marker {
+        if s.marker_visible() && inside(s.location_zone(l).box, x, y) { s.scroll_marker(l, dx, dy); return }
+        s.cancel()
+    }
+    if s.mode == .References { s.scroll_locations(l, x, dx, dy); return }
+    if s.mode == .Change {
+        if dx != 0.0 { s.hunk.left = shift_index(s.hunk.left, dx / l.cell, 16384) }
+        if dy != 0.0 { s.scroll_hunk(dy > 0.0) }
+        return
+    }
+    if s.mode == .ConfirmRun || s.mode == .ConfirmDebug { s.scroll_confirm(dy > 0.0); return }
+    if s.in_refactor() { s.refactor_scroll(l, x, y, dx, dy); return }
+    if s.mode == .Review || s.mode == .ConfirmCommit {
+        if s.mode == .Review { s.review_compact = false }
+        let count = if s.mode == .ConfirmCommit { s.repo.staged() } else { s.review.len() }
+        s.review_top = shift_index(s.review_top, if dy < 0.0 { -1.0 } else { 1.0 }, count - std.num.min(count, review_rows(s.height)))
+        return
+    }
+    if !s.assist.items.is_empty() && inside(s.suggest_box(l), x, y) {
+        let n = s.assist.items.len()
+        s.assist.first = shift_index(s.assist.first, dy / 19.0, n.saturating_sub(12))
+        s.assist.selected = std.num.clamp(s.assist.selected, s.assist.first, std.num.min(n - 1, s.assist.first + 11))
+        return
+    }
+    if s.assist.visible() { s.assist = Assist {} }
+    if mods.cmd {
+        s.font = std.f32.clamp(s.font + if dy < 0.0 { 1.0f32 } else { -1.0f32 }, 8.0, 40.0)
+        s.preferences_changed(.FontUp)
+        s.reveal()
+        return
+    }
+    if s.in_preferences() && inside(l.area, x, y) && s.mode == .Normal && y >= l.area.y + TABS { s.focus_preferences(false) }
+    if (s.mode == .Settings || s.mode == .Keybindings) && (!s.docked || (inside(l.area, x, y) && y >= l.area.y + TABS)) {
+        if s.options_row.is_some() { s.roll_value(dy >= 0.0); return }
+        if s.keymap.recording || s.keymap.condition || s.keymap.menu { return }
+        let n = s.choices.len()
+        s.first = shift_index(s.first, if dy < 0.0 { -1.0 } else { 1.0 }, n - std.num.min(n, s.max_choices()))
+        s.selected = s.first
+        return
+    }
+    if !problem_focus(s.mode) && s.mode != .Normal && !debug_focus(s.mode) && s.mode != .CommitInput && s.mode != .ExtensionFilter && !is_find(s.mode) && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .SearchResults && s.mode != .SearchDocument && s.mode != .TerminalFind {
+        if !s.choices.is_empty() { s.step_choice(dy > 0.0) }
+        return
+    }
+    s.wheel += dy / l.line_h
+    let amount = std.f32.round(s.wheel)
+    s.wheel -= amount
+    if inside(l.auxiliary, x, y) { s.scroll_auxiliary(l, amount); return }
+    if inside(l.panel, x, y) && s.panel == .DebugConsole {
+        let n = s.debug.visible_output()
+        s.debug.console_top = shift_index(s.debug.console_top, -amount, n - std.num.min(n, 1u64))
+        return
+    }
+    if inside(l.panel, x, y) && s.panel == .Problems {
+        let n = s.problem_rows().len()
+        s.problem_top = shift_index(s.problem_top, amount, n - std.num.min(n, problem_page(l, s.problems.table)))
+        return
+    }
+    if inside(l.panel, x, y) && s.panel == .Output {
+        let n = s.output.len()
+        let rows = (std.f32.max(1.0, l.panel.h - 44.0) / 19.0).to_u64()
+        s.output_offset = shift_index(s.output_offset, -amount, n - std.num.min(n, rows))
+        return
+    }
+    if inside(l.panel, x, y) && s.panel == .Terminal && s.console.active() {
+        let delta = if amount > 0.0 { -amount.to_i64() } else { (-amount).to_i64() }
+        let index = s.console.at(l.panel, x)
+        s.console.sessions[index].term.scroll(.Delta(delta))
+        return
+    }
+    if inside(l.sidebar, x, y) && s.side_visible {
+        let visible = std.num.max(1u64, (std.f32.max(1.0, l.sidebar.h - 120.0) / ROW).to_u64())
+        if s.side == .Search {
+            let n = s.work.rows.len()
+            s.work.top = shift_index(s.work.top, amount, n.saturating_sub(s.work.capacity(l.sidebar.h)))
+        } else if s.side == .References {
+            let total = s.refs.list.rows.len()
+            let capacity = reference_capacity(l.sidebar)
+            s.refs.list.top = shift_index(s.refs.list.top, amount, total.saturating_sub(capacity))
+        } else if s.side == .Source {
+            s.repo.scroll_source(l.sidebar, y, amount)
+        } else if s.side == .Run {
+            s.debug_scroll(l.sidebar, y, amount)
+        } else if s.side == .Extensions {
+            let n = s.addons.matches.len()
+            s.language_top = shift_index(s.language_top, amount, n - std.num.min(n, std.num.max(1u64, visible * 22 / 70)))
+            if s.mode == .ExtensionFilter { s.first = s.language_top; s.selected = s.first }
+        } else if s.timeline && !s.aux.showing(.Timeline) && y > l.sidebar.y + l.sidebar.h - s.section_height(l.sidebar, false) {
+            let n = s.versions.rows.len()
+            s.history_top = shift_index(s.history_top, amount, n.saturating_sub((s.section_height(l.sidebar, false) / ROW).to_u64()))
+        } else if s.outline && !s.aux.showing(.Outline) && y > s.explorer_bottom(l) + 27.0 {
+            let n = s.outline_rows().len()
+            s.symbol_top = shift_index(s.symbol_top, amount, n.saturating_sub((s.section_height(l.sidebar, true) / ROW).to_u64()))
+        } else {
+            let n = s.tree.rows.len()
+            s.tree.top = shift_index(s.tree.top, amount, n - std.num.min(n, visible))
+        }
+        return
+    }
+    if s.has_file() && inside(l.area, x, y) && y < l.area.y + TABS && (dy != 0.0 || dx != 0.0) {
+        s.scroll_tabs(l, if dx != 0.0 { dx > 0.0 } else { dy > 0.0 })
+        return
+    }
+    let other = inside(l.other, x, y)
+    if other && y < l.other.y + TABS && (dy != 0.0 || dx != 0.0) {
+        s.scroll_tabs(l, if dx != 0.0 { dx > 0.0 } else { dy > 0.0 }, true)
+        return
+    }
+    if !s.has_file() || (!other && !inside(l.area, x, y)) { return }
+    let index = if other { s.split ?? return } else { s.active }
+    if index < s.tabs.len() && s.tabs[index].extension.is_some() {
+        s.scroll_extension(index, amount, if other { l.other } else { l.area })
+        return
+    }
+    if index < s.tabs.len() && s.tabs[index].markdown.is_some() { s.scroll_markdown(index, dy); return }
+    if !other && s.in_merge() && y < l.content.y && y >= l.area.y + TABS + CRUMBS {
+        s.scroll_merge(if mods.shift { 0.0 } else { amount }, if mods.shift { dy } else { dx }, l)
+        return
+    }
+    if !other && s.in_diff() {
+        let horiz = if mods.shift { dy } else { dx }
+        s.diff_scroll(if mods.shift { 0.0f32 } else { amount }, std.f32.round(horiz / l.cell))
+        return
+    }
+    if !mods.shift { s.scroll_editor(amount, other) }
+    if dx != 0.0 || mods.shift { s.scroll_sideways(if dx != 0.0 { dx } else { dy }, other) }
+}
+
+fn Workbench.drag_to(mut s: Workbench, x: f32, y: f32) {
+    if s.drag is .ColorControl(n) { s.color_drag(n, x, y); return }
+    let l = s.dimensions()
+    if s.mode == .References && (s.drag == .PeekHeight || s.drag == .PeekDivider) {
+        let r = s.peek_area(l)
+        if s.drag == .PeekHeight {
+            let arrow = std.f32.round(l.line_h / 3.0)
+            s.peek_lines = std.f32.clamp(std.f32.round((y - r.y + arrow * 2.0 - 2.0) / l.line_h) - 2.0, 3.0, std.f32.max(3.0, l.rows.to_f32())).to_u64()
+            s.place_peek()
+        }
+        else { s.peek_ratio = std.f32.clamp((r.x + r.w - x) / r.w, 0.18, 0.65) }
+        s.ensure_peek_row(l)
+        return
+    }
+    if s.drag is .Node(_) {
+        let dx = x - s.anchor_x
+        let dy = y - s.anchor_y
+        if dx * dx + dy * dy >= 25.0 { s.tree_drag.moved = true }
+        return
+    }
+    if s.drag == .TextMove { s.point_text_drag(x, y); return }
+    if s.drag is .ImagePan(_) {
+        let dx = s.anchor_x - x
+        let dy = s.anchor_y - y
+        if s.drag_start != 0 || dx * dx + dy * dy >= 9.0 {
+            s.picture_move(false, .None, dx, dy)
+            s.anchor_x = x
+            s.anchor_y = y
+            s.drag_start = 1
+        }
+        return
+    }
+    if s.drag is .MdScroll(i) { s.drag_markdown(i, x, y, false); return }
+    if s.drag == .HunkScroll { s.move_hunk_thumb(x, y, false); return }
+    if s.drag is .DiffText(right) { s.diff_pointer(right, x, y, 0, true); return }
+    if s.drag == .MergeResize { s.resize_merge(l, y); return }
+    if s.drag == .DiffScroll { s.drag_diff(y); return }
+    if s.drag == .TerminalBody { s.terminal_point(x, y, 0); return }
+    if s.drag == .GraphResize {
+        s.repo.view.split = std.f32.clamp((y - l.sidebar.y) / l.sidebar.h, 0.1, 0.94)
+        return
+    }
+    if s.drag == .ResizeGroup { s.ratio = std.f32.clamp((x - l.full.x - 1.0) / (l.full.w - 2.0), 0.1, 0.9); return }
+    if s.drag == .ResizeAuxiliary {
+        s.aux.maximized = false
+        s.aux.width = std.f32.clamp(l.w - GAP - x, 144.0, std.f32.max(144.0, l.w - l.full.x - 213.0))
+        return
+    }
+    if s.drag == .Resize { s.side_w = std.f32.clamp(x - ACTIVITY - GAP, 148.0, l.w - 290.0); return }
+    if s.drag is .ResizeSection(outline) {
+        s.resize_section(l, outline, y)
+        return
+    }
+    if s.drag == .MoveDebug { s.debug.bar_x = std.f32.max(0.0, x - 12.0); s.debug.bar_y = y - 15.0; return }
+    if s.drag == .ResizePanel { s.saved_panel_h = 0.0; s.panel_h = std.f32.clamp(l.h - STATUS - y, 95.0, l.h - 260.0); return }
+    if !s.has_file() { return }
+    let i = s.active
+    let count = s.tabs[i].model.buffer.lines()
+    if s.drag == .Edit || s.drag == .Gutter || s.drag == .ColumnDrag {
+        if y < l.content.y && s.tabs[i].top > 1 { s.tabs[i].top -= 1 }
+        if y > l.content.y + l.content.h && s.tabs[i].top < count { s.tabs[i].top += 1 }
+        let at = s.hit_editor(x, y)
+        if s.drag == .ColumnDrag {
+            let from = s.tabs[i].model.buffer.line_at(s.drag_start)
+            let to = s.tabs[i].model.buffer.line_at(at)
+            let a = s.tabs[i].model.visual(s.drag_start)
+            let b = s.tabs[i].model.visual(at)
+            let _ = s.tabs[i].model.column_select(from, a, to, b)
+        } else if s.drag == .Edit {
+            s.tabs[i].model.select(editor.Selection { anchor: s.drag_start, caret: at })
+        } else {
+            let from = s.tabs[i].model.buffer.line_at(s.drag_start)
+            let to = s.tabs[i].model.buffer.line_at(at)
+            let anchor = s.tabs[i].model.buffer.start(if from <= to { from } else { from + 1 })
+            let caret = s.tabs[i].model.buffer.start(if from <= to { to + 1 } else { to })
+            s.tabs[i].model.select(editor.Selection { anchor, caret })
+        }
+    }
+    if s.drag == .Scroll || s.drag == .Horizontal {
+        let bar = s.scrollbar_for(s.drag == .Horizontal)
+        let next = bar.value(x, y, s.grip)
+        if s.drag == .Scroll {
+            let at = s.projections[0].location(next + 1)
+            s.tabs[i].top = std.num.min(count, at.top)
+            s.tabs[i].sub = at.sub
+        } else { s.tabs[i].left = next }
+    }
+    if s.drag == .Minimap {
+        let fraction = std.f32.clamp((y - l.content.y) / std.f32.max(1.0, l.content.h), 0.0, 1.0)
+        let total = s.projections[0].total(count)
+        let row = if total.to_f32() * 2.0 < l.content.h {
+            std.num.min(total, std.f32.max(0.0, (y - l.content.y) / 2.0).to_u64())
+        } else { (fraction * total.to_f32()).to_u64() }
+        let at = s.projections[0].location(std.num.min(total, row - std.num.min(l.rows / 2, row) + 1))
+        s.tabs[i].sub = at.sub
+        s.tabs[i].top = std.num.min(count, at.top)
+    }
+}
+
+fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u32,
+    mods: ui.Mods, button: ui.Button) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    s.reset_text_drag()
+    s.mouse_x = x
+    s.mouse_y = y
+    if action is .Fold(line) && button == .Left && mods.shift && !is_dialog(s.mode) {
+        s.fold_command(.ToggleRecursive, line)
+        return
+    }
+    if action is .Inlay(n) && !is_dialog(s.mode) {
+        if clicks == 2 && button == .Left { s.accept_inlay(n) }
+        return
+    }
+    if action == .InlineGhost { s.ghost.toolbar = true; return }
+    if action == .InlinePrev || action == .InlineNext || action == .InlineAccept || action == .InlineWord {
+        s.inline_action(action)
+        return
+    }
+    if s.inline_visible() && (action == .Edit || action == .Gutter) {
+        let zone = s.inline_region(s.dimensions())
+        s.clear_inline()
+        if zone.h > 0.0 && y >= zone.y {
+            if y >= zone.y + zone.h { s.pointer(action, x, y - zone.h, clicks, mods, button) }
+            return
+        }
+    }
+    s.clear_inline()
+    if action is .ColorControl(n) { s.color_click(n, x, y); return }
+    if action is .Swatch(n) { s.open_color(.Some(n)); return }
+    s.dismiss_color()
+    if !(action is .ReferenceRow(_)) { s.refs.focus = false }
+    if s.in_preferences() && !s.keymap.recording && s.options_row.is_none() {
+        let r = s.dimensions().area
+        let within = inside(r, x, y) && y >= r.y + TABS
+        if within && (s.mode == .Normal || s.mode == .WorkspaceSearch || s.mode == .SearchFilter || s.mode == .SearchResults || s.mode == .ExtensionFilter) {
+            s.focus_preferences(false)
+        } else if !within && s.docked {
+            if s.mode == .Settings && s.input == 1 { s.finish_font() }
+            s.cancel()
+        }
+    }
+    if s.mode == .Marker {
+        if action == .ProblemBody { return }
+        if marker_key(action) || action is .RelatedProblem(_, _, _) || action == .Dismiss { s.command(action); return }
+        let zone = s.location_zone(s.dimensions())
+        s.cancel()
+        if action == .Edit {
+            let below = if y >= zone.box.y + zone.box.h { zone.space } else { 0.0f32 }
+            s.pointer(action, x, y - below + zone.shift, clicks, mods, button)
+            return
+        }
+    }
+    if s.mode == .Change {
+        if action == .HunkScroll { s.move_hunk_thumb(x, y, true); return }
+        if action is .HunkLine(n) {
+            if clicks >= 2 && s.has_file() { s.cancel(); s.tabs[s.active].model.goto(editor.Position { line: n }); s.reveal() }
+            return
+        }
+        if action == .Separator { return }
+        if action == .Edit {
+            let zone = s.hunk_area(s.dimensions())
+            if y >= zone.y + zone.h { s.cancel(); s.pointer(action, x, y - zone.h - 12.0, clicks, mods, button); return }
+        }
+    }
+    if s.mode == .References { s.peek_pointer(action, clicks, mods); return }
+    if s.mode == .Switcher && action is .CloseTab(_) { s.cancel() }
+    if action is .OtherTab(index) && !is_dialog(s.mode) {
+        if button == .Middle { s.close_passive(index); return }
+        s.other_group()
+        s.pointer(.Tab(index), x, y, clicks, mods, button)
+        return
+    }
+    if !is_dialog(s.mode) && notification_command(action) {
+        if action is .FocusNotification(_) && s.mode != .Notifications { s.notification_action(.Notifications) }
+        else { s.notification_action(action) }
+        return
+    }
+    if s.mode == .QuickFix {
+        if action is .ChooseFix(index) { s.choose_fix(index); return }
+        if action == .Separator { return }
+        s.cancel()
+        return
+    }
+    if s.mode == .Notifications && action != .Separator { s.cancel() }
+    if problem_focus(s.mode) && action != .Input(0) && action != .ResizePanel && action != .MaxPanel { s.cancel() }
+    if is_name(s.mode) && action != .Input(0) { s.cancel() }
+    if action is .AssistDetails(show) { s.assist.details = show; return }
+    if action is .Suggestion(index) { s.accept_suggestion(index); return }
+    s.assist = Assist {}
+    if is_dialog(s.mode) { if button == .Left { s.confirm(action) }; return }
+    if button == .Middle {
+        if action is .Tab(i) { s.close_editor(i) }
+        return
+    }
+    if s.mode == .Keybindings && s.binding_pointer(action, button, clicks, x, y) { return }
+    if s.mode == .Settings && s.input == 1 && action != .Input(1) { s.finish_font() }
+    if action == .Dismiss { s.cancel(); return }
+    if action is .ExtensionGear(_) { s.anchor_x = x; s.anchor_y = y + 11.0 }
+    if action is .Menu(index) && index >= 14 {
+        s.anchor_x = x
+        s.anchor_y = y + 11.0
+        if index == 17 { s.other_group() }
+    }
+    if action == .CommitMessage { s.focus_commit(x, y, clicks); return }
+    if s.mode == .CommitInput && action != .PrepareCommit { s.cancel() }
+    if debug_focus(s.mode) && action != .DebugRepl && action != .Input(0) && action != .DebugFindNext && action != .DebugFindPrevious && action != .Separator { s.cancel() }
+    if action == .TerminalBody {
+        s.cancel()
+        s.focus_tree = false
+        s.drag = .TerminalBody
+        s.terminal_point(x, y, clicks)
+        return
+    }
+    if s.mode == .TerminalFind {
+        if action != .Input(0) && action != .NextTerminalMatch && action != .PrevTerminalMatch && action != .Dismiss && action != .Separator { s.cancel() }
+    }
+    if action != .ResizePanel && s.mode != .TerminalFind { s.console.focus = false }
+    if button == .Right {
+        let pack: Option<u64> = match action { .Extension(n) => .Some(n), .ExtensionGear(n) => .Some(n), _ => .None }
+        if pack is .Some(n) {
+            s.anchor_x = x
+            s.anchor_y = y
+            s.command(.ExtensionGear(n))
+            return
+        }
+        let menu = 9u64
+        if action is .LocalEntry(index) {
+            if !s.entry_context(index) { return }
+            menu = 31
+        } else if action is .Node(index) && index < s.tree.rows.len() {
+            if !s.tree.is_chosen(s.tree.rows[index].path) { s.tree.choose(index, false, false) }
+            else { s.tree.selected = s.tree.rows[index].path.clone() }
+            menu = if s.tree.is_root(s.tree.selected) { 18u64 } else { 10u64 }
+        } else if action == .FocusRoot || action == .ToggleRoot {
+            s.tree.select_one("")
+            menu = 10
+        } else if action is .Tab(index) {
+            s.activate(index)
+            menu = 11
+        } else if action is .ImageBody(other) {
+            if other { s.other_group() }
+            menu = 23
+        } else if action == .Edit && s.has_file() {
+            let at = s.hit_editor(x, y)
+            let sel = s.tabs[s.active].model.primary()
+            if at < sel.lo() || at > sel.hi() { s.tabs[s.active].model.select(editor.Selection.at(at)) }
+        } else { return }
+        s.anchor_x = x
+        s.anchor_y = y
+        s.pick(.Menu(menu))
+        s.focus_tree = menu == 10 || menu == 18
+        return
+    }
+    if action is .DiffText(right) {
+        s.cancel()
+        if right && s.has_file() && s.tabs[s.active].comparison is .Some(d) && d.live && s.ensure_live().is_none() { return }
+        s.diff_pointer(right, x, y, clicks, mods.shift)
+        return
+    }
+    if action is .ImageBody(other) {
+        if other { s.other_group() }
+        s.focus_tree = false
+        s.drag = .ImagePan(mods.cmd)
+        s.drag_start = 0
+        s.anchor_x = x
+        s.anchor_y = y
+        return
+    }
+    if action is .MdBody(index) { s.markdown_point(index, y, clicks); return }
+    if action is .MdScroll(index) { s.drag_markdown(index, x, y, true); return }
+    if action == .OtherEdit || action == .OtherGutter || action == .OtherMap || action == .OtherScroll || action == .OtherHorizontal {
+        s.other_group()
+        let next: Action = match action {
+            .OtherEdit => .Edit, .OtherGutter => .Gutter, .OtherScroll => .Scroll, .OtherHorizontal => .Horizontal
+            _ => .Minimap
+        }
+        s.pointer(next, x, y, clicks, mods, button)
+        return
+    }
+    if action == .DiffScroll && s.in_diff() && s.tabs[s.active].comparison is .Some(d) {
+        let l = s.dimensions()
+        let left = inside(diff_track(l, true), x, y)
+        s.grip = d.scrollbar(l, left).grip(x, y)
+    }
+    if (action == .Scroll || action == .Minimap) && s.has_file() { let _ = s.refresh_rows() }
+    if (action == .Scroll || action == .Horizontal) && s.has_file() { s.grip = s.scrollbar_for(action == .Horizontal).grip(x, y) }
+    if action == .MergeResize || action == .MoveDebug || action is .ResizeSection(_) || action == .GraphResize || action == .DiffScroll || action == .ResizeGroup || action == .ResizeAuxiliary || action == .Resize || action == .ResizePanel || action == .Scroll || action == .Horizontal || action == .Minimap {
+        s.drag = action
+        s.drag_to(x, y)
+        return
+    }
+    if (action == .Edit || action == .Gutter) && s.has_file() {
+        let at = s.hit_editor(x, y)
+        s.cancel()
+        s.focus_tree = false
+        let i = s.active
+        if action == .Edit && (clicks == 2 || mods.cmd) && s.follow_search_link(at, mods.opt) { return }
+        s.tabs[i].model.end_snippet()
+        let anchor = if mods.shift { s.tabs[i].model.primary().anchor } else { at }
+        let multi = if s.active_options().editor.ctrl_cursors { mods.cmd } else { mods.opt }
+        let definition = if s.active_options().editor.ctrl_cursors { mods.opt } else { mods.cmd }
+        if action == .Edit && (multi && mods.shift || s.active_options().editor.column_select && !multi && !definition) {
+            s.drag_start = anchor
+            s.drag = .ColumnDrag
+            s.drag_to(x, y)
+            return
+        }
+        if action == .Edit && clicks == 1 && !multi && !mods.shift && s.start_text_drag(at, x, y, mods.cmd) { return }
+        if multi { let _ = s.tabs[i].model.toggle_cursor(at); return }
+        s.drag_start = anchor
+        if action == .Gutter { s.drag = .Gutter; s.drag_to(x, y); return }
+        s.tabs[i].model.select(editor.Selection { anchor, caret: at })
+        if definition { s.command(.GoDefinition) }
+        else if clicks == 2 { s.tabs[i].model.select_word() }
+        else if clicks >= 3 { s.tabs[i].model.select_line() }
+        else { s.drag = .Edit }
+        return
+    }
+    if action is .Node(index) && index < s.tree.rows.len() {
+        s.tree_click(index, x, y, clicks, mods)
+        return
+    }
+    if s.aux.visible && (action == .ToggleOutline || action == .ToggleTimeline || action is .Auxiliary(_)) {
+        s.anchor_x = x
+        s.anchor_y = y
+        s.mouse_x = x
+        s.mouse_y = y
+        s.drag = action
+        return
+    }
+    if action is .Tab(index) && index < s.tabs.len() {
+        let start = s.active
+        s.command(action)
+        if clicks >= 2 { s.tabs[index].preview = false }
+        else {
+            s.mouse_x = x
+            s.mouse_y = y
+            s.anchor_x = x
+            s.anchor_y = y
+            s.drag_start = start
+            s.drag = action
+        }
+        return
+    }
+    if action is .Command(index) {
+        if s.mode == .OpenRecent && mods.cmd { s.recent_window(index); return }
+        if s.mode == .Keybindings && clicks < 2 { s.keymap.row_focus = true; s.select_choice(index) } else { s.accept(index) }
+        return
+    }
+    if action is .DocumentSearch(n) {
+        let focused = s.mode == .SearchDocument && s.input == n
+        s.focus_document(n)
+        if focused { s.focus_field(n, x, clicks) }
+        return
+    }
+    if action is .Input(n) { if s.mode == .Keybindings { s.keymap.row_focus = false }; if s.mode == .Settings && n == 1 { s.replacement.select_all() } else { s.focus_field(n, x, clicks) }; return }
+    s.command(action)
+}
+
+fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if s.showing_documentation() {
+        if msg is .Wheel { x, y, dy, .. } && inside(s.documentation_box(s.dimensions()), x, y) {
+            s.scroll_documentation(dy)
+            return
+        }
+        if msg is .Down { action, button, .. } && action is .DocumentationZoom(increase) && button == .Left {
+            s.documentation.font = std.f32.clamp(s.documentation.font + if increase { 1.0f32 } else { -1.0f32 }, 11.0, 22.0)
+            s.documentation.measured = 0.0
+            return
+        }
+        if msg is .Down { action, button, .. } && (action == .DocumentationBody || action == .CopyDocumentation) {
+            if action == .CopyDocumentation && button == .Left {
+                let text = s.documentation.plain.clone()
+                let _ = s.clip_write(text, false)
+            }
+            return
+        }
+    }
+    if msg is .Down { .. } || msg is .Key { .. } || msg is .Text(_) || msg is .Wheel { .. } || msg is .Compose(_) {
+        s.tooltip = ""
+        s.issue_hover = IssueHover {}
+        s.hover_due = 0
+        s.cursor_hidden = false
+        s.blink_after = s.now_ns + 530000000
+        if s.ls.current == .Inspect { s.ls.current = .None }
+    }
+    match move msg {
+        .ReleaseCtrl => if s.mode == .Switcher { let n = s.selected; s.accept(n) }
+        .HistoryTimeout => if s.history.due != 0 && s.now_ns >= s.history.due {
+            if s.history.target == .Shortcuts { s.profile_dirty = true }
+            s.history.flush()
+        }
+        .InlineTimeout => s.poll_inline()
+        .HoverTimeout => s.show_tip()
+        .Blink => if s.active_options().editor.blink && s.now_ns >= s.blink_after && s.drag == .None { s.cursor_hidden = !s.cursor_hidden }
+        .RequestClose => {
+            // The offscreen runner sends this after its final frame. It has
+            // no interactive prompt to resolve a pending preview or dialog.
+            if s.render { s.quit = true }
+            else {
+                if s.mode == .Review || s.mode == .WorkspaceTrust { s.cancel() }
+                s.command(.Quit)
+            }
+        }
+        .Resize(info) => { s.width = info.w; s.height = info.h }
+        .Tick => {
+            if s.message_time > 0 { s.message_time -= 1 }
+            if s.message_time == 0 { s.message = "" }
+        }
+        .AutoSave => s.auto_save()
+        .RefreshResults => s.refresh_edited_results()
+        .RefreshLines => { s.lines_due = 0; s.track_active() }
+        .Index => {
+            if s.index_busy() { s.advance_index() }
+            if !s.searches.is_empty() { s.pump_searches() }
+            if s.refs.active { s.file_reference_batch() }
+        }
+        .Down { action, x, y, clicks, mods, button } => s.pointer(action, x, y, clicks, mods, button)
+        .Move { x, y, action } => {
+            if action != .InlineGhost && action != .InlineNext && action != .InlinePrev && action != .InlineAccept &&
+                action != .InlineWord && action != .Separator && action != .Edit { s.ghost.toolbar = false }
+            s.color_move(x, y, action)
+            if s.stay_in_documentation(action, x, y) {
+                s.hover = action
+                s.mouse_x = x
+                s.mouse_y = y
+                s.hover_due = 0
+                return
+            }
+            if s.issue_hover.visible && (action == .ProblemBody || action is .ViewProblem(_) || action is .FixProblem(_) ||
+                action is .RelatedProblem(_, _, _)) {
+                s.hover = action
+                s.mouse_x = x
+                s.mouse_y = y
+                s.hover_due = 0
+                return
+            }
+            s.issue_hover = IssueHover {}
+            s.hover = action
+            s.tooltip = ""
+            s.mouse_x = x
+            s.mouse_y = y
+            if s.ls.current == .Inspect { s.ls.current = .None }
+            s.hover_due = if action == .None || s.drag != .None { 0u64 } else { s.now_ns + 380000000 }
+            if s.drag != .None { s.drag_to(x, y) }
+            else if s.mode == .QuickFix && action is .ChooseFix(index) { s.fixes.selected = index }
+            else if action is .Command(index) && s.mode != .Keybindings && s.mode != .Settings {
+                if s.mode is .Menu(_) { s.menu_hot = true }
+                s.select_choice(index)
+            } else if s.mode is .Menu(active) && active < 9 && action is .Menu(index) && index < 9 && active != index {
+                s.pick(.Menu(index))
+            }
+        }
+        .Wheel { x, y, dx, dy, mods } => {
+            s.dismiss_color()
+            s.scroll(x, y, dx, dy, mods)
+            if s.drag == .TextMove { s.point_text_drag(x, y) }
+        }
+        .PointerUp { x, y, action, copy } => {
+            if s.drag == .TextMove { s.finish_text_drag(x, y, action, copy) }
+            else if s.drag is .Node(_) { s.node_drop(action, x, y, copy) }
+            else { handle(mut s, .Up); return }
+        }
+        .DragScroll => s.scroll_drag()
+        .CopyDrag(copy) => {
+            if s.drag is .Node(_) { s.tree_drag.copy = copy }
+            else if s.drag == .TextMove { s.text_drag.copy = copy }
+        }
+        .CancelDrag => { s.dismiss_color(); s.reset_text_drag(); s.tree_drag = TreeDrag {} }
+        .Up => {
+            let action = s.drag
+            if action is .ColorControl(_) && !s.color.standalone { s.apply_color() }
+            if action is .ImagePan(reverse) && s.drag_start == 0 {
+                s.picture_move(false, if reverse { .ImageOut } else { .ImageIn }, 0.0, 0.0)
+            }
+            if action is .Tab(from) { s.drop_tab(from) }
+            if action == .ToggleOutline || action == .ToggleTimeline || action is .Auxiliary(_) { s.drop_view(action) }
+            s.preferences_changed(action)
+            s.drag = .None
+        }
+        .Text(text) => s.on_text(text)
+        .Key { key, mods } => s.on_key(key, mods)
+        .Do(a) => s.command(a)
+        .Compose(text) => s.mark = move text
+        .Init | .PollFiles | .DebugPoll | .LanguagePoll | .TerminalPoll | .ToggleWindow => {}
+    }
+    if s.mode == .Theme || !s.preview_name.is_empty() { s.preview_theme() }
+}

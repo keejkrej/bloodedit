@@ -1,0 +1,97 @@
+namespace bloodedit
+
+test "multi-root VS Code workspaces keep matching paths distinct in Explorer, Quick Open, filters and replacements" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-workspace")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "first")
+        let b = join(root, "second")
+        for dir in [a.clone(), b.clone()] {
+            std.sys.Fs.create_dir(dir)?
+            std.sys.Fs.create_dir(join(dir, "src"))?
+            std.sys.Fs.write(join(join(dir, "src"), "main.ts"), b"findMe();\n")?
+        }
+        let workspace = join(root, "Notes.code-workspace")
+        let doc = "{\n  // retain folders: [ ]\n  \"folders\": [ {\"name\":\"Web\", \"path\":\"first\"}, {\"path\":\"second\"}, ],\n  \"settings\": {\"editor.tabSize\": 6},\n  \"extras\": [\"folders\", \"[]\"],\n}\n"
+        std.sys.Fs.write(workspace, std.bytes.of_str(doc))?
+        let s = Workbench {}
+        assert s.open_workspace(workspace) && s.tree.grouped()
+        assert s.tab_size == 6 && s.tree.display() == "Notes" && s.tree.projects.len() == 2
+        assert s.tree.rows.len() == 4 && s.tree.rows[0].name == "Web" && s.tree.rows[2].name == "second"
+        assert !s.tree.contains(a) && !s.allow_recycle(b)
+        let file = join(join(b, "src"), "main.ts")
+        assert s.open_file(file) && same_path(s.resource_root(), absolute(b))
+        assert s.tree.relative(file) == join("second", join("src", "main.ts"))
+        assert s.tree.contains(file)
+        s.command(.QuickOpen)
+        s.on_text("main")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.files.len() == 2 && s.choices.len() == 2
+        assert s.choices[0].detail != s.choices[1].detail
+        assert s.choices[1].detail == join("Web", "src")
+        s.command(.Cancel)
+        s.command(.ReplaceFiles)
+        s.on_text("findMe")
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("found")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 2
+        s.command(.SearchDetails)
+        s.on_text("./Web/src/**")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 1 && in_folder(s.work.results[0].path, a)
+        s.command(.PreviewReplace)
+        assert s.mode == .Review && s.review.len() == 1
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 2 && s.tabs[1].model.buffer.text() == "found();\n"
+        assert s.tabs[0].model.buffer.text() == "findMe();\n" && s.tabs[1].model.dirty()
+        s.activate(0)
+        s.command(.NewFile)
+        s.on_text("component/new.ts")
+        s.on_key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists(join(join(join(b, "src"), "component"), "new.ts"))?
+        let copy = join(b, "Copy.code-workspace")
+        assert s.write_workspace(copy)
+        let saved = std.sys.Fs.read(copy)?
+        let text = saved.to_str()?
+        assert text.contains("// retain folders: [ ]") && text.contains("\"extras\": [\"folders\", \"[]\"]")
+        assert text.contains("../first")
+        let loaded = Workbench {}
+        assert loaded.open_workspace(copy) && loaded.tree.projects[0].name == "Web"
+        assert loaded.tab_size == 6 && same_path(loaded.tree.projects[1].path, b)
+        loaded.command(.RemoveFolder)
+        loaded.accept(0)
+        assert loaded.tree.projects.len() == 1 && loaded.tree.modified && same_path(loaded.tree.root, b)
+        std.sys.Fs.write(copy, b"{}")?
+        assert !loaded.write_workspace(copy) && std.sys.Fs.read(copy)? == std.bytes.of_str("{}")
+        assert !loaded.open_workspace(copy) && same_path(loaded.tree.root, b)
+    }
+}
+
+test "nested projects are indexed once and removing a project leaves the files intact" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-nested")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let outer = join(root, "outer")
+        let nested = join(outer, "inner")
+        let file = join(nested, "part.txt")
+        std.sys.Fs.create_dir(outer)?
+        std.sys.Fs.create_dir(nested)?
+        std.sys.Fs.write(file, b"deep")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.add_folder(nested) && !s.add_folder(nested)
+        assert same_path(s.tree.root_for(file), nested)
+        assert !s.tree.contains(outer) && !s.tree.contains(nested)
+        assert s.tree.contains(file)
+        s.command(.SearchFiles)
+        s.on_text("deep")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 1 && s.work.files.len() == 1
+        s.remove_folder(1)
+        assert s.tree.contains(outer) && s.tree.projects.len() == 1 && !s.tree.grouped()
+        assert std.sys.Fs.exists(file)?
+        assert s.write_workspace(join(root, "project.code-workspace"))
+        assert s.tree.grouped() && !s.tree.modified
+    }
+}

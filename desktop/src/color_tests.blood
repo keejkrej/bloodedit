@@ -1,0 +1,132 @@
+namespace bloodedit
+
+test "CSS hex, RGB and HSL colors preserve channels and reject malformed input" {
+    assert parse_hex_color("#7C5cea") == .Some(0x7c5ceaff)
+    assert parse_hex_color("#0Fa") == .Some(0x00ffaaff)
+    assert parse_hex_color("#fac0") == .Some(0xffaacc00)
+    assert parse_hex_color("#0011zz").is_none() && parse_hex_color("bcdef0").is_none()
+    assert parse_css_body("10, 20, 100%, 0.5", false) == .Some(0x0a14ff80)
+    assert parse_css_body("240, 100%, 50%, 0", true) == .Some(0x0000ff00)
+    assert parse_css_body("240, 100, 50%, 0", true).is_none()
+    assert parse_css_body("0, -1, 200", false).is_none() && parse_css_body("257, 0, 0", false).is_none()
+    assert parse_css_body("1, 4, NaN", false).is_none()
+    for c in [0x00000000u32, 0xffffffff, 0x7c5ceaff, 0x0a14ff80, 0xaa00ff66, 0x2ccc90ff, 0xe8001e01, 0xff0000ff] {
+        let v = Pigment.from_rgba(c)
+        assert v.rgba() == c && parse_hex_color(v.label(.Hex)) == .Some(c)
+        let rgb = v.label(.Rgb)
+        let .Some((_, result, _)) = literal_color_at(rgb, 0) else { assert false; return }
+        assert result == c
+    }
+    assert Pigment.from_rgba(0x0000ff80).label(.Hsl) == "hsla(240, 100%, 50%, 0.502)"
+}
+
+test "swatches shift paint and mouse coordinates but keep Unicode source offsets and horizontal scrolling" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("style.css", ""))
+        s.activate(0)
+        let text = "é\t#abc → rgba(255,0,0,1) 😀 end\n#face12345 #badword nonrgb(8,9,0) hsl(180, 50%, 50%)"
+        s.on_text(text)
+        assert s.tabs[0].colors.entries.len() == 3
+        let first = s.tabs[0].colors.entries[0]
+        assert first.first == 3 && first.line == 1 && first.column == s.tabs[0].model.tab_size
+        assert s.tabs[0].colors.entries[2].line == 2 && s.tabs[0].colors.entries[2].notation == .Hsl
+        let l = s.dimensions()
+        let x = l.content.x + first.column.to_f32() * l.cell
+        let y = l.content.y + l.line_h * 0.5
+        let p = render(s, l)
+        assert p.hit(x + l.swatch * 0.5, y) == .Swatch(0)
+        assert s.hit_editor(x + 2.0 * l.cell + l.swatch, y) == first.first + 2
+        let at = text.find("end") ?? 0
+        let col = s.tabs[0].model.visual(at)
+        let end = l.content.x + l.cell * col.to_f32() + 2.0 * l.swatch
+        assert s.hit_editor(end, y) == at
+        s.tabs[0].left = first.column + 1
+        assert s.hit_editor(end - l.swatch - (first.column + 1).to_f32() * l.cell, y) == at
+        s.tabs[0].left = 0
+        s.pointer(.Edit, end, y, 1, ui.Mods {}, .Left)
+        handle(mut s, .Up)
+        s.on_text("!")
+        assert s.tabs[0].model.buffer.text().contains("😀 !end")
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == text
+        s.editor_options.swatches = false
+        assert s.hit_editor(end - 2.0 * l.swatch, y) == at
+    }
+}
+
+test "native color picker commits one change on release, restores spelling and rejects stale edits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("style.css", ""))
+        s.activate(0)
+        s.on_text("fill: #F00;")
+        s.hover = .Swatch(0)
+        s.show_tip()
+        assert s.has_picker()
+        let r = s.color.control_box(3)
+        let p = render(s, s.dimensions())
+        let a = p.hit(r.x + 8.0, r.y + 10.0)
+        assert a == .ColorControl(3)
+        s.pointer(a, r.x + 8.0, r.y + 10.0, 1, ui.Mods {}, .Left)
+        s.drag_to(r.x, r.y + 12.0)
+        s.drag_to(r.x, r.y + 50.0)
+        assert s.tabs[0].model.buffer.text() == "fill: #F00;"
+        handle(mut s, .Up)
+        assert s.tabs[0].model.buffer.text() == "fill: #00ff00;"
+        s.color_click(4, 0.0, 0.0)
+        assert s.tabs[0].model.buffer.text() == "fill: rgb(0, 255, 0);"
+        s.color_click(5, 0.0, 0.0)
+        assert s.tabs[0].model.buffer.text() == "fill: #F00;"
+        s.pointer(.ColorControl(2), r.x, r.y + r.h * 0.5, 1, ui.Mods {}, .Left)
+        handle(mut s, .Up)
+        assert s.tabs[0].model.buffer.text() == "fill: #ff000080;"
+        s.on_key(.Escape, ui.Mods {})
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == "fill: #F00;"
+        s.pointer(.Swatch(0), 0.0, 0.0, 1, ui.Mods {}, .Left)
+        assert s.has_picker()
+        assert s.tabs[0].model.replace(6, 10, "blue")
+        s.apply_color()
+        assert !s.has_picker() && s.tabs[0].model.buffer.text() == "fill: blue;"
+    }
+}
+
+test "standalone color picker previews keyboard changes until confirmed" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("style.css", ""))
+        s.activate(0)
+        s.on_text("fill: ")
+        s.command(.PickColor)
+        assert s.has_picker() && s.color.keyboard
+        s.on_key(.Up, ui.Mods { shift: true })
+        s.on_key(.Escape, ui.Mods {})
+        assert s.tabs[0].model.buffer.text() == "fill: "
+        s.command(.PickColor)
+        s.on_key(.Up, ui.Mods { shift: true })
+        s.on_key(.Tab, ui.Mods {})
+        assert s.color.control == 2
+        s.on_key(.Down, ui.Mods { shift: true })
+        assert s.tabs[0].model.buffer.text() == "fill: "
+        s.on_key(.Enter, ui.Mods {})
+        assert !s.has_picker() && s.tabs[0].model.buffer.text() == "fill: #1a1a1ae6"
+    }
+}
+
+test "vertical movement across color decorations follows the visible column" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("style.css", ""))
+        s.activate(0)
+        s.on_text("#112233\n123456789012345\n#abc#abc extra")
+        s.tabs[0].model.goto(editor.Position { column: 8 })
+        s.on_key(.Down, ui.Mods {})
+        assert s.tabs[0].model.position() == (editor.Position { line: 2, column: 10 })
+        s.on_key(.Down, ui.Mods {})
+        assert s.tabs[0].model.position().line == 3 && s.tabs[0].model.position().column == 6
+        s.on_key(.Up, ui.Mods {})
+        s.on_key(.Up, ui.Mods {})
+        assert s.tabs[0].model.position() == (editor.Position { line: 1, column: 8 })
+    }
+}

@@ -1,0 +1,109 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+struct MdFrame {
+    tab: u64
+    item: u64
+    id: ui.ImageId
+}
+
+struct MdTexture {
+    path: str = ""
+    stamp: Option<FileMark> = .None
+    version: u64 = 0
+    id: ui.ImageId = ui.ImageId.none()
+    crop: PhotoCrop = PhotoCrop {}
+    pixels: Vec<u8> = []
+}
+
+struct MdTextures {
+    slots: Vec<MdTexture> = []
+    remaining: u64 = 0
+}
+
+fn MdTexture.release(mut slot: MdTexture, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let old = slot.id
+    if !old.is_none() { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) } }
+    slot.id = ui.ImageId.none()
+}
+
+fn MdTexture.show(mut slot: MdTexture, s: Workbench, mut r: ui.app.Runner<ui.app.Main, Msg>,
+    asset: MdAsset, pic: Picture, crop: PhotoCrop) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if slot.path == asset.path && slot.stamp == asset.stamp && slot.version == asset.version {
+        if slot.crop == crop || slot.pixels.is_empty() { return false }
+    } else {
+        slot.path = asset.path.clone()
+        slot.stamp = asset.stamp
+        slot.version = asset.version
+        slot.pixels = []
+        if !asset.decode(s, pic, mut slot.pixels) {
+            slot.release(mut r)
+            slot.pixels = []
+            return true
+        }
+    }
+    let old = slot.id
+    let id = ui.ImageId.none()
+    if crop.h == pic.height {
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(old, slot.pixels, crop.w, crop.h) }
+    } else {
+        let patch = crop_pixels(slot.pixels, pic.width, crop)
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(old, patch, crop.w, crop.h) }
+    }
+    if id.is_none() { slot.release(mut r) }
+    slot.id = id
+    slot.crop = crop
+    true
+}
+
+fn MdTextures.visible(mut t: MdTextures, s: Workbench, mut r: ui.app.Runner<ui.app.Main, Msg>, i: u64,
+    box: ui.Rect, mut frames: Vec<MdFrame>) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if i >= s.tabs.len() || box.w <= 1.0 { return false }
+    let .Some(m) = s.tabs[i].markdown else { return false }
+    if m.assets.is_empty() { return false }
+    let area = md_area(box, m.side)
+    let changed = false
+    for k in 0..m.page.items.len() {
+        let item = m.page.items[k]
+        let .Some(at) = item.embedded else { continue }
+        if frames.len() >= MD_IMAGE_LIMIT || at >= m.assets.len() { break }
+        let asset = m.assets[at]
+        let .Some(pic) = asset.picture else { continue }
+        let .Some(crop) = markdown_crop(item.at, m.offset, area.h, pic) else { continue }
+        if pic.width * pic.height > t.remaining { continue }
+        t.remaining -= pic.width * pic.height
+        let slot = frames.len()
+        if slot == t.slots.len() { t.slots.push(MdTexture {}) }
+        if t.slots[slot].show(s, mut r, asset, pic, crop) { changed = true }
+        frames.push(MdFrame { tab: i, item: k, id: t.slots[slot].id })
+    }
+    changed
+}
+
+fn Workbench.refresh_media(mut s: Workbench, mut r: ui.app.Runner<ui.app.Main, Msg>, mut cache: MdTextures) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let frames: Vec<MdFrame> = []
+    let changed = false
+    if s.has_file() && !s.welcome {
+        let layout = s.dimensions()
+        cache.remaining = MD_IMAGE_PIXELS
+        if cache.visible(s, mut r, s.active, layout.area, mut frames) { changed = true }
+        if s.split is .Some(i) && i != s.active && cache.visible(s, mut r, i, layout.other, mut frames) { changed = true }
+    }
+    while cache.slots.len() > frames.len() {
+        let last = cache.slots.pop() ?? break
+        last.release(mut r)
+    }
+    if s.media_frames != frames { s.media_frames = move frames; changed = true }
+    changed
+}
+
+fn markdown_picture(s: Workbench, index: u64, k: u64, item: MdItem, at: ui.Rect, mut p: Surface) {
+    for frame in s.media_frames {
+        if frame.tab != index || frame.item != k || frame.id.is_none() { continue }
+        let layer = p.layers.len() - 1
+        p.layers[layer].images.push(PictureMark { id: frame.id, at, name: item.text.clone() })
+        if !item.link.is_empty() { p.target(at, .MdLink(index, k)) }
+        return
+    }
+    if at.h >= 22.0 { p.text(rect(at.x, at.y, at.w, 22.0), item.text, p.t.secondary) }
+}

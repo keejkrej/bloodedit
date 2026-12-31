@@ -1,0 +1,162 @@
+namespace bloodedit
+
+fn conflict_repo(exe: str, root: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let path = join(root, "notes.txt")
+    if !local_history_command(exe, root, ["init", "--template=", "-q", "-b", "main"]) { return false }
+    if !local_history_command(exe, root, ["config", "--local", "core.autocrlf", "false"]) { return false }
+    std.sys.Fs.write(path, b"start\nbase\nend\n") ?? return false
+    if !local_history_command(exe, root, ["add", "notes.txt"]) || !local_history_command(exe, root, ["commit", "-qm", "Base"]) { return false }
+    if !local_history_command(exe, root, ["switch", "-c", "incoming"]) { return false }
+    std.sys.Fs.write(path, b"start\ntheirs\nend\n") ?? return false
+    if !local_history_command(exe, root, ["commit", "-qam", "Theirs"]) || !local_history_command(exe, root, ["switch", "main"]) { return false }
+    std.sys.Fs.write(path, b"start\nours\nend\n") ?? return false
+    if !local_history_command(exe, root, ["commit", "-qam", "Ours"]) { return false }
+    !local_history_command(exe, root, ["-c", "merge.conflictStyle=merge", "merge", "--no-commit", "incoming"])
+}
+
+test "inline conflict choices have independent hit regions, handle selection, and undo a whole batch" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.new_file()
+        let block = "<<<<<<< ours\none\n=======\ntwo\n>>>>>>> theirs\n"
+        let source = "head\n${block}body\n${block}end"
+        s.on_text(source)
+        s.tabs[0].model.navigate(.Top, false)
+        s.reveal()
+        let l = s.dimensions()
+        let screen = render(s, l)
+        let y = l.content.y + l.line_h + 7.0
+        assert s.tabs[0].issues.len() == 6 && l.lens_h == 16.0
+        assert screen.hit(l.content.x + 55.0, y) == .ConflictLens(.Current, 0, false)
+        assert screen.hit(l.content.x + 205.0, y) == .ConflictLens(.Incoming, 0, false)
+        assert screen.hit(l.content.x + 316.0, y) == .ConflictLens(.Both, 0, false)
+        assert screen.hit(l.content.x + 427.0, y) == .ConflictLens(.Compare, 0, false)
+        let end = s.hit_editor(l.content.x, l.content.y + 12.0 * l.line_h + 2.0 * l.lens_h + 1.0)
+        assert end == s.tabs[0].model.buffer.start(13)
+        s.command(.ConflictAction(.Next))
+        assert s.tabs[0].model.position().line == 2
+        s.command(.ConflictAction(.Previous))
+        assert s.tabs[0].model.position().line == 8
+        s.command(.ConflictAction(.Compare))
+        assert s.in_diff() && s.tabs[1].comparison is .Some(d) && d.old.text() == "head\none\nbody\none\nend" && d.new.text() == "head\ntwo\nbody\ntwo\nend"
+        s.command(.Close)
+        s.command(.ConflictLens(.Incoming, 0, false))
+        assert s.tabs[0].model.buffer.text() == "head\ntwo\nbody\n${block}end" && s.tabs[0].issues.len() == 3
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == source
+        s.command(.ConflictAction(.AllBoth))
+        assert s.tabs[0].model.buffer.text() == "head\none\ntwo\nbody\none\ntwo\nend"
+        assert !s.tabs[0].has_conflicts() && s.tabs[0].issues.is_empty()
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == source
+        s.editor_options.merge_lens = false
+        let hidden = s.dimensions()
+        assert viewport(s.tabs[0], s.tabs[0].view(), hidden, false)[1].lens == 0.0
+    }
+}
+
+test "source control separates unmerged files and refuses to stage unresolved or unsaved content" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-unmerged")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert conflict_repo(exe, root)
+        let path = join(root, "notes.txt")
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        assert s.repo.ready && s.repo.changes.len() == 1 && s.repo.unmerged == 1
+        assert s.repo.decoration(path) == "!" && s.repo.visible_rows() == 3
+        assert s.repo.source_row(0, 0) == .MergeGroup && s.repo.source_row(1, 0) == .Diff(0)
+        assert s.repo.source_row(2, 0) == .SourceGroup(false)
+        s.command(.MergeGroup)
+        assert s.repo.visible_rows() == 2
+        s.command(.MergeGroup)
+        assert !s.resolved_file(0)
+        s.repo.pending = .StageGroup(false)
+        s.git()
+        s.repo.status(exe)
+        assert s.repo.staged() == 0 && s.repo.unmerged == 1 && s.repo.changes.len() == 1
+        s.command(.ConflictAction(.AllIncoming))
+        assert s.tabs[0].model.buffer.text() == "start\ntheirs\nend\n" && !s.resolved_file(0)
+        s.command(.Save)
+        assert s.resolved_file(0)
+        s.repo.pending = .Stage(0)
+        s.git()
+        assert s.repo.staged() == 1 && s.repo.unmerged == 0
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()? == "start\ntheirs\nend\n"
+    }
+}
+
+test "the three-way result uses the common ancestor, keeps the source untouched and stages only after confirmation" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-merge-result")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert conflict_repo(exe, root)
+        let path = join(root, "notes.txt")
+        let initial = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.command(.MergeEditor)
+        assert s.in_merge() && s.tabs.len() == 2 && s.tabs[1].model.remaining() == 1
+        assert s.tabs[0].merge_open && s.tabs[0].issues.is_empty()
+        assert s.repo.message.buffer.text().contains("incoming")
+        assert same_path(s.tabs[1].source_path(), path)
+        assert s.tabs[1].model.buffer.text() == "start\nbase\nend\n"
+        assert s.tabs[1].merge is .Some(m) && m.current.line(2) == "ours" && m.incoming.line(2) == "theirs"
+        s.command(.MergeComplete)
+        assert s.mode == .Normal && s.in_merge()
+        s.command(.MergeChoose(0, .Incoming))
+        assert s.tabs[1].model.buffer.text() == "start\ntheirs\nend\n" && s.tabs[1].model.remaining() == 0
+        s.command(.MergeChoose(0, .IncomingThenCurrent))
+        assert s.tabs[1].model.buffer.text() == "start\ntheirs\nours\nend\n"
+        let backup = Unsaved.capture(s.tabs[1])
+        assert backup.name == "Merged-notes.txt" && backup.path.is_empty()
+        assert s.tabs[0].model.buffer.text() == initial && !s.tabs[0].model.dirty()
+        s.command(.Undo)
+        assert s.tabs[1].model.buffer.text() == "start\ntheirs\nend\n"
+        s.command(.MergeComplete)
+        assert s.mode == .ConfirmMerge
+        s.command(.Cancel)
+        assert s.in_merge() && std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()? == initial
+        s.command(.MergeComplete)
+        s.command(.MergeSave(true))
+        assert s.tabs.len() == 1 && !s.in_merge() && s.repo.pending is .Stage(_)
+        s.git()
+        assert s.repo.staged() == 1 && s.repo.unmerged == 0
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()? == "start\ntheirs\nend\n"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == initial && s.tabs[0].model.dirty()
+        assert !s.tabs[0].merge_open && !s.tabs[0].issues.is_empty()
+    }
+}
+
+test "three-way merge refuses a changed index or file and keeps a manual draft" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-merge-race")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert conflict_repo(exe, root)
+        let path = join(root, "notes.txt")
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.command(.MergeEditor)
+        assert s.in_merge()
+        s.on_text("custom ")
+        assert s.tabs[1].model.remaining() == 0
+        let draft = s.tabs[1].model.buffer.text()
+        s.command(.MergeComplete)
+        assert local_history_command(exe, root, ["add", "notes.txt"])
+        s.command(.MergeSave(true))
+        assert s.in_merge() && s.tabs[1].model.buffer.text() == draft
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()?.contains("<<<<<<<")
+        s.command(.MergeComplete)
+        std.sys.Fs.write(path, b"external revision")?
+        s.command(.MergeSave(false))
+        assert s.in_merge() && s.tabs[1].model.buffer.text() == draft
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?.to_str()? == "external revision"
+    }
+}

@@ -1,0 +1,66 @@
+namespace bloodedit
+
+// Resolve only the selected entry. A subsequent list, selection, document or
+// text revision invalidates the response, even if the labels happen to match.
+struct CompletionRequest {
+    origin: u64 = 0
+    seq: u64 = 0
+    index: u64 = 0
+    accept: bool = false
+    wire: str = ""
+}
+
+fn Workbench.suggestion_current(s: Workbench) -> bool {
+    if s.assist.origin == 0 { return true }
+    if !s.has_file() || s.mode != .Normal { return false }
+    let tab = s.tabs[s.active]
+    s.assist.document == tab.document_id && s.assist.version == tab.model.version
+        && tab.model.caret() == s.assist.anchor + s.assist.prefix.len()
+}
+
+fn Workbench.resolve_suggestion(mut s: Workbench, index: u64, accept: bool) -> bool {
+    if s.assist.origin == 0 || !s.suggestion_current() || index >= s.assist.items.len()
+        || s.assist.items[index].wire.is_empty() || !s.can_request(.ResolveSuggestion) { return false }
+    s.assist.selected = index
+    let waiting = s.ls.pending == .ResolveSuggestion
+        || (s.ls.current == .ResolveSuggestion && s.ls.pending == .None)
+    if waiting && s.ls.resolution.origin == s.assist.origin && s.ls.resolution.index == index {
+        if accept { s.ls.resolution.accept = true }
+        return true
+    }
+    if !s.request_language(.ResolveSuggestion) { return false }
+    s.ls.resolution = CompletionRequest { origin: s.assist.origin, seq: s.ls.seq + 1,
+        index, accept, wire: s.assist.items[index].wire.clone() }
+    true
+}
+
+fn completion_edits(m: editor.Model, item: std.json.Value) -> Option<Vec<editor.Edit>> {
+    let .Some(list) = item.get_view("additionalTextEdits") else { return .Some([]) }
+    if list.len() > 1024 { return .None }
+    language_edits(m, list)
+}
+
+fn Workbench.resolved_suggestion(mut s: Workbench, result: std.json.Value) {
+    if s.ls.resolution.seq != s.ls.seq { return }
+    let req = std.mem.replace(mut s.ls.resolution, CompletionRequest {})
+    let n = req.index
+    if !s.suggestion_current() || s.assist.origin != req.origin || n != s.assist.selected || n >= s.assist.items.len() { return }
+    s.assist.items[n].wire = ""
+    if result.is_object() {
+        let label = string_field(result, "label")
+        if !label.is_empty() && label != s.assist.items[n].label { s.assist = Assist {}; return }
+        if result.get_view("additionalTextEdits").is_some() {
+            let extra = completion_edits(s.tabs[s.active].model, result) ?? {
+                s.assist = Assist {}
+                s.notice("The language server returned invalid completion edits.")
+                return
+            }
+            s.assist.items[n].extra = move extra
+        }
+        let detail = limited(string_field(result, "detail"), 256)
+        if !detail.is_empty() { s.assist.items[n].detail = move detail }
+        let docs = wire_text(field(result, "documentation"))
+        if !docs.is_empty() { s.assist.items[n].documentation = move docs }
+    }
+    if req.accept { s.accept_suggestion(n) }
+}

@@ -1,0 +1,389 @@
+namespace bloodedit
+
+@derive(std.Json)
+struct UserKey {
+    command: str
+    key: str
+    condition: str = ""
+    // Additional shortcuts leave the default in place. Overrides of JSONC
+    // entries point to that exact key and clause so reset is lossless.
+    additional: bool = false
+    source_key: str = ""
+    source_when: str = ""
+}
+
+struct KeyRule {
+    action: Action
+    sequence: str
+    condition: str
+    remove: bool
+    replace: bool
+    expression: WhenExpression
+    origin: u64 = 0
+    masked: bool = false
+}
+
+struct Keymap {
+    rules: Vec<KeyRule> = []
+    adding: bool = false
+    condition: bool = false
+    condition_text: editor.Model = editor.Model.new("")
+    table_chord: bool = false
+    conflicts: u64 = 0
+    menu: bool = false
+    menu_item: u64 = 0
+    recording: bool = false
+    row_focus: bool = false
+    capturing: bool = false
+    precedence: bool = false
+    pending: str = ""
+    prefix: str = ""
+    modified_only: bool = false
+}
+
+fn key_token(input: str) -> str {
+    let name = std.text.lower(input)
+    match name {
+        "uparrow" => "up", "downarrow" => "down", "leftarrow" => "left", "rightarrow" => "right"
+        "return" => "enter", "esc" => "escape", "del" => "delete"
+        _ => move name
+    }
+}
+
+fn stroke(name: str, cmd: bool, shift: bool, alt: bool) -> str {
+    if name.is_empty() { return "" }
+    let out = ""
+    if cmd { out.push("ctrl+") }
+    if shift { out.push("shift+") }
+    if alt { out.push("alt+") }
+    out.push(key_token(name))
+    move out
+}
+
+fn pressed_key(key: ui.KeyIn, mods: ui.Mods) -> str {
+    let name = match key {
+        .Char { ch } => glyph(ch)
+        .F { n } => "f$n"
+        .Left => "left", .Right => "right", .Up => "up", .Down => "down"
+        .Enter => "enter", .Space => "space", .Escape => "escape", .Tab => "tab"
+        .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown"
+        .Delete => "delete", .Backspace => "backspace", .Insert => "insert"
+        _ => ""
+    }
+    stroke(name, mods.cmd, mods.shift, mods.opt)
+}
+
+fn normalize_keys(input: str) -> str {
+    let raw = std.text.lower(input.trim())
+    let out = ""
+    let count: u64 = 0
+    for part in raw.split(" ") {
+        if part.is_empty() { continue }
+        count += 1
+        if count > 2 { return "" }
+        let cmd = false
+        let shift = false
+        let alt = false
+        let name = ""
+        for piece in part.split("+") {
+            match piece {
+                "ctrl" | "cmd" | "control" | "winctrl" => cmd = true
+                "shift" => shift = true
+                "alt" | "option" => alt = true
+                "" => {}
+                _ => { if !name.is_empty() { return "" }; name = piece.clone() }
+            }
+        }
+        if name.is_empty() && part.ends_with("++") { name = "+" }
+        if name.is_empty() { return "" }
+        if !out.is_empty() { out.push(" ") }
+        out.push(stroke(name, cmd, shift, alt))
+    }
+    move out
+}
+
+fn display_keys(sequence: str) -> str {
+    let out = ""
+    for part in sequence.split(" ") {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        for piece in part.split("+") {
+            if piece.is_empty() { continue }
+            let name = match piece {
+                "ctrl" => "Ctrl+", "alt" => "Alt+", "shift" => "Shift+"
+                "left" => "Left", "right" => "Right", "up" => "Up", "down" => "Down"
+                "home" => "Home", "end" => "End", "pageup" => "PageUp", "pagedown" => "PageDown"
+                "enter" => "Enter", "escape" => "Escape", "delete" => "Delete", "backspace" => "Backspace"
+                "space" => "Space", "tab" => "Tab", "insert" => "Insert"
+                _ => std.text.upper(piece)
+            }
+            out.push(name)
+        }
+        if part.ends_with("++") { out.push("+") }
+    }
+    move out
+}
+
+fn Keymap.register(mut km: Keymap, commands: [Choice], command: str, key: str, condition: str, replace: bool, origin: u64 = 0) {
+    if command.is_empty() || command.len() > 256 || key.len() > 80 || condition.len() > 512 { return }
+    let remove = command.starts_with("-")
+    let id = if remove { command[1..].clone() } else { command.clone() }
+    let sequence = normalize_keys(key)
+    if sequence.is_empty() && !(origin != 0 && key.is_empty()) { return }
+    for choice in commands {
+        if command_id(choice.action) == id {
+            let .Some(expr) = WhenExpression.parse(condition) else { return }
+            km.rules.push(KeyRule { action: choice.action, sequence: move sequence, remove,
+                condition: condition.clone(), replace, origin, expression: move expr })
+            return
+        }
+    }
+}
+
+fn Workbench.load_keys(mut s: Workbench) needs { std.sys.Fs } {
+    let known = commands(false)
+    let km = Keymap {}
+    if !s.home.is_empty() && read_config(join(s.home, "keybindings.json")) is .Some(entries) && entries.is_array() {
+        for i in 0..std.num.min(entries.len(), 1000u64) {
+            let .Some(item) = entries.at_view(i) else { continue }
+            km.register(known, string_field(item, "command"), string_field(item, "key"), string_field(item, "when"), false)
+        }
+    }
+    let from_file = km.rules.len()
+    for i in 0..s.prefs.bindings.len() {
+        let entry = s.prefs.bindings[i]
+        let n = km.rules.len()
+        km.register(known, entry.command, entry.key, entry.condition, !entry.additional && entry.source_key.is_empty(), i + 1)
+        if km.rules.len() == n || entry.source_key.is_empty() { continue }
+        for j in 0..from_file {
+            if km.rules[j].action == km.rules[n].action && km.rules[j].sequence == entry.source_key &&
+                km.rules[j].condition == entry.source_when && !km.rules[j].remove { km.rules[j].masked = true }
+        }
+    }
+    s.keymap.rules = move km.rules
+}
+
+enum KeyResolution {
+    Prefix
+    Run(Action)
+    Pass
+}
+
+// Match user rules in reverse registration order, including chord prefixes.
+// A higher-priority chord must win over a single stroke with the same prefix.
+fn Workbench.resolve_binding(s: Workbench, sequence: str, fallback: Action, first: bool) -> KeyResolution {
+    let blocked = false
+    for k in 0..s.keymap.rules.len() {
+        let rule = s.keymap.rules[s.keymap.rules.len() - 1 - k]
+        if rule.masked { continue }
+        let prefix = first && !rule.remove && rule.sequence.len() > sequence.len() &&
+            rule.sequence.byte(sequence.len()) == 32 && rule.sequence.starts_with(sequence)
+        if !prefix && rule.sequence != sequence && (!rule.replace || rule.action != fallback) { continue }
+        let .Some(enabled) = rule.expression.evaluate(s) else { continue }
+        if enabled && prefix { return .Prefix }
+        if enabled && rule.sequence == sequence && !rule.remove { return .Run(rule.action) }
+        if rule.action == fallback && (rule.replace || (enabled && rule.remove && rule.sequence == sequence)) { blocked = true }
+    }
+    if blocked { .Run(.None) } else { .Pass }
+}
+
+fn Workbench.binding(s: Workbench, sequence: str, fallback: Action) -> Option<Action> {
+    if s.resolve_binding(sequence, fallback, false) is .Run(action) { .Some(action) } else { .None }
+}
+
+fn Workbench.first_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if s.keymap.rules.is_empty() || s.mode != .Normal { return false }
+    let pressed = pressed_key(key, mods)
+    if pressed.is_empty() { return false }
+    match s.resolve_binding(pressed, shortcut(key, mods), true) {
+        .Prefix => {
+            s.chord = true
+            s.keymap.prefix = pressed.clone()
+            s.status = "(${display_keys(pressed)}) was pressed. Waiting for second key of chord..."
+        }
+        .Run(action) => s.command(action)
+        .Pass => return false
+    }
+    true
+}
+
+fn Workbench.second_key(mut s: Workbench, pressed: str) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let first = std.mem.replace(mut s.keymap.prefix, "")
+    s.chord = false
+    s.status = ""
+    let fallback: Action = if first == "ctrl+k" && pressed == "ctrl+shift+s" { .SaveWithoutFormatting }
+        else if first == "ctrl+k" || first.is_empty() { chord_action(pressed.replace("ctrl+", ""), pressed.starts_with("ctrl+")) } else { .None }
+    let action = s.binding("$first $pressed", fallback) ?? fallback
+    s.command(action)
+}
+
+fn Workbench.customize(s: Workbench, mut choices: Vec<Choice>) {
+    for i in 0..choices.len() {
+        let action = choices[i].action
+        for rule in s.keymap.rules {
+            if rule.masked || rule.action != action { continue }
+            if rule.remove {
+                if normalize_keys(choices[i].shortcut) == rule.sequence { choices[i].shortcut = "" }
+            } else if rule.replace || !rule.sequence.is_empty() { choices[i].shortcut = display_keys(rule.sequence) }
+        }
+    }
+}
+
+fn default_when(action: Action, id: str) -> str {
+    match action {
+        .InlineAccept | .InlineHide | .InlineNext | .InlinePrev => "inlineSuggestionVisible && editorTextFocus"
+        .InlineWord => "cursorBeforeGhostText && inlineSuggestionVisible"
+        .StepIn | .StepOut | .StepOver | .DebugStop => "inDebugMode"
+        .NextHighlight | .PreviousHighlight => "editorTextFocus && hasWordHighlights"
+        .NextChange | .PreviousChange => "isInDiffEditor"
+        .AddNext | .AddPrevious | .SkipNext | .SkipPrevious => "editorFocus"
+        .Comment | .AddComment | .RemoveComment | .BlockComment | .LineUp | .LineDown | .CopyUp | .CopyDown |
+            .DeleteLine | .Duplicate | .AddLineAfter | .AddLineBefore | .Paste | .Cut =>
+            "editorTextFocus && !editorReadonly"
+        _ => if id.starts_with("editor.") { "editorTextFocus" } else { "" }
+    }
+}
+
+fn Workbench.command_list(s: Workbench, editing: bool) -> Vec<Choice> {
+    let choices = commands(false)
+    if !editing { s.customize(mut choices); return move choices }
+    let list: Vec<Choice> = []
+    let seen = Set.new<str>()
+    for choice in choices {
+        let id = command_id(choice.action)
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        let base_key = normalize_keys(choice.shortcut)
+        let system = true
+        let added = false
+        let removed: Option<u64> = .None
+        for j in 0..s.keymap.rules.len() {
+            let rule = s.keymap.rules[j]
+            if rule.masked || rule.action != choice.action { continue }
+            if rule.replace || (rule.remove && base_key == rule.sequence) { system = false }
+            if rule.remove { removed = .Some(j); continue }
+            let entry = choice.clone()
+            entry.path = id.clone()
+            entry.group = "User"
+            entry.ordinal = j + 2
+            entry.detail = rule.condition.clone()
+            entry.before = rule.origin
+            entry.shortcut = display_keys(rule.sequence)
+            list.push(move entry)
+            added = true
+        }
+        if added && (!system || base_key.is_empty()) { continue }
+        let entry = choice.clone()
+        entry.path = move id
+        if !system && removed is .Some(j) {
+            entry.shortcut = ""
+            entry.group = "User"
+            entry.ordinal = j + 2
+            entry.before = s.keymap.rules[j].origin
+            entry.detail = ""
+        } else {
+            if s.keymap.modified_only { continue }
+            entry.group = "System"
+            if !entry.shortcut.is_empty() {
+                entry.ordinal = 1
+                entry.detail = default_when(entry.action, entry.path)
+            }
+        }
+        list.push(move entry)
+    }
+    if s.keymap.precedence { list.sort_by(binding_order) }
+    else { list.sort_by(binding_title) }
+    move list
+}
+
+fn Workbench.keys_changed(mut s: Workbench, command: str, sequence: str) needs { std.sys.Fs } {
+    s.profile_dirty = true
+    s.load_keys()
+    s.keymap.recording = false
+    s.keymap.condition = false
+    s.keymap.adding = false
+    s.keymap.menu = false
+    s.keymap.pending = ""
+    s.status = ""
+    s.filter_choices(false)
+    if s.mode != .Keybindings { return }
+    for i in 0..s.choices.len() {
+        if s.choices[i].path == command && (sequence.is_empty() || normalize_keys(s.choices[i].shortcut) == sequence) {
+            s.keymap.row_focus = true
+            s.select_choice(i)
+            return
+        }
+    }
+}
+
+fn Workbench.assign_key(mut s: Workbench, row: Choice, key: str, clause: str, add: bool) needs { std.sys.Fs } {
+    if row.path.is_empty() { return }
+    let .Some(expr) = WhenExpression.parse(clause) else { s.status = "Invalid when expression."; return }
+    if expr.evaluate(s).is_none() { s.status = "This condition uses an unsupported context key."; return }
+    let entry = UserKey { command: row.path.clone(), key: key.clone(), condition: clause.clone(), additional: add }
+    if !add {
+        if row.before > 0 && row.before <= s.prefs.bindings.len() {
+            let prior = s.prefs.bindings[row.before - 1]
+            entry.additional = prior.additional
+            entry.source_key = prior.source_key.clone()
+            entry.source_when = prior.source_when.clone()
+            let _ = s.prefs.bindings.try_remove(row.before - 1)
+        } else if row.group == "User" && !row.shortcut.is_empty() {
+            entry.source_key = normalize_keys(row.shortcut)
+            entry.source_when = row.detail.clone()
+        }
+    }
+    let duplicate = false
+    for existing in s.prefs.bindings {
+        if existing.command == entry.command && existing.key == key && existing.condition == clause &&
+            existing.additional == entry.additional && existing.source_key == entry.source_key &&
+            existing.source_when == entry.source_when { duplicate = true; break }
+    }
+    if !duplicate && !(entry.additional && entry.key.is_empty()) { s.prefs.bindings.push(move entry) }
+    s.keys_changed(row.path, key)
+}
+
+fn Workbench.remove_key(mut s: Workbench, row: Choice, reset: bool) needs { std.sys.Fs } {
+    if reset {
+        if row.before == 0 || row.before > s.prefs.bindings.len() { return }
+        let _ = s.prefs.bindings.try_remove(row.before - 1)
+        s.keys_changed(row.path, "")
+    } else if !row.shortcut.is_empty() { s.assign_key(row, "", "", false) }
+}
+
+fn Workbench.record_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs } {
+    if key == .Escape { s.stop_binding(); return }
+    if key == .Enter && !mods.cmd && !mods.opt {
+        if s.selected < s.choices.len() && !s.keymap.pending.is_empty() {
+            let row = s.choices[s.selected].clone()
+            let pending = s.keymap.pending.clone()
+            let add = s.keymap.adding
+            if !add && normalize_keys(row.shortcut) == pending { s.stop_binding(); return }
+            s.assign_key(row, pending, row.detail, add)
+        }
+        return
+    }
+    let sequence = pressed_key(key, mods)
+    s.record_stroke(sequence)
+}
+
+fn Workbench.record_stroke(mut s: Workbench, sequence: str) {
+    if sequence.is_empty() { return }
+    if s.keymap.pending.contains(" ") { s.keymap.pending = "" }
+    if s.keymap.pending.is_empty() {
+        if sequence.len() == 1 || sequence == "space" || sequence == "enter" || sequence == "tab" || sequence == "backspace" {
+            s.status = "Use Ctrl or Alt with a printable key."
+            return
+        }
+        s.keymap.pending = sequence.clone()
+    } else { s.keymap.pending.push(" $sequence") }
+    s.status = ""
+    s.keymap.conflicts = 0
+    // A filtered table can hide the existing owner of this shortcut.
+    let modified = s.keymap.modified_only
+    s.keymap.modified_only = false
+    let entries = s.command_list(true)
+    s.keymap.modified_only = modified
+    for choice in entries {
+        if normalize_keys(choice.shortcut) == s.keymap.pending { s.keymap.conflicts += 1 }
+    }
+}

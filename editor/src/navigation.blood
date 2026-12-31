@@ -1,0 +1,155 @@
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum Motion {
+    Left, Right, WordLeft, WordRight, Up, Down, Home, End, Top, Bottom,
+    PageUp(u64), PageDown(u64)
+}
+
+priv fn word_class(b: u8) -> u8 {
+    if b == 9 || b == 10 || b == 13 || b == 32 { return 0 }
+    if b >= 128 || b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return 1 }
+    2
+}
+
+pub fn indentation(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == 9 || line.byte(n) == 32) { n += 1 }
+    n
+}
+
+pub fn Buffer.word_at(b: Buffer, offset: u64) -> Selection {
+    let row = b.line_at(offset)
+    let text = b.line(row)
+    let start = b.start(row)
+    if text.is_empty() { return Selection.at(start) }
+    let at = std.num.min(offset - start, text.len() - 1)
+    if at > 0 && word_class(text.byte(at)) != 1 && word_class(text.byte(at - 1)) == 1 { at -= 1 }
+    let kind = word_class(text.byte(at))
+    let hi = at + 1
+    while at > 0 && word_class(text.byte(at - 1)) == kind { at -= 1 }
+    while hi < text.len() && word_class(text.byte(hi)) == kind { hi += 1 }
+    Selection { anchor: start + at, caret: start + hi }
+}
+
+pub fn Buffer.word_left(b: Buffer, at: u64) -> u64 {
+    let row = b.line_at(at)
+    let start = b.start(row)
+    if at == start { return if at == 0 { 0 } else { at - 1 } }
+    let text = b.line(row)
+    let i = at - start
+    while i > 0 && word_class(text.byte(i - 1)) == 0 { i -= 1 }
+    if i == 0 { return start }
+    let kind = word_class(text.byte(i - 1))
+    while i > 0 && word_class(text.byte(i - 1)) == kind { i -= 1 }
+    start + i
+}
+
+pub fn Buffer.word_right(b: Buffer, at: u64) -> u64 {
+    let row = b.line_at(at)
+    let start = b.start(row)
+    if at >= b.end(row) { return std.num.min(at + 1, b.len()) }
+    let text = b.line(row)
+    let i = at - start
+    let kind = word_class(text.byte(i))
+    while i < text.len() && word_class(text.byte(i)) == kind { i += 1 }
+    while i < text.len() && word_class(text.byte(i)) == 0 { i += 1 }
+    start + i
+}
+
+pub fn Model.visual(m: Model, at: u64) -> u64 {
+    let start = m.buffer.start(m.buffer.line_at(at))
+    m.buffer.visual_column(start, at, m.tab_size)
+}
+
+pub fn Model.hit(m: Model, line: u64, x: u64) -> u64 {
+    let row = std.num.clamp(line, 1u64, m.buffer.lines())
+    m.buffer.visual_hit(row, x, m.tab_size)
+}
+
+priv fn destination(m: Model, s: Selection, dir: Motion, extend: bool, goal: u64) -> u64 {
+    let row = m.buffer.line_at(s.caret)
+    let start = m.buffer.start(row)
+    match dir {
+        .Left => if !extend && !s.empty() { s.lo() } else { m.buffer.previous(s.caret) }
+        .Right => if !extend && !s.empty() { s.hi() } else { m.buffer.next(s.caret) }
+        .WordLeft => m.buffer.word_left(s.caret)
+        .WordRight => m.buffer.word_right(s.caret)
+        .Top => 0
+        .Bottom => m.buffer.len()
+        .Home => {
+            let first = start + indentation(m.buffer.line(row))
+            if s.caret == first { start } else { first }
+        }
+        .End => m.buffer.end(row)
+        .Up => if row == 1 { 0 } else { m.hit(row - 1, goal) }
+        .Down => if row == m.buffer.lines() { m.buffer.len() } else { m.hit(row + 1, goal) }
+        .PageUp(n) => m.hit(row - std.num.min(n, row - 1), goal)
+        .PageDown(n) => m.hit(row + n, goal)
+    }
+}
+
+pub fn Model.navigate(mut m: Model, dir: Motion, extend: bool) {
+    let vertical = match dir { .Up | .Down | .PageUp(_) | .PageDown(_) => true, _ => false }
+    let first = m.goal ?? m.visual(m.caret())
+    let next: Vec<Selection> = []
+    for s in m.selections {
+        let goal = if m.selections.len() == 1 { first } else { m.visual(s.caret) }
+        let at = destination(m, s, dir, extend, goal)
+        let sel = Selection { anchor: if extend { s.anchor } else { at }, caret: at }
+        if !next.contains(sel) { next.push(sel) }
+    }
+    m.selections = move next
+    m.goal = if vertical { .Some(first) } else { .None }
+}
+
+pub fn Model.select_word(mut m: Model) {
+    let sel = m.buffer.word_at(m.caret())
+    m.select(sel)
+}
+
+pub fn Model.select_line(mut m: Model) {
+    let row = m.buffer.line_at(m.primary().hi())
+    let start = m.buffer.start(m.buffer.line_at(m.primary().lo()))
+    let end = m.buffer.start(row + 1)
+    m.select(Selection { anchor: start, caret: end })
+}
+
+pub fn Model.add_vertical(mut m: Model, down: bool) -> bool {
+    let last = m.selections[m.selections.len() - 1]
+    let row = m.buffer.line_at(last.caret)
+    if (down && row == m.buffer.lines()) || (!down && row == 1) { return false }
+    let at = m.hit(if down { row + 1 } else { row - 1 }, m.visual(last.caret))
+    m.add_cursor(Selection.at(at))
+}
+
+pub fn Model.next_occurrence(mut m: Model) -> bool {
+    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
+    let text = m.buffer.text()
+    let needle = m.selected()
+    let start = m.selections[m.selections.len() - 1].hi()
+    for pass in 0..2u64 {
+        let at = if pass == 0 { start } else { 0u64 }
+        let limit = if pass == 0 { text.len() } else { start }
+        while at < limit {
+            let found = text.find_from(needle, at) ?? break
+            if found >= limit { break }
+            let end = found + needle.len()
+            if m.add_cursor(Selection { anchor: found, caret: end }) { return true }
+            at = end
+        }
+    }
+    false
+}
+
+/// The viewport supplies the target offsets for folded and soft-wrapped rows.
+pub fn Model.vertical_goal(m: Model) -> Option<u64> { m.goal }
+
+pub fn Model.move_vertical(mut m: Model, move next: Vec<Selection>, column: u64) {
+    if next.is_empty() { return }
+    for s in next {
+        if !m.buffer.boundary(s.anchor) || !m.buffer.boundary(s.caret) { return }
+    }
+    m.selections = move next
+    m.goal = .Some(column)
+}

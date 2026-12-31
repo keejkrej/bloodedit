@@ -1,0 +1,115 @@
+namespace bloodedit
+
+fn settings_language(query: str) -> str {
+    if !query.contains("@lang:") { return "" }
+    for word in query.split(" ") {
+        if !word.starts_with("@lang:") || word.len() <= 6 || word.len() > 134 { continue }
+        let id = word[6..]
+        if id.contains("[") || id.contains("]") || id.contains("\x00") { continue }
+        return id.clone()
+    }
+    ""
+}
+
+fn Workbench.scoped_editor(s: Workbench) -> bool {
+    s.settings_workspace || s.prompt.buffer.text().contains("@lang:")
+}
+
+fn scoped_action(a: Action) -> bool {
+    match a {
+        .ToggleAutoClose | .ToggleWhitespace | .ToggleWrap | .ToggleMinimap | .ToggleTrim |
+        .SettingFont | .FontFamily | .LineHeight => true
+        .Setting(key) => key != .Preview
+        _ => false
+    }
+}
+
+fn Workbench.settings_snapshot(s: Workbench, id: str) -> Workbench {
+    let view = Workbench { settings_section: s.settings_section }
+    view.load_preferences(s.prefs)
+    let options = if s.settings_workspace { s.document_defaults() } else { view.document_defaults() }
+    if id == "markdown" { options.wrap = true }
+    let effective = s.resources.resolve("", id, options, s.settings_workspace)
+    options = effective.options
+    let family = std.mem.replace(mut effective.family, "")
+    view.font_family = if !family.is_empty() { move family } else if s.settings_workspace { s.font_family.clone() } else { s.prefs.font_family.clone() }
+    view.font = options.font
+    view.line_height = options.height
+    view.editor_options = options.editor
+    view.tab_size = options.size
+    view.spaces = options.spaces
+    view.whitespace = options.whitespace
+    view.auto_close = options.auto_close
+    view.numbers = options.numbers
+    view.minimap = options.minimap
+    view.wrap = options.wrap
+    view.prefs.trim = options.trim
+    view.prefs.auto_save = options.auto_save
+    view.prefs.editor = options.editor
+    view.prefs.tab_size = view.tab_size
+    view.prefs.spaces = view.spaces
+    view.prefs.numbers = view.numbers
+    view.prefs.whitespace = view.whitespace
+    view.prefs.auto_close = view.auto_close
+    view.prefs.minimap = view.minimap
+    view.prefs.wrap = view.wrap
+    move view
+}
+
+fn settings(s: Workbench) -> Vec<Choice> {
+    if !s.scoped_editor() { return settings_list(s) }
+    let id = settings_language(s.prompt.buffer.text())
+    let view = s.settings_snapshot(id)
+    let rows: Vec<Choice> = []
+    let all = settings_list(view)
+    for entry in move all {
+        if scoped_action(entry.action) { rows.push(move entry) }
+    }
+    move rows
+}
+
+fn Workbench.setting_index(s: Workbench, index: u64, key: Setting) -> u64 {
+    if index < s.choices.len() {
+        let options = key.values()
+        for i in 0..options.len() { if s.choices[index].shortcut == options[i] { return i } }
+    }
+    s.option_value(key)
+}
+
+// Read the candidate value from the same serializer used by user profiles.
+// Only the chosen key is published. In particular, no inherited value is
+// copied to the workspace when a single setting changes.
+fn Workbench.scoped_edit(mut s: Workbench, action: Action, value: u64, text: str = "") needs { std.sys.Fs } {
+    let id = settings_language(s.prompt.buffer.text())
+    if !scoped_action(action) || id.is_empty() && s.prompt.buffer.text().contains("@lang:") {
+        s.notice("Enter a language identifier after @lang:.")
+        return
+    }
+    let view = s.settings_snapshot(id)
+    match action {
+        .Setting(key) => view.change_setting(key, value)
+        .ToggleAutoClose => view.prefs.auto_close = !view.prefs.auto_close
+        .ToggleWrap => view.prefs.wrap = !view.prefs.wrap
+        .ToggleMinimap => view.prefs.minimap = !view.prefs.minimap
+        .ToggleTrim => view.prefs.trim = !view.prefs.trim
+        .ToggleWhitespace => view.prefs.whitespace = !view.prefs.whitespace
+        .SettingFont => {
+            if value < 8 || value > 40 { s.notice("Font size must be between 8 and 40 pixels."); return }
+            view.prefs.font_size = value
+        }
+        .LineHeight => {
+            if (value < 8 && text != "0") || value > 200 { s.notice("Use 0 for automatic line height or a value from 8 to 200 pixels."); return }
+            view.prefs.line_height = value
+        }
+        .FontFamily => {
+            if !text.is_empty() && font_names(text).is_empty() { s.notice("Enter an installed font family or a comma-separated fallback list."); return }
+            view.prefs.font_family = if text.is_empty() { DEFAULT_EDITOR_FONT } else { text.clone() }
+        }
+        _ => return
+    }
+    let key = setting_id(action)
+    let doc = std.json.Value.parse(view.prefs.settings_json()) ?? return
+    let field = doc.get(key) ?? return
+    let section = if id.is_empty() { "" } else { "[$id]" }
+    let _ = s.write_setting(s.settings_workspace, section, key, field.encode())
+}

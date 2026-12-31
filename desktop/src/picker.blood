@@ -1,0 +1,468 @@
+namespace bloodedit
+
+fn is_find(mode: Mode) -> bool { mode == .Find || mode == .Replace }
+fn is_dialog(mode: Mode) -> bool { mode == .WorkspaceTrust || mode == .ConfirmMerge || mode == .ConfirmUndo || mode == .ConfirmVersion || mode == .ConfirmExtension || mode == .ConfirmBranch || mode == .ConfirmTrash || mode == .ConfirmMove || mode == .ConfirmCommit || mode == .ConfirmDebug || mode == .Review || mode == .Unsaved || mode == .Conflict || mode == .ConfirmReload || mode == .ConfirmRun }
+fn is_name(mode: Mode) -> bool { mode == .NewFile || mode == .NewFolder || mode == .Rename }
+
+fn Workbench.cancel(mut s: Workbench) {
+    s.history.flush()
+    if s.word_refs.active { s.word_refs = WordReferences {} }
+    if !s.documentation.plain.is_empty() { s.documentation = DocumentationHover {} }
+    s.dismiss_color()
+    s.park_preferences()
+    if s.mode == .Branches || s.mode == .NewBranch || s.mode == .ConfirmBranch { s.checkout = BranchPicker {} }
+    if s.mode == .ConfirmUndo { s.transactions.prompt = UndoPrompt {} }
+    if s.mode == .ConfirmExtension { s.vsix = .None }
+    if s.mode == .ConfirmMove { s.drop_files = CutItem {} }
+    if s.mode == .ConfirmTrash { s.recycle = false; s.recycle_files = CutItem {} }
+    s.stop_preview()
+    if s.mode == .AllSymbols { s.work.symbols = SymbolIndex {} }
+    if s.mode == .References { s.peek = LocationPeek {} }
+    if s.mode == .Change { s.hunk = HunkPreview {} }
+    if s.mode == .Marker { s.marker = ProblemWidget {} }
+    s.issue_hover = IssueHover {}
+    if s.mode == .QuickFix { s.fixes = FixMenu {} }
+    s.review_atomic = false
+    s.review_compact = false
+    s.refactor = RefactorPanel {}
+    if is_name(s.mode) { s.focus_tree = s.return_tree }
+    s.find_scope = .None
+    s.find_initial = .None
+    s.assist = Assist {}
+    s.mode = .Normal
+    s.crumb_symbols = false
+    s.options_row = .None
+    s.review.clear()
+    s.input = 0
+    s.mark = ""
+    s.hits.clear()
+    s.find_bad = false
+    s.find_zone = false
+    s.find_marks.clear()
+    s.choices.clear()
+    s.closing = false
+    s.closing_all = false
+    s.keep_other = false
+    s.only_right = false
+    s.after_save_close = false
+    s.status = ""
+    s.chord = false
+    s.keymap.prefix = ""
+    s.stop_binding()
+    s.drag = .None
+}
+
+fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
+    s.history.flush()
+    if s.docked && mode != s.mode { s.park_preferences() }
+    if mode == .Keybindings { s.stop_binding(); s.keymap.row_focus = false }
+    s.stop_preview()
+    s.assist = Assist {}
+    if !is_find(mode) || !is_find(s.mode) {
+        s.find_zone = false
+        s.find_marks.clear()
+        s.find_scope = .None
+        s.find_initial = if is_find(mode) && s.has_file() && !s.tabs[s.active].model.primary().empty() {
+            .Some(s.tabs[s.active].model.primary())
+        } else { .None }
+    }
+    if mode == .Settings && s.mode != .Settings { s.settings_workspace = false; s.settings_tree = SettingTree {} }
+    s.mode = mode
+    s.crumb_symbols = false
+    s.options_row = .None
+    s.prompt = editor.Model.new(text)
+    s.input = 0
+    s.selected = 0
+    s.first = 0
+    s.focus_tree = false
+    s.status = ""
+    s.hits.clear()
+    s.mark = ""
+    s.choices.clear()
+    if mode == .QuickOpen { s.index_files() }
+    if mode == .AllSymbols { s.workspace_symbols() }
+    if mode == .Symbols && !s.can_request(.Symbols) { s.sync_symbols() }
+    if mode == .WorkspaceSearch {
+        s.side = .Search
+        s.side_visible = true
+        s.replacement = editor.Model.new(s.work.replacement)
+        s.work.needle = text.clone()
+        s.begin_search()
+    }
+    if mode is .Menu(index) {
+        s.menu_hot = false
+        let list = if index == 2 { s.selection_menu() } else if index == 20 { s.account_menu() }
+            else if index == 29 { s.extension_menu() }
+            else if index == 30 { s.outline_menu() }
+            else if index == 34 { s.server_menu() }
+            else if index >= 31 && index <= 33 { s.history_menu(index) }
+            else if index == 9 || index == 10 || index == 11 { s.context_items(index) } else { menu_items(index) }
+        if index == 8 {
+            let count = menu_count(s.width)
+            if count > 0 && count < 8 {
+                list.clear()
+                for i in count..8u64 { list.push(item(MENU_NAMES[i], .Menu(i))) }
+            }
+        }
+        s.customize(mut list)
+        s.choices = move list
+        return
+    }
+    if !text.is_empty() {
+        if mode == .GoLine || mode == .Settings { s.prompt.navigate(.Bottom, false) }
+        else { s.prompt.select_all() }
+        if mode == .Rename {
+            let suffix = ext(text)
+            if !suffix.is_empty() && suffix.len() + 1 < text.len() {
+                s.prompt.select(editor.Selection { anchor: 0, caret: text.len() - suffix.len() - 1 })
+            }
+        }
+    }
+    if is_find(mode) {
+        s.last_find = text.clone()
+        s.update_find(true)
+    } else { s.filter_choices(true) }
+}
+
+fn Workbench.max_choices(s: Workbench) -> u64 {
+    if s.crumb_open() {
+        let room = std.f32.max(1.0, s.height - s.crumb_box(s.dimensions()).y - 60.0)
+        return std.num.clamp((room / ROW).to_u64(), 1u64, 18u64)
+    }
+    if s.mode == .ExtensionFilter { return std.num.max(1u64, (std.f32.max(1.0, s.height - (if s.addons.grouped() { 214.0f32 } else { 133.0f32 })) / 72.0).to_u64()) }
+    if s.docked && s.mode == .Settings { return settings_capacity(s.dimensions().area.h) }
+    if s.docked && s.mode == .Keybindings { return key_capacity(s.dimensions().area.h) }
+    if s.mode == .Keybindings { return key_rows(s.width, s.height, s.max_settings) }
+    if s.mode == .Settings { return settings_rows(s.width, s.height, s.max_settings) }
+    if s.mode == .Snippets { return std.num.clamp((std.f32.max(1.0, s.height - 98.0) / 44.0).to_u64(), 1u64, 7u64) }
+    if s.mode == .Branches { return std.num.clamp((std.f32.max(1.0, s.height - 98.0) / 43.0).to_u64(), 2u64, 14u64) }
+    if s.mode is .Menu(_) { return std.num.clamp(((s.height - 46.0) / 28.0).to_u64(), 2u64, 32u64) }
+    let count = 14u64
+    std.num.min(count, std.num.max(2u64, (std.f32.max(1.0, s.height - 98.0) / ROW).to_u64()))
+}
+
+fn Workbench.select_choice(mut s: Workbench, index: u64, initial: bool = false) {
+    let limit = s.max_choices()
+    let count = if s.mode == .WorkspaceSearch { s.work.results.len() } else if s.mode == .ExtensionFilter { s.addons.matches.len() } else { s.choices.len() }
+    if count == 0 { s.first = 0; s.selected = 0; if s.mode == .Symbols { s.stop_preview() }; return }
+    s.selected = std.num.min(index, count - 1)
+    if s.selected < s.first { s.first = s.selected }
+    if s.selected >= s.first + limit { s.first = s.selected - limit + 1 }
+    if s.mode == .WorkspaceSearch { let result = s.selected; s.locate_result(result) }
+    if s.mode == .ExtensionFilter { s.language_top = s.first }
+    if s.mode == .Symbols && s.has_file() {
+        if initial && s.prompt.buffer.len() == 0 { s.stop_preview(); return }
+        let at = s.tabs[s.active].model.buffer.offset(s.choices[s.selected].pos)
+        s.preview_position(.Some(at))
+    }
+}
+
+fn Workbench.step_choice(mut s: Workbench, down: bool, page: bool = false) {
+    let count = if s.mode == .WorkspaceSearch { s.work.results.len() } else if s.mode == .ExtensionFilter { s.addons.matches.len() } else { s.choices.len() }
+    if count == 0 { return }
+    if s.mode == .ExtensionFilter && !s.extension_selected { s.extension_selected = true; s.select_choice(if down { 0u64 } else { count - 1 }); return }
+    if s.mode == .Symbols && s.preview_jump.target.is_none() { s.select_choice(if down { 0u64 } else { count - 1 }); return }
+    let step = if page { s.max_choices() } else { 1u64 }
+    let index = if down {
+        if s.selected + 1 >= count { 0u64 } else { std.num.min(count - 1, s.selected + step) }
+    } else if s.selected == 0 { count - 1 } else { s.selected - std.num.min(step, s.selected) }
+    s.select_choice(index)
+}
+
+fn Workbench.quick_folder(s: Workbench, path: str) -> str { s.tree.quick_folder(path) }
+
+fn Explorer.quick_folder(tree: Explorer, path: str) -> str {
+    if path.is_empty() { return "" }
+    let dir = parent(path)
+    if tree.grouped() && tree.in_workspace(dir) { return tree.relative(dir) }
+    if same_path(dir, tree.root) { return "" }
+    if in_folder(dir, tree.root) && dir.len() > tree.root.len() {
+        let start = tree.root.len()
+        if dir.byte(start) == 47 || dir.byte(start) == 92 { start += 1 }
+        return dir[start..].clone()
+    }
+    move dir
+}
+
+fn Workbench.file_choices(s: Workbench, needle: str) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    let found = Set.new<str>()
+    let opened: Vec<str> = []
+    for tab in s.tabs { opened.push(tab.name.clone()) }
+    let matches: Vec<u64> = []
+    if needle.is_empty() {
+        for j in 0..s.tabs.len() { matches.push(s.tabs.len() - 1 - j) }
+    } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        for hit in matcher.rank_lines(needle, opened.view_of(), 100, .Fuzzy) { matches.push(hit.index) }
+    }
+    for i in matches {
+        let tab = s.tabs[i]
+        list.push(Choice {
+            title: tab.name.clone(), action: .Tab(i), detail: s.quick_folder(tab.path), path: tab.path.clone()
+        })
+        let _ = found.insert(tab.path.clone())
+    }
+    if needle.is_empty() {
+        for path in s.recent {
+            if found.contains(path) { continue }
+            list.push(Choice { title: base(path), path: path.clone(), detail: s.quick_folder(path) })
+            let _ = found.insert(path.clone())
+        }
+    }
+    if !list.is_empty() {
+        list[0].group = "recently opened"
+        if needle.is_empty() { return move list }
+    }
+    let ranked: Vec<u64> = []
+    if needle.is_empty() {
+        for i in 0..std.num.min(100u64, s.work.files.len()) { ranked.push(i) }
+    } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        for hit in matcher.rank_lines(needle, s.work.files.view_of(), 100, .Fuzzy) { ranked.push(hit.index) }
+    }
+    for i in ranked {
+        let rel = s.work.files[i]
+        let path = s.work.path(i, s.tree.root)
+        if found.contains(path) { continue }
+        let name = base(path)
+        let detail = if rel.len() > name.len() { rel[0..rel.len() - name.len() - 1].clone() } else { "" }
+        list.push(Choice { title: move name, detail: move detail, path: move path })
+    }
+    move list
+}
+
+fn Workbench.filter_choices(mut s: Workbench, reset: bool) {
+    let term = s.prompt.buffer.text()
+    let index = if reset { 0u64 } else { s.selected }
+    if reset { s.first = 0 }
+    s.status = ""
+    if s.mode == .ExtensionFilter {
+        s.addons.search(term)
+        s.extension_selected = false
+        s.language_top = 0
+    } else if s.mode == .AllSymbols {
+        s.choices = s.workspace_choices(term)
+    } else if s.mode == .QuickOpen {
+        let (label, _, _) = file_symbol(term)
+        let (file, _) = goto_target(label)
+        s.choices = s.file_choices(file)
+    } else if s.mode == .GoLine {
+        s.prompt_for_line(term)
+    } else {
+        let all: Vec<Choice> = match s.mode {
+            .Commands => s.command_list(false)
+            .Branches => s.checkout.menu()
+            .NewBranch => [item("Create the branch from '${s.checkout.target}'", .NewBranch)]
+            .Profiles => s.profiles.items.clone()
+            .OpenRecent => s.recent_items()
+            .HistoryFiles | .HistoryEntries => s.versions.picker.clone()
+            .NameVersion => [item("Press Enter to confirm or Escape to cancel", .None)]
+            .ImageZoom => image_zooms()
+            .EditorKind => s.editor_kinds()
+            .NewProfile => [item(if s.profiles.template.is_some() { "Import settings and keyboard shortcuts in a new window" } else { "Create a new profile in a separate window" }, .CreateProfile)]
+            .Keybindings => s.command_list(true)
+            .Settings => settings(s)
+            .Breadcrumbs => s.breadcrumbs.clone()
+            .Symbols => s.symbols.clone()
+            .References => s.choices.clone()
+            .TerminalProfiles | .TerminalSessions => s.console.choices(s.mode == .TerminalSessions)
+            .RemoveFolder => s.folder_choices()
+            .Tasks => s.task_choices()
+            .DebugConfig => s.debug_options()
+            .Snippets => s.snippet_choices()
+            .Theme => s.theme_menu()
+            .Encoding | .Eol | .Indent => preferences(s.mode)
+            .Language | .AssociateLanguage | .SettingsLanguage => s.language_choices(!term.is_empty())
+            _ => return
+        }
+        if s.mode == .Settings { filter_settings(mut all, mut term) }
+        if s.mode == .Keybindings { filter_bindings(mut all, mut term) }
+        if term.is_empty() || s.mode == .NewProfile || s.mode == .NewBranch || s.mode == .NameVersion { s.choices = move all }
+        else {
+            let matcher = fuzzy.Matcher.new(.Insensitive)
+            let labels: Vec<str> = []
+            for choice in all {
+                if s.mode == .OpenRecent {
+                    let path = choice.path.replace("\\", "/")
+                    if term.contains("/") || term.contains("\\") || std.text.lower(path).contains(std.text.lower(term)) { labels.push(move path) }
+                    else { labels.push(choice.title.clone()) }
+                    continue
+                }
+                let suffix = if s.mode == .Keybindings || s.mode == .Settings || s.mode == .Snippets { " ${choice.path} ${choice.group}" } else { "" }
+                labels.push("${choice.title} ${choice.detail} ${choice.shortcut}$suffix")
+            }
+            s.choices.clear()
+            if s.mode == .OpenRecent { term = term.replace("\\", "/") }
+            for hit in matcher.rank_lines(term, labels.view_of(), 100, .Fuzzy) {
+                s.choices.push(all[hit.index].clone())
+            }
+        }
+    }
+    if s.mode == .Settings { s.group_settings() }
+    if s.mode == .OpenRecent && reset && term.is_empty() && s.choices.len() > 1 &&
+        same_path(s.choices[0].path, s.tree.identity()) { index = 1 }
+    if s.mode == .Theme && term.is_empty() {
+        for i in 0..s.choices.len() { if s.choices[i].title == s.theme_name { index = i; break } }
+    }
+    s.select_choice(index, true)
+}
+
+fn Workbench.selected_text(s: Workbench) -> str {
+    if !s.has_file() { return "" }
+    let m = s.tabs[s.active].model
+    if !m.primary().empty() && m.primary().hi() - m.primary().lo() < 4096 { return m.selected() }
+    let word = m.buffer.word_at(m.caret())
+    if word.hi() - word.lo() >= 4096 { return "" }
+    m.buffer.slice(word.lo(), word.hi())
+}
+
+fn Workbench.update_find(mut s: Workbench, select: bool) {
+    s.find_marks.clear()
+    s.hits.clear()
+    s.find_bad = false
+    if !s.has_file() || s.last_find.is_empty() { return }
+    let .Some(q) = editor.Query.compile(s.last_find, s.options) else { s.find_bad = true; return }
+    let index = s.active
+    let start = s.tabs[index].model.primary().lo()
+    s.hits = q.collect(s.tabs[index].model.buffer.text(), RESULT_LIMIT, s.find_scope)
+    if is_find(s.mode) {
+        let b = s.tabs[index].model.buffer
+        let previous: u64 = 0
+        for hit in s.hits {
+            let line = b.line_at(hit.lo())
+            let last = b.line_at(std.num.max(hit.lo(), hit.hi().saturating_sub(1)))
+            if previous < last { s.find_marks.push(SearchMark { line, last, selection: hit }); previous = last }
+        }
+    }
+    s.selected = 0
+    for i in 0..s.hits.len() {
+        if s.hits[i].lo() >= start { s.selected = i; break }
+    }
+    if select && !s.hits.is_empty() {
+        s.tabs[index].model.select(s.hits[s.selected])
+        s.reveal_match()
+    }
+}
+
+fn Workbench.reveal_match(mut s: Workbench) {
+    if is_find(s.mode) && s.has_file() {
+        let i = s.active
+        let hit = s.tabs[i].model.primary()
+        let line = s.tabs[i].model.buffer.line_at(hit.lo())
+        let space = if s.mode == .Replace { 66.0f32 } else { 37.0f32 }
+        let padding = (space / s.dimensions().line_h).to_u64() + 1
+        if line <= padding { s.find_zone = true }
+        else if line <= s.tabs[i].top + padding { s.tabs[i].top = std.num.max(1u64, line - padding) }
+    }
+    s.reveal()
+}
+
+fn Workbench.find_step(mut s: Workbench, forward: bool) {
+    if !s.has_file() { return }
+    if s.last_find.is_empty() { s.last_find = s.selected_text() }
+    if s.hits.is_empty() { s.update_find(false) }
+    let n = s.hits.len()
+    if n == 0 { return }
+    let sel = s.tabs[s.active].model.primary()
+    if forward {
+        s.selected = 0
+        for i in 0..n {
+            if s.hits[i].lo() >= sel.hi() && s.hits[i] != sel { s.selected = i; break }
+        }
+    } else {
+        s.selected = n - 1
+        for i in 0..n {
+            let j = n - i - 1
+            if s.hits[j].hi() <= sel.lo() && s.hits[j] != sel { s.selected = j; break }
+        }
+    }
+    s.tabs[s.active].model.select(s.hits[s.selected])
+    s.reveal_match()
+    if !is_find(s.mode) { s.hits.clear() }
+}
+
+fn Workbench.replace_matches(mut s: Workbench, all: bool) {
+    if !s.has_file() || s.hits.is_empty() { return }
+    if s.tabs[s.active].readonly { s.notice("This editor is read-only."); return }
+    let text = s.replacement.buffer.text()
+    let i = s.active
+    let .Some(q) = editor.Query.compile(s.last_find, s.options) else { return }
+    let before = s.tabs[i].model.buffer.len()
+    if all {
+        let n = s.tabs[i].model.replace_all(q, text, s.find_scope)
+        if n == 0 { s.notice("No changes were made."); return }
+        s.notice("Replaced $n matches.")
+    } else {
+        let hit = s.hits[s.selected]
+        let .Some(value) = q.replacement(s.tabs[i].model.buffer.text(), hit, text) else { s.notice("Cannot expand this replacement."); return }
+        let _ = s.tabs[i].model.replace(hit.lo(), hit.hi(), value)
+    }
+    if s.find_scope is .Some(range) {
+        let after = s.tabs[i].model.buffer.len()
+        let hi = if after >= before { range.hi() + (after - before) } else { range.hi() - std.num.min(range.hi(), before - after) }
+        s.find_scope = .Some(editor.Selection { anchor: range.lo(), caret: hi })
+        s.find_initial = s.find_scope
+    } else { s.find_initial = .None }
+    s.changed()
+    s.update_find(true)
+}
+
+fn Workbench.prompt_changed(mut s: Workbench, remember: bool = true) {
+    if s.mode == .Keybindings { s.keymap.row_focus = false }
+    if remember { s.record_query() }
+    if s.mode == .TerminalFind { s.search_terminal(); return }
+    if s.mode == .DebugFilter || s.mode == .DebugFind { s.debug_prompt(); return }
+    if s.mode == .ProblemFilter {
+        s.problems.query = s.prompt.buffer.text()
+        s.problems.selected = 0
+        s.problem_top = 0
+        return
+    }
+    if s.mode == .NewBranch { s.status = "" }
+    if is_name(s.mode) { s.status = ""; return }
+    if s.mode == .SearchFilter {
+        if s.input == 1 { s.work.exclude = s.replacement.buffer.text() }
+        else { s.filter = s.prompt.buffer.text() }
+        s.selected = 0
+        s.begin_search()
+        return
+    }
+    if s.input == 1 {
+        if s.mode == .WorkspaceSearch { s.work.replacement = s.replacement.buffer.text() }
+        return
+    }
+    let text = s.prompt.buffer.text()
+    if is_find(s.mode) { s.last_find = move text; s.update_find(true); return }
+    if s.mode == .WorkspaceSearch {
+        s.work.needle = move text
+        s.selected = 0
+        s.begin_search()
+        return
+    }
+    if s.mode == .QuickOpen && (text.starts_with(">") || text.starts_with("@") || text.starts_with("#") || text.starts_with(":")) {
+        let next: Mode = if text.starts_with(">") { .Commands } else if text.starts_with("@") { .Symbols } else if text.starts_with("#") { .AllSymbols } else { .GoLine }
+        s.pick(next, text[1..].clone())
+        return
+    }
+    s.filter_choices(true)
+}
+
+fn Workbench.changed(mut s: Workbench) {
+    s.clear_inline()
+    if !s.has_file() { return }
+    s.assist = Assist {}
+    if s.active_options().auto_save { s.save_ticks = 3 }
+    s.edit_search(s.active)
+    if s.tabs[s.active].lines.baseline.is_some() { s.lines_due = s.now_ns + 120000000 }
+    s.tabs[s.active].preview = false
+    if s.split == .Some(s.active) {
+        s.other.sel = s.tabs[s.active].model.tracked ?? s.tabs[s.active].model.primary()
+        s.other.top = std.num.min(s.other.top, s.tabs[s.active].model.buffer.lines())
+    }
+    s.tabs[s.active].diagnose()
+    s.problem_top = 0
+    s.mark = ""
+    if s.outline || s.aux.showing(.Outline) { s.sync_symbols() }
+    s.reveal()
+}

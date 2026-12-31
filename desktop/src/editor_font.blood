@@ -1,0 +1,101 @@
+namespace bloodedit
+
+const DEFAULT_EDITOR_FONT: str = "Consolas, 'Courier New', monospace"
+const CUSTOM_CODE: u8 = 20
+const CUSTOM_BOLD: u8 = 21
+
+struct EditorFont {
+    list: str = DEFAULT_EDITOR_FONT
+    selected: str = ""
+    em: f32 = 0.5498047
+    face: u8 = CODE
+    strong: u8 = BOLD_CODE
+}
+
+// Blood also accepts a filesystem path as a font spec. Settings must
+// never cause an arbitrary font file in a workspace to be opened.
+fn font_names(list: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if list.len() > 512 { return move names }
+    for raw in list.split(",") {
+        let name = raw.trim().clone()
+        if name.len() > 2 && (name.byte(0) == 39 || name.byte(0) == 34) && name.byte(name.len() - 1) == name.byte(0) {
+            name = name[1..name.len() - 1].trim().clone()
+        }
+        if name.is_empty() || name.len() > 96 { continue }
+        let safe = true
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if b < 32 || b == 34 || b == 47 || b == 58 || b == 92 || b == 39 || b == 127 { safe = false; break }
+        }
+        if !safe || name.starts_with(".") { continue }
+        let lower = std.text.lower(name)
+        if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") ||
+            lower.ends_with(".woff") || lower.ends_with(".woff2") { continue }
+        names.push(move name)
+        if names.len() >= 12 { break }
+    }
+    move names
+}
+
+fn fixed_advance(host: u64, face: u8) -> Option<f32> needs { ui.WindowHost } {
+    let cell = ui.WindowHost.measure_text(host, "0000000000000000", 24.0, face.to_u64(), "") / 16.0
+    let slim = ui.WindowHost.measure_text(host, "iiiiiiiiiiiiiiii", 24.0, face.to_u64(), "") / 16.0
+    let wide = ui.WindowHost.measure_text(host, "WWWWWWWWWWWWWWWW", 24.0, face.to_u64(), "") / 16.0
+    if !std.f32.is_finite(cell) || !std.f32.is_finite(slim) || !std.f32.is_finite(wide) ||
+        cell <= 4.0 || cell >= 32.0 || std.f32.abs(cell - slim) > 0.03 || std.f32.abs(cell - wide) > 0.03 { return .None }
+    .Some(cell / 24.0)
+}
+
+fn resolve_font(host: u64, list: str, regular: u8, bold_face: u8, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> EditorFont needs { ui.WindowHost } {
+    let next = EditorFont { list: list.clone() }
+    for name in font_names(list) {
+        let lower = std.text.lower(name)
+        if lower == "monospace" || (std.os.target() is .Windows && lower == "consolas") { next.selected = name.clone(); break }
+        let ok = false
+        let _ = runner.with_window(ui.app.MAIN) { mut w => ok = w.font(regular, name, 0) }
+        if !ok { continue }
+        let .Some(em) = fixed_advance(host, regular) else { continue }
+        next.face = regular
+        next.strong = regular
+        next.em = em
+        next.selected = name.clone()
+        let _ = runner.with_window(ui.app.MAIN) { mut w => ok = w.font(bold_face, name, ui.FACE_BOLD) }
+        if ok && fixed_advance(host, bold_face) is .Some(bold) && std.f32.abs(em - bold) < 0.001 {
+            next.strong = bold_face
+        }
+        break
+    }
+    move next
+}
+
+fn Workbench.font_for(s: Workbench, index: u64) -> str {
+    if index < s.tabs.len() && !s.tabs[index].font_override.is_empty() { return s.tabs[index].font_override.clone() }
+    s.font_family.clone()
+}
+
+fn Workbench.sync_font(mut s: Workbench, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    if s.host == 0 { return false }
+    let primary = s.font_for(s.active)
+    let secondary = if s.split is .Some(i) { s.font_for(i) } else { DEFAULT_EDITOR_FONT }
+    let changed = false
+    let missing = false
+    if primary != s.editor_font.list {
+        s.editor_font = resolve_font(s.host, primary, CUSTOM_CODE, CUSTOM_BOLD, mut runner)
+        missing = s.editor_font.selected.is_empty()
+        changed = true
+    }
+    if secondary != s.other_font.list {
+        s.other_font = if secondary == DEFAULT_EDITOR_FONT { EditorFont {} }
+            else { resolve_font(s.host, secondary, 23, 24, mut runner) }
+        if secondary != DEFAULT_EDITOR_FONT && s.other_font.selected.is_empty() { missing = true }
+        changed = true
+    }
+    if missing { s.notice("No installed fixed-width font matched. Using the default editor font.") }
+    if changed { s.reveal() }
+    changed
+}
+
+fn Workbench.line_pixels(s: Workbench) -> f32 { s.active_options().line_pixels() }
+
+fn type_setting(a: Action) -> bool { a == .SettingFont || a == .FontFamily || a == .LineHeight }

@@ -1,0 +1,184 @@
+namespace textmate
+
+// Rules live in an arena. Repository references may be recursive, point ahead
+// or refer to another grammar. Only flatten includes after indexing all roots.
+const RULE_LIMIT: u64 = 32768
+const SCANNER_LIMIT: u64 = 2048
+
+struct Capture {
+    group: u64
+    name: str
+    content: str
+    sub: u64 = 0
+}
+
+struct Rule {
+    name: str = ""
+    content: str = ""
+    entry: Key = Key {}
+    exit: Key = Key {}
+    dynamic: str = ""
+    starts: bool = false
+    single: bool = false
+    guard: bool = false
+    end_last: bool = false
+    enter_groups: Vec<Capture> = []
+    exit_groups: Vec<Capture> = []
+    children: Vec<u64> = []
+}
+
+struct Repository {
+    root: u64
+    outer: u64
+    entries: Map<str, u64> = Map.new()
+}
+
+struct RawRule {
+    repo: u64
+    include: str = ""
+    list: Vec<u64> = []
+}
+
+struct Compiler {
+    rules: Vec<Rule> = []
+    sources: Vec<RawRule> = []
+    roots: Map<str, u64> = Map.new()
+    repos: Vec<Repository> = []
+    expressions: Expressions = Expressions {}
+    size: u64 = 0
+}
+
+fn member(v: std.json.Value, key: str) -> str {
+    let .Some(s) = v.get_view(key) else { return "" }
+    s.as_str() ?? ""
+}
+
+fn Compiler.groups(mut c: Compiler, item: std.json.Value, key: str, repo: u64, depth: u64) -> Vec<Capture> {
+    let out: Vec<Capture> = []
+    let .Some(groups) = item.get_view(key) else { return out }
+    if groups is .Object { keys, values } {
+        for i in 0..std.num.min(256u64, keys.len()) {
+            let group = std.num.parse_u64(keys.get(i)) ?? continue
+            let raw = values.get(i)
+            let sub = if raw.get_view("patterns").is_some() { c.read(raw, repo, depth + 1, false) } else { 0u64 }
+            let cap = Capture { group, name: member(raw, "name"), content: member(raw, "contentName"), sub }
+            out.push(move cap)
+        }
+    }
+    out.sort_by(group_order)
+    out
+}
+
+fn group_order(a: Capture, b: Capture) -> Ordering { a.group.cmp(b.group) }
+
+fn Compiler.read(mut c: Compiler, raw: std.json.Value, parent: u64, depth: u64, root: bool) -> u64 {
+    if depth > 80 || c.rules.len() >= RULE_LIMIT || !raw.is_object() { return 0 }
+    let id = c.rules.len()
+    c.rules.push(Rule {})
+    c.sources.push(RawRule { repo: parent })
+    let repo = parent
+    if root || raw.get_view("repository").is_some() {
+        repo = c.repos.len()
+        let owner = if root { id } else { c.repos[parent].root }
+        c.repos.push(Repository { root: owner, outer: if root { repo } else { parent } })
+        if raw.get_view("repository") is .Some(block) && block is .Object { keys, values } {
+            for j in 0..keys.len() {
+                if c.rules.len() >= RULE_LIMIT { break }
+                let index = c.read(values.get(j), repo, depth + 1, false)
+                if index > 0 { c.repos[repo].entries.insert(keys.get(j).clone(), index) }
+            }
+        }
+    }
+    let source = RawRule { repo, include: member(raw, "include") }
+    if raw.get_view("patterns") is .Some(patterns) {
+        for i in 0..std.num.min(patterns.len(), SCANNER_LIMIT) {
+            let .Some(child) = patterns.at_view(i) else { continue }
+            let entry = c.read(child, repo, depth + 1, false)
+            if entry > 0 { source.list.push(entry) }
+        }
+    }
+    let name = member(raw, if root { "scopeName" } else { "name" })
+    let rule = Rule { name: move name, content: member(raw, "contentName") }
+    if !root && raw.get_view("match").is_some() {
+        rule.entry = c.expressions.intern(member(raw, "match"))
+        rule.single = true
+        rule.enter_groups = c.groups(raw, "captures", repo, depth)
+    } else if !root && raw.get_view("begin").is_some() {
+        rule.starts = true
+        rule.entry = c.expressions.intern(member(raw, "begin"))
+        rule.guard = raw.get_view("while").is_some()
+        let close = if rule.guard { "while" } else { "end" }
+        if raw.get_view(close).is_some() {
+            let pattern = member(raw, close)
+            if references(pattern) { rule.dynamic = move pattern }
+            else { rule.exit = c.expressions.intern(pattern) }
+        }
+        if raw.get_view("applyEndPatternLast") is .Some(last) { rule.end_last = last.as_bool() ?? (last.as_u64() ?? 0) != 0 }
+        let enter = if raw.get_view("beginCaptures").is_some() { "beginCaptures" } else { "captures" }
+        let exit = if rule.guard { "whileCaptures" } else { "endCaptures" }
+        if raw.get_view(exit).is_none() { exit = "captures" }
+        rule.enter_groups = c.groups(raw, enter, repo, depth)
+        rule.exit_groups = c.groups(raw, exit, repo, depth)
+    }
+    if root { c.roots.insert(rule.name.clone(), id) }
+    c.rules[id] = move rule
+    c.sources[id] = move source
+    id
+}
+
+fn Compiler.resolve(c: Compiler, home: u64, name: str) -> u64 {
+    let repo = home
+    if name == "\x24base" { return 1 }
+    if name == "\x24self" { return c.repos[repo].root }
+    let hash = name.find("#") ?? name.len()
+    if hash > 0 {
+        let target = c.roots.lookup(name[0..hash]) ?? return 0
+        if hash == name.len() { return target }
+        repo = c.sources[target].repo
+    }
+    let key = name[hash + 1..]
+    loop {
+        if c.repos[repo].entries.lookup(key) is .Some(id) { return id }
+        let outer = c.repos[repo].outer
+        if repo == outer { return 0 }
+        repo = outer
+    }
+}
+
+fn Compiler.expand(c: Compiler, id: u64, mut seen: Set<u64>, mut output: Vec<u64>, depth: u64) {
+    if id == 0 || depth > 128 || output.len() >= SCANNER_LIMIT || seen.contains(id) { return }
+    seen.insert(id)
+    let rule = c.rules[id]
+    if rule.single || rule.starts { output.push(id); return }
+    let source = c.sources[id]
+    if !source.include.is_empty() {
+        let dest = c.resolve(source.repo, source.include)
+        c.expand(dest, mut seen, mut output, depth + 1)
+    } else {
+        for child in source.list { c.expand(child, mut seen, mut output, depth + 1) }
+    }
+}
+
+fn build(grammars: [std.json.Value]) -> Option<Compiler> {
+    if grammars.len == 0 { return .None }
+    let c = Compiler {}
+    c.rules.push(Rule {})
+    c.sources.push(RawRule { repo: 0 })
+    for doc in grammars {
+        let scope = member(doc, "scopeName")
+        if scope.is_empty() { return .None }
+        if c.roots.lookup(scope).is_some() { continue }
+        if c.read(doc, 0, 0, true) == 0 { return .None }
+    }
+    for i in 1..c.rules.len() {
+        if c.sources[i].list.is_empty() { continue }
+        let out: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        for child in c.sources[i].list { c.expand(child, mut seen, mut out, 0) }
+        c.size += out.len()
+        if c.size > 1048576 { return .None }
+        c.rules[i].children = move out
+    }
+    if c.rules.len() < 2 || c.rules[1].children.is_empty() || c.expressions.patterns.is_empty() { return .None }
+    .Some(move c)
+}

@@ -1,0 +1,153 @@
+namespace bloodedit
+
+struct InspectorFrame {
+    id: str
+    file: str
+    name: str
+    line: u64
+    column: u64
+    scopes: std.json.Value
+    receiver: std.json.Value
+}
+
+fn NodeAdapter.stopped(mut a: NodeAdapter, params: std.json.Value) {
+    let calls = field(params, "callFrames")
+    let hit = field(params, "hitBreakpoints").len() != 0
+    a.epoch += 1
+    a.frames.clear()
+    a.objects.clear()
+    for i in 0..std.num.min(calls.len(), 100u64) {
+        let .Some(call) = calls.at_view(i) else { continue }
+        let loc = field(call, "location")
+        let script = string_field(loc, "scriptId")
+        let file = a.scripts.get_str(script) ?? (uri_file(string_field(call, "url")) ?? "")
+        // Hide runtime internals below user frames, but still let a step into
+        // native modules show its actual paused scope.
+        if file.is_empty() && i > 0 { continue }
+        let name = string_field(call, "functionName")
+        let line = (number_field(loc, "lineNumber") ?? 0) + 1
+        let column = (number_field(loc, "columnNumber") ?? 0) + 1
+        if i == 0 && !hit {
+            for point in a.points { if point.line == line && same_path(file, point.path) { hit = true; break } }
+        }
+        let id = string_field(call, "callFrameId")
+        let scopes = field(call, "scopeChain")
+        a.frames.push(InspectorFrame { id: move id, file: move file, scopes: move scopes, receiver: field(call, "this"), line, column,
+            name: if name.is_empty() { "(anonymous)" } else { move name } })
+    }
+    let first = !a.started
+    a.started = true
+    let reason = string_field(params, "reason")
+    if first && !a.entry && !hit && (reason == "Break on start" || reason == "other") {
+        a.post("Debugger.resume")
+        return
+    }
+    let label = if hit { "breakpoint" } else if first { "entry" }
+        else if reason == "exception" { "exception" } else { "step" }
+    a.event("stopped", "{\"threadId\":1,\"reason\":\"$label\"}")
+}
+
+fn NodeAdapter.stack_frames(a: NodeAdapter) -> str {
+    let frames = ""
+    for i in 0..a.frames.len() {
+        let f = a.frames[i]
+        if i > 0 { frames.push(",") }
+        frames.push("{\"id\":${i + 1},\"name\":${std.json.encode(f.name)},\"source\":{\"path\":${std.json.encode(f.file)}},\"line\":${f.line},\"column\":${f.column}}")
+    }
+    "{\"stackFrames\":[$frames]}"
+}
+
+fn NodeAdapter.ref(mut a: NodeAdapter, object: std.json.Value) -> u64 {
+    let id = string_field(object, "objectId")
+    if id.is_empty() || a.objects.len() >= 50000 { return 0 }
+    a.objects.push(move id)
+    a.objects.len()
+}
+
+fn NodeAdapter.scopes(mut a: NodeAdapter, frame: u64) -> str {
+    if frame == 0 || frame > a.frames.len() { return "{\"scopes\":[]}" }
+    let scope = a.frames[frame - 1].scopes.clone()
+    let scopes = ""
+    for i in 0..std.num.min(scope.len(), 64u64) {
+        let .Some(item) = scope.at_view(i) else { continue }
+        let kind = string_field(item, "type")
+        let name = match kind {
+            "local" => "Local: ${a.frames[frame - 1].name}", "closure" => "Closure", "global" => "Global", "module" => "Module"
+            "block" => "Block", "script" => "Script", "catch" => "Catch", _ => kind.clone()
+        }
+        let id = a.ref(field(item, "object"))
+        if kind == "local" { a.receiver_for.insert(id, frame - 1) }
+        if !scopes.is_empty() { scopes.push(",") }
+        scopes.push("{\"name\":${std.json.encode(name)},\"variablesReference\":$id}")
+    }
+    "{\"scopes\":[$scopes]}"
+}
+
+fn inspector_value(object: std.json.Value) -> str {
+    if object.get_view("preview") is .Some(preview) && string_field(preview, "subtype") == "array" {
+        return array_preview(preview)
+    }
+    let text = string_field(object, "unserializableValue")
+    if !text.is_empty() { return text }
+    let desc = string_field(object, "description")
+    if !desc.is_empty() { return limited(desc, 4096) }
+    if object.get_view("value") is .Some(v) { return limited(v.encode(), 4096) }
+    "undefined"
+}
+
+fn array_preview(preview: std.json.Value) -> str {
+    let label = string_field(preview, "description")
+    let size = if label.starts_with("Array(") && label.ends_with(")") { label[5..].clone() } else { label.clone() }
+    let members = field(preview, "properties")
+    let values = ""
+    for i in 0..std.num.min(members.len(), 8u64) {
+        let .Some(child) = members.at_view(i) else { continue }
+        if !values.is_empty() { values.push(", ") }
+        let kind = string_field(child, "type")
+        let content = limited(string_field(child, "value"), 128)
+        if kind == "object" && content == "Object" { values.push("{…}") }
+        else if kind == "string" { values.push(std.json.encode(content)) }
+        else { values.push(content) }
+    }
+    if members.len() > 8 || (field(preview, "overflow").as_bool() ?? false) { values.push(", …") }
+    "$size [$values]"
+}
+
+struct InspectedProperty { name: str, display: str, id: u64 }
+
+fn property_order(a: InspectedProperty, b: InspectedProperty) -> Ordering {
+    let n1 = std.num.parse_u64(a.name) ?? 0xffffffffffffffffu64
+    let n2 = std.num.parse_u64(b.name) ?? 0xffffffffffffffffu64
+    if n1 != n2 { return if n1 < n2 { .Less } else { .Greater } }
+    a.name.cmp(b.name)
+}
+
+fn NodeAdapter.properties(mut a: NodeAdapter, list: std.json.Value, parent: u64 = 0) -> str {
+    let vars: Vec<InspectedProperty> = []
+    let local = a.receiver_for.get_cloned(parent)
+    for i in 0..std.num.min(list.len(), 500u64) {
+        let .Some(item) = list.at_view(i) else { continue }
+        let name = limited(string_field(item, "name"), 1024)
+        let object = field(item, "value")
+        if local.is_some() && object.is_null() && !item.get_view("get").is_some() { continue }
+        // Inspect descriptors without invoking user-defined property getters.
+        let display = if item.get_view("get").is_some() && object.is_null() { "<getter>" } else { inspector_value(object) }
+        let id = a.ref(object)
+        vars.push(InspectedProperty { name: move name, display: move display, id })
+    }
+    if local is .Some(i) && i < a.frames.len() {
+        let receiver = a.frames[i].receiver.clone()
+        if !receiver.is_null() {
+            let display = inspector_value(receiver)
+            let id = a.ref(receiver)
+            vars.push(InspectedProperty { name: "this", display: move display, id })
+        }
+    }
+    vars.sort_by(property_order)
+    let rows = ""
+    for item in vars {
+        if !rows.is_empty() { rows.push(",") }
+        rows.push("{\"name\":${std.json.encode(item.name)},\"value\":${std.json.encode(item.display)},\"variablesReference\":${item.id}}")
+    }
+    move rows
+}

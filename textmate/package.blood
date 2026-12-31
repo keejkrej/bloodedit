@@ -1,0 +1,6 @@
+Package {
+    name: "textmate"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "regex", source: .Blood }]
+}

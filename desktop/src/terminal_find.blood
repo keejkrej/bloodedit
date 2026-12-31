@@ -1,0 +1,113 @@
+namespace bloodedit
+
+struct TerminalFind {
+    needle: str = ""
+    hits: Vec<vt.SearchMatch> = []
+    at: u64 = 0
+    truncated: bool = false
+}
+
+fn Workbench.find_terminal(mut s: Workbench) {
+    if !s.console.active() { s.notice("Open a terminal to search its scrollback."); return }
+    s.panel_open(.Terminal, false)
+    let query = s.console.find.needle.clone()
+    s.pick(.TerminalFind, query)
+    s.search_terminal()
+}
+
+fn Workbench.search_terminal(mut s: Workbench) {
+    let i = s.console.current
+    if !s.console.active() { s.cancel(); return }
+    let q = s.prompt.buffer.text()
+    let results = TerminalFind { needle: q.clone() }
+    s.console.sessions[i].term.clear_selection()
+    if !q.is_empty() && q.len() <= 4096 {
+        let term = s.console.sessions[i].term
+        let search = term.search_start(q)
+        while term.search_step(mut search, 64, mut results.hits) == .Continue {
+            if results.hits.len() >= RESULT_LIMIT { results.truncated = true; break }
+        }
+        if !results.hits.is_empty() { results.at = results.hits.len() - 1 }
+    }
+    s.console.find = move results
+    s.reveal_terminal_hit()
+}
+
+fn Workbench.terminal_match(mut s: Workbench, forward: bool) {
+    let n = s.console.find.hits.len()
+    if !s.console.active() || s.mode != .TerminalFind || n == 0 { return }
+    let step = if forward { 1u64 } else { n - 1 }
+    s.console.find.at = (s.console.find.at + step) % n
+    s.reveal_terminal_hit()
+}
+
+fn Workbench.reveal_terminal_hit(mut s: Workbench) {
+    let i = s.console.current
+    let at = s.console.find.at
+    if at >= s.console.find.hits.len() { return }
+    let m = s.console.find.hits[at]
+    let term = s.console.sessions[i].term
+    let sb = term.scrollback_len()
+    let last = m.end_col.saturating_sub(1)
+    let rows = term.rows()
+    let cols = term.cols()
+    let top = std.num.min(sb, m.abs_row.saturating_sub(rows / 2))
+    let off = sb - top
+    let delta = off.to_i64() - term.viewport_offset().to_i64()
+    let selection = vt.Selection {
+        anchor: vt.AbsPoint.new(m.abs_row, m.start_col)
+        focus: vt.AbsPoint.new(m.abs_row + last / cols, last % cols)
+        kind: .Char
+    }
+    s.console.sessions[i].term.scroll(.Delta(delta))
+    s.console.sessions[i].term.set_selection(selection)
+}
+
+fn terminal_find_box(l: Layout) -> ui.Rect {
+    let r = l.panel
+    let width = std.f32.min(r.w - 8.0, 414.0)
+    rect(r.x + r.w - width - 5.0, r.y + 34.0, width, 34.0)
+}
+
+fn draw_terminal_find(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let r = terminal_find_box(l)
+    let field = field_box(l, .TerminalFind, 0)
+    let edge = r.x + r.w
+    let n = s.console.find.hits.len()
+    p.next()
+    shadow(mut p, r)
+    p.target(r, .Separator)
+    draw_field(mut p, field, s.prompt, "Find", "", true, false, 0)
+    let suffix = if s.console.find.truncated { "+" } else { "" }
+    let detail = if n > 0 { "${s.console.find.at + 1} of $n$suffix" } else { "No results" }
+    if r.w > 246.0 { p.text(rect(edge - 153.0, r.y, 81.0, 34.0), detail, t.text, 12.0) }
+    p.button(rect(edge - 72.0, r.y + 5.0, 22.0, 24.0), "arrow-up", .PrevTerminalMatch)
+    p.button(rect(edge - 50.0, r.y + 5.0, 22.0, 24.0), "arrow-down", .NextTerminalMatch)
+    p.button(rect(edge - 28.0, r.y + 5.0, 22.0, 24.0), "close", .Dismiss)
+}
+
+test "terminal search selects Unicode hits across scrollback and wraps in both directions" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        let term = vt.Terminal.new(4, 30)
+        term.feed_str("orange 🍊\r\nitem 1\r\nitem 2\r\nitem 3\r\nitem 4\r\norange 🍊\r\n")
+        s.console.sessions.push(Console { name: "test", term: move term })
+        s.panel_open(.Terminal, false)
+        s.on_key(.Char { ch: 102 }, ui.Mods { cmd: true })
+        s.on_text("orange 🍊")
+        assert s.mode == .TerminalFind && s.console.find.hits.len() == 2 && s.console.find.at == 1
+        assert s.console.sessions[0].term.selected_text() == "orange 🍊"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.console.find.at == 0 && s.console.sessions[0].term.viewport_offset() > 0
+        assert s.console.sessions[0].term.selected_text() == "orange 🍊"
+        s.on_key(.Enter, ui.Mods { shift: true })
+        assert s.console.find.at == 1 && s.console.sessions[0].term.viewport_offset() == 0
+        let p = render(s, s.dimensions())
+        let field = field_box(s.dimensions(), .TerminalFind, 0)
+        assert p.hit(field.x + 5.0, field.y + 3.0) == .Input(0)
+        s.on_key(.Escape, ui.Mods {})
+        assert s.in_terminal()
+        assert s.console.sessions[0].input.is_empty()
+    }
+}

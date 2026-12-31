@@ -1,0 +1,301 @@
+namespace bloodedit
+
+@derive(Copy)
+struct SearchLine {
+    file: u64 = 0
+    line: u64 = 0
+    prefix: u64 = 0
+    skipped: u64 = 0
+    matched: bool = false
+}
+
+struct SearchPage {
+    needle: str
+    context: u64 = 1
+    enabled: bool = true
+    opts: editor.FindOptions = editor.FindOptions {}
+    include: str = ""
+    exclude: str = ""
+    use_ignore: bool = true
+    open_only: bool = false
+    changed_only: bool = false
+    files: Vec<str> = []
+    lines: Vec<SearchLine> = []
+}
+
+struct SearchBatch {
+    id: u64
+    project: str
+    context: u64
+    search: Workspace
+    text: str = ""
+    lines: Vec<SearchLine> = []
+    files: Vec<str> = []
+    marks: Vec<SearchMark> = []
+    cursor: u64 = 0
+    digits: u64 = 1
+    clipped: bool = false
+}
+
+fn SearchBatch.header(mut batch: SearchBatch) {
+    let count = batch.search.results.len()
+    let files = batch.search.matched
+    let matches = if count == 1 { "1 result" } else { "$count results" }
+    let sources = if files == 1 { "1 file" } else { "$files files" }
+    batch.text = "$matches - $sources\n"
+    batch.lines.push(SearchLine {})
+    batch.lines.push(SearchLine {})
+}
+
+fn SearchBatch.blank(mut batch: SearchBatch) {
+    batch.text.push("\n")
+    batch.lines.push(SearchLine {})
+}
+
+fn SearchBatch.source_line(mut batch: SearchBatch, b: editor.Buffer, number: u64, first: u64, stop: u64) {
+    let matched = first < stop
+    let prefix = "  "
+    let label = "$number"
+    while prefix.len() < batch.digits.saturating_sub(label.len()) + 2 { prefix.push(" ") }
+    prefix.push(label)
+    if matched { prefix.push(":") } else { prefix.push(" ") }
+    prefix.push(" ")
+    let start = b.start(number)
+    let end = b.end(number)
+    let from = start
+    if matched && end - start > 8192 {
+        let at = b.offset(batch.search.results[first].pos)
+        from = std.num.max(start, at.saturating_sub(96))
+        while from > start && !b.boundary(from) { from -= 1 }
+        if from > start { prefix.push("…") }
+    }
+    let to = std.num.min(end, from + 8192)
+    while to > from && !b.boundary(to) { to -= 1 }
+    let base_offset = batch.text.len() + prefix.len()
+    let row = batch.lines.len()
+    batch.lines.push(SearchLine {
+        file: batch.files.len(), line: number, prefix: prefix.len(), skipped: from - start, matched
+    })
+    batch.text.push(prefix)
+    batch.text.push(b.slice(from, to))
+    if to < end { batch.text.push("…") }
+    batch.text.push("\n")
+    for j in first..stop {
+        let result = batch.search.results[j]
+        let at = b.offset(result.pos)
+        let lo = std.num.max(at, from)
+        let hi = std.num.min(at + result.length, to)
+        if lo >= hi || !b.boundary(hi) { continue }
+        let left = base_offset + lo - from
+        batch.marks.push(SearchMark { line: row, selection: editor.Selection { anchor: left, caret: left + hi - lo } })
+    }
+}
+
+fn result_end_line(b: editor.Buffer, hit: Choice) -> u64 {
+    let last = b.offset(hit.pos) + hit.length.saturating_sub(1)
+    b.line_at(last)
+}
+
+// Merge overlapping context ranges and print a source line just once even
+// when it contains several matches. The line map retains all jump targets.
+fn SearchBatch.add_file(mut batch: SearchBatch, b: editor.Buffer, first: u64, stop: u64) {
+    batch.blank()
+    batch.digits = "${result_end_line(b, batch.search.results[stop - 1])}".len()
+    batch.files.push(batch.search.results[first].path.clone())
+    batch.lines.push(SearchLine { file: batch.files.len() })
+    batch.text.push(batch.search.results[first].detail.replace("/", "\\"))
+    batch.text.push(":\n")
+    let next: u64 = 0
+    let cursor = first
+    let through: u64 = 0
+    while cursor < stop {
+        let line = batch.search.results[cursor].pos.line
+        if line > b.lines() { break }
+        let begin = std.num.max(1u64, line.saturating_sub(batch.context))
+        if next > 0 && next < begin { batch.blank() }
+        next = std.num.max(next, begin)
+        let end = std.num.min(b.lines(), line + batch.context)
+        while next <= end {
+            if batch.text.len() >= MAX_FILE - 16384 || batch.lines.len() > 100000 { batch.clipped = true; return }
+            // Non-overlapping hits permit one preceding match to continue
+            // on this row. It can end before another match on the same row.
+            let start = if next <= through { cursor - 1 } else { cursor }
+            while cursor < stop && batch.search.results[cursor].pos.line == next {
+                through = result_end_line(b, batch.search.results[cursor])
+                cursor += 1
+            }
+            batch.source_line(b, next, start, cursor)
+            if through >= next { end = std.num.min(b.lines(), through + batch.context) }
+            next += 1
+        }
+    }
+}
+
+fn SearchBatch.collect_lines(mut batch: SearchBatch, tabs: [Tab]) -> bool needs { std.sys.Fs } {
+    if batch.lines.is_empty() { batch.header() }
+    let count = batch.search.results.len()
+    let bytes = SEARCH_BYTES
+    for _ in 0..16u64 {
+        if batch.cursor >= count || batch.clipped || bytes == 0 { break }
+        let start = batch.cursor
+        let path = batch.search.results[start].path.clone()
+        while batch.cursor < count && batch.search.results[batch.cursor].path == path { batch.cursor += 1 }
+        let stop = batch.cursor
+        let index = for i in 0..tabs.len() { if same_path(tabs[i].path, path) { break i } } else { tabs.len() }
+        if index < tabs.len() {
+            bytes = bytes.saturating_sub(tabs[index].model.buffer.len())
+            batch.add_file(tabs[index].model.buffer, start, stop)
+        } else {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SEARCH_BYTES) ?? continue
+            bytes = bytes.saturating_sub(raw.len())
+            let decoded = editor.decode(raw.view_of(), .LF) ?? continue
+            let b = editor.Buffer.new(decoded.text)
+            batch.add_file(b, start, stop)
+        }
+    }
+    batch.cursor >= count || batch.clipped
+}
+
+fn Workbench.in_search_doc(s: Workbench) -> bool {
+    s.has_file() && s.tabs[s.active].search_page.is_some()
+}
+
+fn Workbench.search_document(mut s: Workbench) needs { std.sys.Fs } {
+    let title = if s.work.needle.is_empty() { "Search" } else { "Search: ${s.work.needle}" }
+    let page = SearchPage {
+        needle: s.work.needle.clone(), opts: s.work.opts, include: s.filter.clone(), exclude: s.work.exclude.clone()
+        use_ignore: s.work.use_ignore, open_only: s.work.open_only, changed_only: s.work.changed_only
+    }
+    let i = s.tabs.len()
+    s.tabs.push(Tab { path: "", name: move title, model: editor.Model.new(""), search_page: .Some(move page), readonly: true, lang: "search-result" })
+    s.activate(i)
+    s.focus_document(0)
+    if !s.work.needle.is_empty() { s.run_document(!s.work.scanning() && !s.work.canceled) }
+}
+
+fn Workbench.focus_document(mut s: Workbench, field: u64) {
+    if !s.in_search_doc() { return }
+    let .Some(page) = s.tabs[s.active].search_page else { return }
+    let needle = page.needle.clone()
+    let count = "${page.context}"
+    if s.mode != .SearchDocument {
+        s.pick(.SearchDocument, needle)
+        s.replacement = editor.Model.new(count)
+    }
+    s.input = field
+    if field == 1 { s.replacement.select_all() } else { s.prompt.select_all() }
+}
+
+fn Workbench.searching(s: Workbench, id: u64) -> bool {
+    for batch in s.searches { if batch.id == id { return true } }
+    false
+}
+
+fn Workbench.stop_searching(mut s: Workbench, id: u64) {
+    for i in 0..s.searches.len() {
+        if s.searches[i].id == id { let _ = s.searches.try_remove(i); return }
+    }
+}
+
+fn Workbench.run_document(mut s: Workbench, snapshot: bool) needs { std.sys.Fs } {
+    if !s.in_search_doc() { return }
+    let i = s.active
+    let id = s.doc_key(i)
+    s.stop_searching(id)
+    let .Some(page) = std.mem.replace(mut s.tabs[i].search_page, .None) else { return }
+    if s.mode == .SearchDocument {
+        page.needle = s.prompt.buffer.text()
+        let count = std.num.parse_u64(s.replacement.buffer.text().trim()) ?? page.context
+        page.context = std.num.min(20u64, count)
+        s.replacement = editor.Model.new("${page.context}")
+        s.replacement.navigate(.Bottom, false)
+    }
+    let context = if page.enabled { page.context } else { 0u64 }
+    let w = Workspace {
+        needle: page.needle.clone(), opts: page.opts, include_globs: search_patterns(page.include)
+        exclude_globs: search_patterns(page.exclude), use_ignore: page.use_ignore, open_only: page.open_only, changed_only: page.changed_only
+    }
+    s.tabs[i].search_page = .Some(move page)
+    w.query = editor.Query.compile(w.needle, w.opts)
+    s.find_bad = w.query.is_none() && !w.needle.is_empty()
+    if s.find_bad { s.notice("Invalid search pattern."); return }
+    s.tabs[i].name = if w.needle.is_empty() { "Search" } else { "Search: ${w.needle}" }
+    if snapshot {
+        w.results = s.work.results.clone()
+        w.matched = s.work.matched
+    } else if w.query.is_some() {
+        if w.changed_only { w.changes = s.changed_paths() }
+        w.from_tabs = w.open_only || s.tree.root.is_empty()
+        if w.from_tabs {
+            for tab in s.tabs {
+                if !tab.path.is_empty() && !tab.readonly { w.opened.push(tab.path.clone()) }
+            }
+        } else { w.index_files(s.tree) }
+    }
+    let project = s.tree.identity()
+    s.searches.push(SearchBatch { id, project: move project, context, search: move w })
+}
+
+fn Workbench.pump_searches(mut s: Workbench) needs { std.sys.Fs } {
+    let .Some(job) = s.searches.try_remove(0) else { return }
+    let .Some(i) = s.doc_index(job.id, "") else { return }
+    if job.project != s.tree.identity() || s.tabs[i].search_page.is_none() { return }
+    if job.search.scanning() {
+        job.search.walk_batch(s.tree)
+        if !s.io.active || job.search.from_tabs { let _ = job.search.search_batch(s.tree, s.tabs) }
+    }
+    if job.search.scanning() || !job.collect_lines(s.tabs) {
+        s.searches.push(move job)
+        return
+    }
+    let .Some(page) = std.mem.replace(mut s.tabs[i].search_page, .None) else { return }
+    page.lines = std.mem.replace(mut job.lines, [])
+    page.files = std.mem.replace(mut job.files, [])
+    s.tabs[i].search_page = .Some(move page)
+    s.tabs[i].search_marks = std.mem.replace(mut job.marks, [])
+    s.tabs[i].model = editor.Model.new(job.text)
+    s.tabs[i].model.folds.clear()
+    s.tabs[i].top = 1
+    s.tabs[i].left = 0
+    s.tabs[i].sub = 0
+    if s.active == i { s.hits.clear(); if is_find(s.mode) { s.update_find(false) } }
+    if job.clipped { s.notice("The search preview reached its size limit.") }
+}
+
+fn Workbench.document_option(mut s: Workbench, n: u64) needs { std.sys.Fs } {
+    if !s.in_search_doc() { return }
+    let i = s.active
+    let .Some(page) = std.mem.replace(mut s.tabs[i].search_page, .None) else { return }
+    if n == 0 { page.opts.sensitive = !page.opts.sensitive }
+    if n == 1 { page.opts.word = !page.opts.word }
+    if n == 2 { page.opts.regexp = !page.opts.regexp }
+    if n == 3 { page.enabled = !page.enabled }
+    s.tabs[i].search_page = .Some(move page)
+    s.run_document(false)
+}
+
+fn Workbench.follow_search_link(mut s: Workbench, at: u64, aside: bool) -> bool needs { std.sys.Fs } {
+    if !s.in_search_doc() { return false }
+    let origin = s.active
+    let tab = s.tabs[origin]
+    let .Some(page) = tab.search_page else { return false }
+    let line = tab.model.buffer.line_at(at)
+    if line >= page.lines.len() { return false }
+    let link = page.lines[line]
+    if link.file == 0 || link.file > page.files.len() { return false }
+    let file = page.files[link.file - 1].clone()
+    let column = link.skipped + at.saturating_sub(tab.model.buffer.start(line) + link.prefix)
+    s.remember()
+    if !s.open_file(file) { return true }
+    let i = s.active
+    if link.line > 0 {
+        let b = s.tabs[i].model.buffer
+        let n = std.num.min(link.line, b.lines())
+        let cursor = std.num.min(b.end(n), b.start(n) + column)
+        while cursor > 0 && !b.boundary(cursor) { cursor -= 1 }
+        s.tabs[i].model.select(editor.Selection.at(cursor))
+    }
+    if aside && s.split.is_none() && i != origin { s.create_group(origin, true) }
+    s.reveal()
+    true
+}

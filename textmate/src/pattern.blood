@@ -1,0 +1,144 @@
+namespace textmate
+
+// Model the two Oniguruma anchors that can be enabled independently by
+// the TextMate scanner. Leave escaped backslashes untouched.
+const FIRST: u64 = 1
+const ANCHOR: u64 = 2
+const PATTERN_LIMIT: u64 = 8192
+
+struct Pattern {
+    matcher: regex.PcreMatcher
+    anchor: bool
+}
+
+@derive(Copy)
+struct Key {
+    variants: [u64; 4] = [0, 0, 0, 0]
+}
+
+struct Expressions {
+    patterns: Vec<Pattern> = []
+    known: Map<str, Key> = Map.new()
+    refused: u64 = 0
+}
+
+fn has_pair(text: str, second: u8) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != 92 { i += 1; continue }
+        if text.byte(i + 1) == second { return true }
+        i += 2
+    }
+    false
+}
+
+fn substitute_anchors(text: str, first: bool, anchor: bool) -> str {
+    let result = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != 92 { i += 1; continue }
+        let next = text.byte(i + 1)
+        if (!first && next == 65) || (!anchor && next == 71) || next == 122 {
+            result.push(text[from..i])
+            result.push(if next == 122 { "$(?!\\n)(?<!\\n)" } else { "(?!)" })
+            from = i + 2
+        }
+        i += 2
+    }
+    result.push(text[from..])
+    result
+}
+
+fn Expressions.intern(mut store: Expressions, source: str) -> Key {
+    if store.known.lookup(source) is .Some(k) { return k }
+    if store.known.len() >= PATTERN_LIMIT || source.len() > 65536 { return Key {} }
+    let adapted = adapt_pattern(source)
+    let first = has_pair(adapted, 65)
+    let anchor = has_pair(adapted, 71)
+    let mask: u64 = (if first { FIRST } else { 0u64 }) + (if anchor { ANCHOR } else { 0u64 })
+    let key = Key {}
+    for flags in 0..4u64 {
+        let slot = flags & mask
+        if slot != flags { key.variants[flags] = key.variants[slot]; continue }
+        let pattern = substitute_anchors(adapted, flags & FIRST != 0, flags & ANCHOR != 0)
+        let matcher = compile(pattern) ?? {
+            store.refused += 1
+            continue
+        }
+        store.patterns.push(Pattern { matcher: move matcher, anchor: flags & ANCHOR != 0 })
+        key.variants[flags] = store.patterns.len()
+    }
+    store.known.insert(source.clone(), key)
+    key
+}
+
+fn references(text: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != 92 { i += 1; continue }
+        let next = text.byte(i + 1)
+        if next >= 48 && next <= 57 { return true }
+        i += 2
+    }
+    false
+}
+
+// A delimiter captured on a begin rule is data, never another program.
+fn quote_capture(value: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 128 && "\\-{}*+?|^$.,[]()# \t\n\r".contains(value[i..i+1]) {
+            out.push(value[start..i])
+            out.push("\\")
+            start = i
+        }
+    }
+    out.push(value[start..])
+    out
+}
+
+fn interpolate(source: str, text: str, groups: [Option<regex.Span>], delimiter: bool) -> str {
+    if !delimiter && !source.contains("$") { return source.clone() }
+    let marker = if delimiter { 92u8 } else { 36u8 }
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i + 1 < source.len() {
+        if source.byte(i) != marker { i += 1; continue }
+        if delimiter && source.byte(i + 1) == 92 { i += 2; continue }
+        let braced = !delimiter && source.byte(i + 1) == 123
+        let start = if braced { i + 2 } else { i + 1 }
+        let stop = start
+        while stop < source.len() && source.byte(stop) >= 48 && source.byte(stop) <= 57 { stop += 1 }
+        if stop == start { i += 1; continue }
+        let number = std.num.parse_u64(source[start..stop]) ?? groups.len
+        let transform = ""
+        if braced {
+            let close = source[stop..].find("}") ?? break
+            transform = source[stop..stop + close]
+            stop += close + 1
+        }
+        out.push(source[from..i])
+        if number < groups.len && groups[number] is .Some(range) &&
+            range.lo <= range.hi && range.hi <= text.len() && text.is_char_boundary(range.lo) && text.is_char_boundary(range.hi) {
+            let part = text[range.lo..range.hi]
+            if delimiter { out.push(quote_capture(part)) }
+            else {
+                let j: u64 = 0
+                while j < part.len() && part.byte(j) == 46 { j += 1 }
+                let name = part[j..]
+                if transform == ":/downcase" { out.push(std.text.lower(name)) }
+                else if transform == ":/upcase" { out.push(std.text.upper(name)) }
+                else { out.push(name) }
+            }
+        }
+        from = stop
+        i = stop
+        if out.len() > 8192 { return "" }
+    }
+    out.push(source[from..])
+    out
+}

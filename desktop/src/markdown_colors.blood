@@ -1,0 +1,158 @@
+namespace bloodedit
+
+// Markdown source is painted even for a partial viewport and for incomplete
+// syntax while typing. The preview separately uses md's block and inline AST.
+struct MarkdownTokens {
+    fence: u8 = 0
+    size: u64 = 0
+}
+
+priv fn md_span(mut spans: Vec<syntax.Span>, lo: u64, hi: u64, tone: syntax.Tone) {
+    if hi > lo { spans.push(syntax.Span { start: lo, end: hi, tone }) }
+}
+
+priv fn md_marker(text: str, i: u64, b: u8) -> u64 {
+    let end = i
+    while end < text.len() && text.byte(end) == b { end += 1 }
+    end - i
+}
+
+priv fn md_match(text: str, start: u64, b: u8, size: u64) -> Option<u64> {
+    let i = start
+    let end = std.num.min(start + 4096, text.len())
+    while i + size <= end {
+        if text.byte(i) == b && (size == 1 || md_marker(text, i, b) == size) { return .Some(i) }
+        i += if text.byte(i) == 92 { 2u64 } else { 1u64 }
+    }
+    .None
+}
+
+priv fn md_inline_spans(text: str, start: u64, base: syntax.Tone, mut spans: Vec<syntax.Span>) {
+    let pos = start
+    let i = start
+    // Keep arbitrarily long pasted lines linear and bounded.
+    if text.len() > 32768 { md_span(mut spans, start, text.len(), base); return }
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92 { i += 2; continue }
+        if b == 9 || b == 32 {
+            md_span(mut spans, pos, i, base)
+            let space = i
+            while i < text.len() && (text.byte(i) == 9 || text.byte(i) == 32) { i += 1 }
+            md_span(mut spans, space, i, .Space)
+            pos = i
+            continue
+        }
+        if b == 96 || b == 42 || b == 95 {
+            let size = md_marker(text, i, b)
+            if (b == 96 || size >= 2) && md_match(text, i + size, b, size) is .Some(close) {
+                md_span(mut spans, pos, i, base)
+                pos = close + size
+                md_span(mut spans, i, pos, if b == 96 { .Constant } else { .Variable })
+                i = pos
+                continue
+            }
+            i += size
+            continue
+        }
+        if b == 91 && md_match(text, i + 1, 93, 1) is .Some(close) && close > i + 1 {
+            md_span(mut spans, pos, i + 1, base)
+            md_span(mut spans, i + 1, close, .StringLit)
+            pos = close
+            i = close + 1
+            if i < text.len() && text.byte(i) == 40 && md_match(text, i + 1, 41, 1) is .Some(last) {
+                md_span(mut spans, pos, i + 1, base)
+                md_span(mut spans, i + 1, last, .Punctuation)
+                pos = last
+                i = last + 1
+            }
+            continue
+        }
+        i += 1
+    }
+    md_span(mut spans, pos, text.len(), base)
+}
+
+// Returns true for markup. Fenced code uses the same lexer as a source file.
+fn MarkdownTokens.line(mut m: MarkdownTokens, text: str, mut lexer: syntax.Lexer, mut state: ColorState, mut spans: Vec<syntax.Span>) -> bool {
+    let n = text.len()
+    let i = md_marker(text, 0, 32)
+    let b = if i < n { text.byte(i) } else { 0u8 }
+    let count = if b == 96 || b == 126 { md_marker(text, i, b) } else { 0u64 }
+    if i <= 3 && count >= 3 && (m.fence == 0 || (b == m.fence && count >= m.size && text[i + count..].trim().is_empty())) {
+        if m.fence != 0 { m.fence = 0; m.size = 0 }
+        else {
+            m.fence = b
+            m.size = count
+            let info = text[i + count..].trim().split(" ")
+            let lang = std.text.lower(info[0])
+            lexer = syntax.start(lang)
+            state = ColorState.new("code.$lang")
+        }
+        md_span(mut spans, 0, n, .Plain)
+        return true
+    }
+    if m.fence != 0 { syntax.lex_line(mut lexer, text, mut spans); return false }
+    md_span(mut spans, 0, i, .Space)
+    if i >= n { return true }
+    if b == 35 && i <= 3 {
+        let end = i + md_marker(text, i, 35)
+        if end - i <= 6 && (end == n || text.byte(end) == 32 || text.byte(end) == 9) {
+            md_span(mut spans, i, n, .Info)
+            return true
+        }
+    }
+    let base: syntax.Tone = .Plain
+    if b == 62 {
+        let end = i + md_marker(text, i, 62)
+        md_span(mut spans, i, end, .Comment)
+        i = end
+        base = .Addition
+    } else {
+        let end = i
+        if b == 42 || b == 43 || b == 45 { end += 1 }
+        else if b >= 48 && b <= 57 {
+            while end < n && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+            if end < n && (text.byte(end) == 46 || text.byte(end) == 41) { end += 1 } else { end = i }
+        }
+        if end > i && end < n && (text.byte(end) == 32 || text.byte(end) == 9) {
+            md_span(mut spans, i, end, .Property)
+            i = end
+        }
+    }
+    md_inline_spans(text, i, base, mut spans)
+    true
+}
+
+fn markdown_colors(spans: [syntax.Span], t: Theme, mut runs: Vec<InkSpan>) {
+    runs.clear()
+    for span in spans {
+        let ink = match span.tone {
+            .Plain | .Space | .Punctuation => t.code
+            .Comment => if t.tokens.plain == UNSET_RGB && !t.light { 0x6a9955 } else { tone(t, .Comment) }
+            _ => tone(t, span.tone)
+        }
+        runs.push(InkSpan { lo: span.start, hi: span.end, ink, kind: span.tone,
+            bold: span.tone == .Info || span.tone == .Variable, underline: span.tone == .Punctuation })
+    }
+}
+
+test "Markdown source colors respect code fences, emphasis, links and non-ASCII text" {
+    let m = MarkdownTokens {}
+    let state = ColorState {}
+    let lexer = syntax.start("text")
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    for line in ["# März", "1. **Bold** and [a😀](file.md)", "~~~ts", "const value = 5;", "~~~", "> Quote"] {
+        spans.clear()
+        if m.line(line, mut lexer, mut state, mut spans) { markdown_colors(spans, Theme {}, mut runs) }
+        else { color_runs(line, spans, Theme {}, mut state, mut runs) }
+        let end = 0u64
+        for run in runs { assert run.lo == end && run.hi > run.lo; end = run.hi }
+        assert end == line.len()
+        if line.starts_with("#") { assert runs[0].bold && runs[0].ink == 0x79c0ff }
+        if line.starts_with("1") { assert runs[2].bold && runs[runs.len() - 2].underline }
+        if line.starts_with("const") { assert runs[0].kind == .Keyword }
+    }
+    assert m.fence == 0 && runs[0].ink == 0x6a9955
+}

@@ -1,0 +1,60 @@
+namespace bloodedit
+
+test "Blood reference fallback searches dirty nested files, keeps search state, and cancels" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-blood-refs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let src = join(root, "src")
+        std.sys.Fs.create_dir(src)?
+        let a = join(root, "main.blood")
+        let b = join(src, "calls.blood")
+        let c = join(src, "lib.blood")
+        std.sys.Fs.write(a, std.bytes.of_str("fn answer() -> u64 { 42 }\n"))?
+        std.sys.Fs.write(b, std.bytes.of_str("namespace hello\nfn not_answer() -> u64 { 0 }\n"))?
+        std.sys.Fs.write(c, std.bytes.of_str("fn x() -> u64 { answer() + Answer() }\n"))?
+        std.sys.Fs.write(join(src, "ignored.blood"), std.bytes.of_str("answer()\n"))?
+        std.sys.Fs.write(join(src, "other.rs"), std.bytes.of_str("answer()\n"))?
+        std.sys.Fs.write(join(root, ".gitignore"), std.bytes.of_str("ignored.blood\n"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(b)
+        s.tabs[0].model.insert("// 😀 answer\n", false)
+        assert s.open_file(a)
+        s.tabs[1].model.goto(editor.Position { line: 1, column: 5 })
+        s.work.needle = "unchanged"
+        s.command(.References)
+        assert s.word_refs.active && s.index_busy()
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.word_refs.active && !s.index_busy() && s.mode == .Normal
+        s.command(.References)
+        s.tabs[1].model.goto(editor.Position { line: 1, column: 12 })
+        s.advance_index()
+        assert !s.word_refs.active && s.mode == .Normal
+        s.tabs[1].model.goto(editor.Position { line: 1, column: 5 })
+        let requests = std.sync.Channel.new<ScanRequest>(SEARCH_QUEUE)
+        let replies = std.sync.Channel.new<ScanReply>(SEARCH_QUEUE)
+        scope {
+            let worker = fork { scan_worker(requests, replies) }
+            s.io.active = true
+            s.command(.References)
+            for _ in 0..60u64 {
+                if !s.index_busy() { break }
+                s.advance_index()
+                s.io_search(requests, replies, true)
+            }
+            requests.close()
+            replies.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move replies)
+        assert s.mode == .References && s.peek.heading == "Text Matches"
+        assert s.peek.groups.len() == 3 && s.choices.len() == 3
+        assert s.work.needle == "unchanged" && s.work.results.is_empty()
+        let dirty = false
+        for item in s.choices {
+            if same_path(item.path, b) { dirty = item.pos.line == 1 && item.pos.column == 7 }
+        }
+        assert dirty && s.tabs[0].model.dirty()
+    }
+}

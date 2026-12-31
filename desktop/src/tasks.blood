@@ -1,0 +1,210 @@
+namespace bloodedit
+
+// VS Code config files accept comments and trailing commas. Only remove
+// separators outside strings, including escaped quotes and JSON path strings.
+fn jsonc(text: str) -> Option<std.json.Value> {
+    if (try std.json.Value.parse(text)).ok() is .Some(v) { return .Some(move v) }
+    let out = ""
+    let i: u64 = 0
+    if text.starts_with("\u{feff}") { i = 3 }
+    let start = i
+    let quoted = false
+    let comma = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted {
+            if c == 92 && i + 1 < text.len() { i += 2; continue }
+            if c == 34 { quoted = false }
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < text.len() && (text.byte(i + 1) == 47 || text.byte(i + 1) == 42) {
+            if !comma { out.push(text[start..i]) }
+            out.push(" ")
+            let block = text.byte(i + 1) == 42
+            i += 2
+            if block {
+                while i + 1 < text.len() && !(text.byte(i) == 42 && text.byte(i + 1) == 47) { i += 1 }
+                if i + 1 >= text.len() { return .None }
+                i += 2
+            } else {
+                while i < text.len() && text.byte(i) != 10 && text.byte(i) != 13 { i += 1 }
+            }
+            start = i
+            continue
+        }
+        if c > 32 && comma {
+            if c != 125 && c != 93 { out.push(",") }
+            start = i
+            comma = false
+        }
+        if c == 34 { quoted = true }
+        if c == 44 {
+            out.push(text[start..i])
+            start = i + 1
+            comma = true
+        }
+        i += 1
+    }
+    if comma { return .None }
+    out.push(text[start..])
+    (try std.json.Value.parse(out)).ok()
+}
+
+fn read_config(file: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    jsonc(text)
+}
+
+fn string_field(value: std.json.Value, key: str) -> str {
+    let item = value.get(key) ?? return ""
+    item.as_str() ?? ""
+}
+
+fn task_path(text: str, root: str, file: str) -> str {
+    text.replace("\x24{workspaceFolder}", root).replace("\x24{fileDirname}", parent(file)).replace("\x24{fileBasename}", base(file)).replace("\x24{file}", file)
+}
+
+fn Workbench.active_program(s: Workbench) -> Option<Program> {
+    if !s.has_file() { return .None }
+    let tab = s.tabs[s.active]
+    if tab.readonly || !tab.existed || tab.path.is_empty() || tab.model.dirty() { return .None }
+    let lang = ext(tab.language_file())
+    let job = Program { title: "Run ${tab.name}", exe: "", dir: s.directory() ?? parent(tab.path) }
+    match lang {
+        "blood" => { job.exe = "blood"; job.args.push("run") }
+        "ts" | "js" | "mjs" | "mts" | "cts" | "cjs" => job.exe = "node"
+        "py" => { job.exe = if std.os.target() is .Windows { "python" } else { "python3" }; job.args.push("-u") }
+        "go" => { job.exe = "go"; job.args.push("run") }
+        "java" => job.exe = "java"
+        "sh" | "bash" => job.exe = "bash"
+        "lua" => job.exe = "lua"
+        "rb" => job.exe = "ruby"
+        "ps1" => { job.exe = if std.os.target() is .Windows { "powershell" } else { "pwsh" }; job.args = ["-NoProfile", "-File"] }
+        _ => return .None
+    }
+    job.args.push(tab.path.clone())
+    .Some(move job)
+}
+
+fn Workbench.tasks(mut s: Workbench) needs { std.sys.Fs } {
+    s.jobs.clear()
+    let root = s.resource_root()
+    if s.active_program() is .Some(job) { s.jobs.push(move job) }
+    if root.is_empty() { return }
+    let file = if s.has_file() { s.tabs[s.active].path.clone() } else { "" }
+    if read_config(join(root, ".vscode/tasks.json")) is .Some(config) &&
+        (try config.get("tasks")).ok() is .Some(tasks) && tasks.is_array() {
+        for i in 0..std.num.min(100u64, tasks.len()) {
+            let item = tasks.at(i) ?? continue
+            if string_field(item, "type") != "process" { continue }
+            let exe = task_path(string_field(item, "command"), root, file)
+            if exe.is_empty() { continue }
+            let title = string_field(item, "label")
+            let job = Program { exe: exe.clone(), title: if title.is_empty() { exe.clone() } else { title.clone() }, dir: root.clone() }
+            if (try item.get("args")).ok() is .Some(args) && args.is_array() {
+                let valid = true
+                for j in 0..args.len() {
+                    let arg = args.at(j) ?? { valid = false; break }
+                    let .Some(value) = arg.as_str() else { valid = false; break }
+                    job.args.push(task_path(value, root, file))
+                }
+                if !valid { continue }
+            }
+            if (try item.get("options")).ok() is .Some(opts) {
+                let dir = task_path(string_field(opts, "cwd"), root, file)
+                if !dir.is_empty() { job.dir = if std.path.is_abs_in(std.path.host_flavor(), dir) { dir.clone() } else { join(root, dir) } }
+            }
+            s.jobs.push(move job)
+        }
+    }
+    if std.sys.Fs.exists(join(root, "workspace.blood")) ?? false {
+        for action in ["check", "test", "build"] {
+            s.jobs.push(Program { title: "Blood: $action", exe: "blood", args: [action.clone()], dir: root.clone() })
+        }
+    }
+    if std.sys.Fs.exists(join(root, "Cargo.toml")) ?? false {
+        for action in ["check", "test", "build", "run"] {
+            s.jobs.push(Program { title: "Cargo: $action", exe: "cargo", args: [action.clone()], dir: root.clone() })
+        }
+    }
+    if read_config(join(root, "package.json")) is .Some(package) &&
+        (try package.get("scripts")).ok() is .Some(scripts) && scripts is .Object { keys, .. } {
+        for i in 0..std.num.min(100u64, keys.len()) {
+            let key = keys.get(i)
+            if key.starts_with("-") || key.is_empty() { continue }
+            s.jobs.push(Program { title: "npm: $key", exe: "npm", args: ["run", key.clone()], dir: root.clone() })
+        }
+    }
+}
+
+fn Program.command_line(job: Program) -> str {
+    let line = job.exe.clone()
+    for arg in job.args {
+        line.push(" ")
+        if arg.contains(" ") || arg.contains("\n") { line.push(std.json.encode(arg)) }
+        else { line.push(arg) }
+    }
+    move line
+}
+
+fn Workbench.task_choices(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    for i in 0..s.jobs.len() {
+        let job = s.jobs[i]
+        list.push(Choice { title: job.title.clone(), detail: job.command_line(), action: .RunProgram(i) })
+    }
+    move list
+}
+
+fn Workbench.confirm_run(mut s: Workbench, index: u64) {
+    if index >= s.jobs.len() { return }
+    s.cancel()
+    s.mode = .ConfirmRun
+    s.first = 0
+    s.selected = index
+}
+
+fn Workbench.start_program(mut s: Workbench) {
+    let i = s.selected
+    if s.mode != .ConfirmRun || i >= s.jobs.len() { return }
+    s.console.pending = .Some(s.jobs[i].clone())
+    s.cancel()
+    s.command_terminal()
+}
+
+fn Workbench.command_terminal(mut s: Workbench) {
+    s.panel_open(.Terminal, false)
+    s.console.create = true
+}
+
+fn draw_run_confirm(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    p.next()
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    p.box(screen, 0x000000, 0.0, 0, 0.46)
+    p.target(screen, .Separator)
+    let w = std.f32.min(680.0, l.w - 44.0)
+    let rows = s.run_rows(w)
+    let visible = std.num.min(rows.len(), run_visible(l.h))
+    let first = std.num.min(s.first, rows.len() - visible)
+    let h = 156.0 + visible.to_f32() * 20.0
+    let r = rect((l.w - w) * 0.5, (l.h - h) * 0.5, w, h)
+    shadow(mut p, r)
+    let x = r.x + 22.0
+    let debug = s.mode == .ConfirmDebug
+    let title = if debug { "Start this debug session?" } else { "Run this command in the terminal?" }
+    p.text(rect(x, r.y + 14.0, w - 46.0, 26.0), title, t.active, 15.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, r.y + 45.0, w - 46.0, ROW), "Only run code from a workspace you trust.", t.text)
+    p.box(rect(x, r.y + 74.0, w - 44.0, h - 137.0), t.editor, 5.0)
+    for i in 0..visible {
+        p.text(rect(x + 9.0, r.y + 83.0 + i.to_f32() * 20.0, w - 61.0, 20.0), rows[first + i], t.code, 13.0, CODE)
+    }
+    if visible < rows.len() {
+        p.text(rect(x, r.y + h - 48.0, 182.0, ROW), "Lines ${first + 1}–${first + visible} of ${rows.len()}  ↑ ↓", t.secondary, 12.0)
+    }
+    dialog_button(mut p, rect(r.x + w - 219.0, r.y + h - 48.0, 90.0, 29.0),
+        if debug { "Start" } else { "Run" }, if debug { .DebugLaunch } else { .StartProgram }, true)
+    dialog_button(mut p, rect(r.x + w - 118.0, r.y + h - 48.0, 90.0, 29.0), "Cancel", .Cancel, false)
+}

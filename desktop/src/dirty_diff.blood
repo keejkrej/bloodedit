@@ -1,0 +1,235 @@
+namespace bloodedit
+
+// Git decorations compare the live buffer to the index. Treat line breaks as
+// part of the preceding line, including an added or removed final newline.
+struct Hunk {
+    line: u64
+    old_line: u64
+    start: u64
+    end: u64
+    removed: u64
+    added: u64
+    old_text: str
+}
+
+struct LineChanges {
+    path: str = ""
+    index_stamp: Option<FileMark> = .None
+    baseline: Option<str> = .None
+    version: u64 = 0
+    hunks: Vec<Hunk> = []
+}
+
+fn Tab.refresh_changes(mut tab: Tab) {
+    tab.lines.version = tab.model.version
+    tab.lines.hunks.clear()
+    if tab.readonly || tab.model.buffer.len() > SEARCH_BYTES || tab.model.buffer.lines() > 50000 { return }
+    let .Some(before) = tab.lines.baseline else { return }
+    let after = tab.model.buffer.text()
+    if before == after || before.len() > SEARCH_BYTES { return }
+    let original = editor.Buffer.new(before)
+    if original.lines() > 50000 { return }
+    let edits = diff.diff_lines(before, after)
+    let i: u64 = 0
+    while i < edits.len() {
+        let run = edits[i]
+        i += 1
+        if run.op == .Equal { continue }
+        let removed = run.a_len
+        let added = run.b_len
+        while i < edits.len() && edits[i].op != .Equal {
+            removed += edits[i].a_len
+            added += edits[i].b_len
+            i += 1
+        }
+        let old_line = run.a_start + 1
+        let a = original.start(old_line)
+        let z = original.start(old_line + removed)
+        let start = tab.model.buffer.start(run.b_start + 1)
+        let end = tab.model.buffer.start(run.b_start + 1 + added)
+        let line = std.num.min(run.b_start + 1, tab.model.buffer.lines())
+        tab.lines.hunks.push(Hunk { line, old_line, start, end, removed, added, old_text: original.slice(a, z) })
+    }
+}
+
+fn Repository.baseline(repo: Repository, file: str) -> Option<str> needs { std.sys.Fs } {
+    if repo.index.is_empty() || repo.root.is_empty() || !in_folder(file, repo.root) { return .None }
+    let stamp = repo.index_stamp ?? return .None
+    // Do not block opening a tab on a large index or on an external command.
+    if stamp.length > 8388608 { return .None }
+    let rel = std.path.relative_in(std.path.host_flavor(), repo.root, file).replace("\\", "/")
+    let local = git.open(repo.root) ?? return .None
+    let store = git.object.Store.open(local) ?? return .None
+    let text = index_text(local, mut store, rel) ?? return .None
+    if text.len() > SEARCH_BYTES { return .None }
+    .Some(move text)
+}
+
+fn Workbench.track_changes(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.tabs.len() || s.tabs[index].readonly { return }
+    let path = s.tabs[index].path.clone()
+    if path.is_empty() || s.tabs[index].model.buffer.len() > SEARCH_BYTES { return }
+    let stamp = s.repo.index_stamp
+    if s.tabs[index].lines.index_stamp != stamp || !same_path(s.tabs[index].lines.path, path) {
+        let baseline = s.repo.baseline(path)
+        s.tabs[index].lines = LineChanges { path: move path, index_stamp: stamp, baseline: move baseline }
+        s.tabs[index].refresh_changes()
+    } else if s.tabs[index].lines.version != s.tabs[index].model.version { s.tabs[index].refresh_changes() }
+}
+
+fn Workbench.track_active(mut s: Workbench) needs { std.sys.Fs } {
+    let i = s.active
+    s.track_changes(i)
+    if s.split is .Some(other) && other != i && other < s.tabs.len() && in_folder(s.tabs[other].path, s.repo.root) {
+        s.track_changes(other)
+    }
+}
+
+fn LineChanges.hit(changes: LineChanges, line: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = changes.hunks.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let item = changes.hunks[mid]
+        if item.line > line { high = mid }
+        else if item.line + std.num.max(1u64, item.added) <= line { low = mid + 1 }
+        else { return .Some(mid) }
+    }
+    .None
+}
+
+fn Workbench.show_hunk(mut s: Workbench, index: u64, peek: bool) {
+    if !s.has_file() { return }
+    let i = s.active
+    if s.tabs[i].lines.version != s.tabs[i].model.version || index >= s.tabs[i].lines.hunks.len() { return }
+    let change = s.tabs[i].lines.hunks[index]
+    let line = if peek { change.anchor(s.tabs[i].model.buffer.lines()) } else { change.line }
+    s.cancel()
+    s.focus_tree = false
+    s.console.focus = false
+    s.tabs[i].model.goto(editor.Position { line })
+    s.reveal()
+    if peek {
+        s.mode = .Change
+        s.selected = index
+        s.place_hunk()
+    }
+}
+
+fn Workbench.next_hunk(mut s: Workbench, forward: bool, peek: bool) {
+    if !s.has_file() { return }
+    let i = s.active
+    if s.tabs[i].lines.version != s.tabs[i].model.version { s.tabs[i].refresh_changes() }
+    let tab = s.tabs[i]
+    let n = tab.lines.hunks.len()
+    if n == 0 { s.notice("No changes to show."); return }
+    let next = if forward { 0u64 } else { n - 1 }
+    if s.mode == .Change && s.selected < n {
+        next = if forward { (s.selected + 1) % n } else { (s.selected + n - 1) % n }
+        s.show_hunk(next, peek)
+        return
+    }
+    let at = tab.model.position().line
+    for j in 0..n {
+        let k = if forward { j } else { n - 1 - j }
+        let line = tab.lines.hunks[k].line
+        if (forward && line > at) || (!forward && line < at) { next = k; break }
+    }
+    s.show_hunk(next, peek)
+}
+
+fn Workbench.revert_hunk(mut s: Workbench) needs { std.sys.Fs } {
+    if s.mode != .Change || !s.has_file() { return }
+    let i = s.active
+    let n = s.selected
+    let tab = s.tabs[i]
+    if tab.readonly || n >= tab.lines.hunks.len() || tab.lines.version != tab.model.version ||
+        file_stamp(s.repo.index) != tab.lines.index_stamp || !same_path(tab.path, tab.lines.path) {
+        s.cancel()
+        s.notice("The editor or Git index changed. Review the change again.")
+        return
+    }
+    let h = tab.lines.hunks[n].clone()
+    s.cancel()
+    if s.tabs[i].model.replace(h.start, h.end, h.old_text) {
+        s.changed()
+        s.tabs[i].refresh_changes()
+    }
+}
+
+fn Workbench.open_index_diff(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    let .Some(before) = tab.lines.baseline.clone() else { return }
+    let text = tab.model.buffer.text()
+    let file = tab.path.clone()
+    let name = tab.name.clone()
+    let selected = s.selected
+    s.cancel()
+    s.compare("$name (Index ↔ Editor)", before, text, "Index", "Editor", file, name)
+    if !s.in_diff() { return }
+    let rows = s.dimensions().rows
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    if selected < d.changes.len() { d.selected = selected; d.reveal_change(rows) }
+    s.tabs[i].comparison = .Some(move d)
+}
+
+fn change_ink(t: Theme, h: Hunk) -> u32 {
+    if h.added == 0 { return if t.light { 0xad0707 } else { 0xf85149 } }
+    if h.removed == 0 { return if t.light { 0x2ea043 } else { 0x3fb950 } }
+    if t.light { 0x005fb8 } else { 0x0078d4 }
+}
+
+fn paint_changes(tab: Tab, row: ViewRow, l: Layout, y: f32, focused: bool, mut p: Surface) {
+    if tab.lines.version != tab.model.version { return }
+    let .Some(index) = tab.lines.hit(row.line) else { return }
+    let h = tab.lines.hunks[index]
+    let ink = change_ink(p.t, h)
+    let x = l.content.x - 24.0
+    let hit = rect(std.f32.max(x - 3.0, l.area.x + 1.0), y, 9.0, l.line_h)
+    if h.added == 0 {
+        if row.sub > 0 { return }
+        let mark_y = if h.start == tab.model.buffer.len() { y + l.line_h - 5.0 } else { y }
+        p.box(rect(hit.x + 1.0, mark_y, 3.0, 6.0), ink)
+        p.box(rect(hit.x + 4.0, mark_y + 1.0, 2.0, 4.0), ink)
+        p.box(rect(hit.x + 6.0, mark_y + 2.0, 2.0, 2.0), ink)
+    } else {
+        let width = if p.hover == .Hunk(index) { 5.0f32 } else { 3.0f32 }
+        p.box(rect(hit.x + 3.0, y, width, l.line_h), ink)
+    }
+    if focused { p.target(hit, .Hunk(index)) }
+}
+
+fn paint_change_ruler(tab: Tab, l: Layout, map: RowProjection, mut p: Surface) {
+    if tab.lines.version != tab.model.version { return }
+    let max = map.total(tab.model.buffer.lines())
+    let scale = l.content.h / max.to_f32()
+    for change in tab.lines.hunks {
+        let start = map.row(change.line)
+        let y = l.content.y + scale * (start - 1).to_f32()
+        let h = std.f32.max(2.0, scale * (map.row(change.line + change.added) - start).to_f32())
+        p.box(rect(l.area.x + l.area.w - 14.0, y, 3.0, std.f32.min(h, l.content.y + l.content.h - y)), change_ink(p.t, change))
+    }
+}
+
+test "index change groups add, replace and delete including a missing newline and can be reverted independently" {
+    let source = "head\nfirst\nsecond\nthird\nfourth\nlast\n"
+    let tab = Tab.fresh("test.txt", "")
+    tab.lines.baseline = .Some(source.clone())
+    tab.model = editor.Model.new("head\nnew\nfirst\n2\nthird\nfourth\n")
+    tab.refresh_changes()
+    assert tab.lines.hunks.len() == 3 && tab.lines.hit(1).is_none() && tab.lines.hit(2) == .Some(0)
+    assert tab.lines.hunks[1].old_text == "second\n" && tab.lines.hunks[1].added == 1
+    assert tab.lines.hunks[2].old_text == "last\n" && tab.lines.hunks[2].added == 0
+    for _ in 0..3u64 {
+        let h = tab.lines.hunks[0].clone()
+        assert tab.model.replace(h.start, h.end, h.old_text)
+        tab.refresh_changes()
+    }
+    assert tab.lines.hunks.is_empty() && tab.model.buffer.text() == source
+    tab.model = editor.Model.new("head\nfirst\nsecond\nthird\nfourth\nlast")
+    tab.refresh_changes()
+    assert tab.lines.hunks.len() == 1 && tab.lines.hunks[0].old_text == "last\n"
+    assert tab.lines.hunks[0].end == tab.model.buffer.len()
+}

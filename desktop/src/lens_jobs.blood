@@ -1,0 +1,162 @@
+namespace bloodedit
+
+const FIRST_LENS_REQUEST: u64 = 300000000
+
+@derive(Copy, Eq)
+struct ScriptLensConfig {
+    references: bool = false
+    functions: bool = false
+    implementations: bool = false
+}
+
+fn ScriptLensConfig.preferences(config: ScriptLensConfig) -> str {
+    """
+    {"referencesCodeLens":{"enabled":${config.references},"showOnAllFunctions":${config.functions}},
+     "implementationsCodeLens":{"enabled":${config.implementations}}}
+    """
+}
+
+fn Options.lens_config(o: Options) -> ScriptLensConfig {
+    ScriptLensConfig { references: o.reference_lens, functions: o.all_functions, implementations: o.implementation_lens }
+}
+
+struct LensSession {
+    enabled: bool = false
+    resolve: bool = false
+    typescript: bool = false
+    script: ScriptLensConfig = ScriptLensConfig {}
+    generation: u64 = 1
+    next: u64 = FIRST_LENS_REQUEST
+}
+
+fn LensSession.allocate(mut session: LensSession) -> u64 {
+    let n = session.next
+    session.next = if n + 1 >= FIRST_HINT_REQUEST { FIRST_LENS_REQUEST } else { n + 1 }
+    n
+}
+
+fn Workbench.discard_lenses(mut s: Workbench, index: u64) {
+    let page = std.mem.replace(mut s.tabs[index].lenses, LensPage {})
+    if page.request > 0 { s.ls.notify("\x24/cancelRequest", "{\"id\":${page.request}}") }
+    for lens in page.items {
+        if lens.request > 0 { s.ls.notify("\x24/cancelRequest", "{\"id\":${lens.request}}") }
+    }
+}
+
+fn Workbench.clear_lenses(mut s: Workbench) {
+    s.ls.lenses.generation += 1
+    for i in 0..s.tabs.len() { if s.ls.includes(s.tabs[i]) && s.tabs[i].lenses.sent > 0 { s.discard_lenses(i) } }
+}
+
+fn lens_visible(lens: CodeLens, top: u64, rows: u64) -> bool {
+    top > 0 && lens.line + 1 >= top && lens.line <= top + rows + 1
+}
+
+fn Workbench.update_lenses(mut s: Workbench, i: u64, sent: u64, first: u64, other: u64, rows: u64) {
+    if s.tabs[i].lenses.serial != s.ls.serial || s.tabs[i].lenses.sent != sent ||
+        s.tabs[i].lenses.generation != s.ls.lenses.generation {
+        s.discard_lenses(i)
+        s.tabs[i].lenses = LensPage { version: s.tabs[i].model.version, generation: s.ls.lenses.generation, serial: s.ls.serial, sent }
+    }
+    if !s.tabs[i].lenses.complete {
+        s.tabs[i].lenses.age += 1
+        let age = s.tabs[i].lenses.age
+        if age == 4 {
+            let id = s.ls.lenses.allocate()
+            let uri = std.json.encode(file_uri(s.tabs[i].path))
+            s.tabs[i].lenses.request = id
+            s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":$uri}}}")
+        } else if age >= 600 {
+            let id = s.tabs[i].lenses.request
+            s.tabs[i].lenses.request = 0
+            s.tabs[i].lenses.complete = true
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$id}")
+        }
+        return
+    }
+    // Resolve only visible symbols. Keep at most four requests in flight per
+    // document so that completions, diagnostics and typing remain responsive.
+    let pending = 0u64
+    for n in 0..s.tabs[i].lenses.items.len() {
+        let request = s.tabs[i].lenses.items[n].request
+        if request == 0 { continue }
+        s.tabs[i].lenses.items[n].age += 1
+        let lens = s.tabs[i].lenses.items[n]
+        let timeout = lens.age >= 600
+        if timeout || !lens_visible(lens, first, rows) && !lens_visible(lens, other, rows) {
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$request}")
+            s.tabs[i].lenses.items[n].request = 0
+            if timeout { s.tabs[i].lenses.items[n].payload = "" }
+        } else { pending += 1 }
+    }
+    for top in [first, other] {
+        if top == 0 || pending == 4 { continue }
+        let start = s.tabs[i].lenses.first(top.saturating_sub(1))
+        for n in start..s.tabs[i].lenses.items.len() {
+            let lens = s.tabs[i].lenses.items[n]
+            if !lens_visible(lens, top, rows) || pending == 4 { break }
+            if lens.request != 0 || lens.payload.is_empty() { continue }
+            let id = s.ls.lenses.allocate()
+            s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"codeLens/resolve\",\"params\":${lens.payload}}")
+            s.tabs[i].lenses.items[n].request = id
+            s.tabs[i].lenses.items[n].age = 0
+            pending += 1
+        }
+    }
+}
+
+fn Workbench.lens_step(mut s: Workbench) {
+    if !s.ls.ready || !s.ls.lenses.enabled { return }
+    if s.ls.lenses.typescript && s.has_file() && s.ls.includes(s.tabs[s.active]) {
+        let config = s.active_options().editor.lens_config()
+        if config != s.ls.lenses.script {
+            s.clear_lenses()
+            s.ls.lenses.script = config
+            let json = config.preferences()
+            s.ls.notify("workspace/didChangeConfiguration", "{\"settings\":{\"javascript\":$json,\"typescript\":$json}}")
+        }
+    }
+    let script = s.ls.lenses.script
+    let enabled = !s.welcome && (!s.ls.lenses.typescript || script.references || script.implementations)
+    let layout = s.dimensions()
+    for i in 0..s.tabs.len() {
+        if !s.ls.includes(s.tabs[i]) { continue }
+        let active = i == s.active
+        let secondary = s.split == .Some(i) && layout.other.w > 0.0
+        let visible = enabled && (active || secondary) && s.document_options(s.tabs[i]).editor.code_lens &&
+            s.tabs[i].editable_source()
+        let sent = if visible { s.ls.synced(s.tabs[i]) } else { 0u64 }
+        if sent == 0 {
+            if s.tabs[i].lenses.sent != 0 { s.discard_lenses(i) }
+            continue
+        }
+        let first = if active { s.tabs[i].top } else { 0u64 }
+        let other = if secondary { s.other.top } else { 0u64 }
+        let rows = if secondary { std.num.max(layout.rows, s.inactive_layout(layout).rows) } else { layout.rows }
+        s.update_lenses(i, sent, first, other, rows)
+    }
+}
+
+fn Workbench.receive_lens(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].lenses.sent == 0 || s.tabs[i].lenses.serial != s.ls.serial ||
+            s.tabs[i].lenses.generation != s.ls.lenses.generation || s.ls.synced(s.tabs[i]) != s.tabs[i].lenses.sent { continue }
+        if s.tabs[i].lenses.request == id {
+            s.tabs[i].lenses.request = 0
+            s.tabs[i].lenses.complete = true
+            let .Some(list) = message.get_view("result") else { return false }
+            let page = std.mem.replace(mut s.tabs[i].lenses, LensPage {})
+            page.parse(s.tabs[i].model, list, s.ls.lenses.resolve, s.ls.lenses.typescript && s.ls.lenses.script.functions)
+            s.tabs[i].lenses = move page
+            return true
+        }
+        for n in 0..s.tabs[i].lenses.items.len() {
+            if s.tabs[i].lenses.items[n].request != id { continue }
+            let page = std.mem.replace(mut s.tabs[i].lenses, LensPage {})
+            page.resolved(n, field(message, "result"), s.tabs[i].model)
+            s.tabs[i].lenses = move page
+            return true
+        }
+    }
+    false
+}

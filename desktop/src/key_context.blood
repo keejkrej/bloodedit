@@ -1,0 +1,82 @@
+namespace bloodedit
+
+fn truth(value: bool) -> str { if value { "true" } else { "false" } }
+
+fn Workbench.key_context(s: Workbench, name: str) -> Option<str> {
+    let open = s.has_file()
+    let source = open && !s.welcome && !s.in_preferences() && s.tabs[s.active].extension.is_none() &&
+        s.tabs[s.active].picture.is_none() && s.tabs[s.active].markdown.is_none()
+    let editor_focus = source && !s.focus_tree && !s.in_terminal() && s.mode == .Normal
+    let i = s.active
+    let value = match name {
+        "true" | "false" => name.clone()
+        "editorTextFocus" | "editorFocus" => truth(editor_focus)
+        "textInputFocus" => truth(editor_focus || s.mode != .Normal)
+        "inputFocus" => truth(s.mode != .Normal)
+        "editorReadonly" => truth(open && s.tabs[i].readonly && !s.editing_comparison())
+        "hasWordHighlights" => truth(s.has_word_highlights())
+        "editorHasSelection" => truth(open && !s.tabs[i].model.primary().empty())
+        "editorHasMultipleSelections" => truth(open && s.tabs[i].model.selections.len() > 1)
+        "editorColumnSelection" | "config.editor.columnSelection" => truth(s.active_options().editor.column_select)
+        "editorLangId" | "resourceLangId" => if source { language_id(s.tabs[i].language_file()) } else { "" }
+        "editorIsOpen" => truth(open)
+        "editorAreaFocus" => truth(editor_focus || s.in_preferences() && !s.focus_tree)
+        "inDiffEditor" | "isInDiffEditor" => truth(s.in_diff())
+        "inlineSuggestionVisible" | "cursorBeforeGhostText" => truth(s.inline_visible())
+        "suggestWidgetVisible" => truth(s.assist.visible())
+        "inSnippetMode" => truth(open && s.tabs[i].model.has_snippet())
+        "findWidgetVisible" => truth(is_find(s.mode))
+        "replaceActive" => truth(s.mode == .Replace)
+        "inQuickOpen" => truth(s.mode == .QuickOpen || s.mode == .Commands || s.mode == .Symbols || s.mode == .AllSymbols)
+        "explorerViewletFocus" | "filesExplorerFocus" => truth(s.focus_tree && s.side == .Explorer)
+        "explorerViewletVisible" => truth(s.side_visible && s.side == .Explorer)
+        "listFocus" => truth(s.focus_tree || s.mode == .SearchResults || s.mode == .Keybindings && s.keymap.row_focus)
+        "activeViewlet" => if !s.side_visible { "" } else { match s.side {
+            .Explorer => "workbench.view.explorer", .Search => "workbench.view.search"
+            .Source => "workbench.view.scm", .Run => "workbench.view.debug"
+            .Extensions => "workbench.view.extensions", .References => "references-view"
+        } }
+        "isWindows" => truth(std.os.target() is .Windows)
+        "isMac" => truth(std.os.target() is .MacOs)
+        "isLinux" => truth(std.os.target() is .Linux)
+        "isWeb" | "isIOS" | "isMobile" | "isMacNative" => truth(name == "isMacNative" && std.os.target() is .MacOs)
+        "inDebugMode" => truth(s.debug.paused || s.debug.active)
+        "debugState" => if s.debug.paused { "stopped" } else if s.debug.active { "running" } else { "inactive" }
+        "terminalFocus" => truth(s.in_terminal())
+        "terminalIsOpen" => truth(!s.console.sessions.is_empty())
+        "terminalCount" => "${s.console.sessions.len()}"
+        "sideBarVisible" => truth(s.side_visible && !s.zen)
+        "panelVisible" => truth(s.panel_visible && !s.zen)
+        "auxiliaryBarVisible" => truth(s.aux.visible && !s.zen)
+        "inZenMode" => truth(s.zen)
+        "editorIsDirty" | "activeEditorIsDirty" => truth(open && s.tabs[i].model.dirty())
+        "activeEditorIsPinned" => truth(open && s.tabs[i].pinned)
+        "activeEditorGroupEmpty" => truth(!open)
+        "multipleEditorGroups" => truth(s.split.is_some())
+        "activeEditorGroupIndex" => if s.right { "2" } else { "1" }
+        "editorGroupCount" => if s.split.is_some() { "2" } else { "1" }
+        "activeEditorGroupLast" => truth(s.split.is_none() || s.right)
+        "workspaceFolderCount" => if s.tree.root.is_empty() { "0" } else if s.tree.projects.is_empty() { "1" } else { "${s.tree.projects.len()}" }
+        "workbenchState" => if s.tree.root.is_empty() { "empty" } else if s.tree.grouped() || !s.tree.workspace.is_empty() { "workspace" } else { "folder" }
+        "config.editor.minimap.enabled" => truth(s.minimap)
+        "config.editor.wordWrap" => if s.wrap { "on" } else { "off" }
+        "config.editor.tabSize" => "${s.tab_size}"
+        "config.editor.insertSpaces" => truth(s.spaces)
+        "config.files.autoSave" => if s.active_options().auto_save { "afterDelay" } else { "off" }
+        "resourceFilename" | "resourceExtname" | "resourceDirname" | "resourcePath" | "resourceScheme" => {
+            let path = if s.focus_tree && !s.tree.selected.is_empty() { s.tree.selected.clone() }
+                else if open { s.tabs[i].path.clone() } else { "" }
+            if name == "resourceScheme" {
+                if !path.is_empty() { "file" } else if source { "untitled" } else { "" }
+            } else if name == "resourcePath" { move path }
+            else if name == "resourceDirname" { if path.is_empty() { "" } else { parent(path) } }
+            else {
+                let file = if !path.is_empty() { base(path) } else if open { s.tabs[i].name.clone() } else { "" }
+                if name == "resourceFilename" { move file }
+                else { let suffix = ext(file); if suffix.is_empty() { "" } else { ".$suffix" } }
+            }
+        }
+        _ => return .None
+    }
+    .Some(move value)
+}

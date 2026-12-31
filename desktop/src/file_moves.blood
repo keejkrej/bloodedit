@@ -1,0 +1,59 @@
+namespace bloodedit
+
+extern service FileMoves {
+    @target(os = "windows") fn exclusive(src: [u8], dst: [u8]) -> i32 = "bloodedit_win_move_new"
+}
+
+fn move_new(src: str, dst: str) -> bool needs { std.sys.Fs, FileMoves } {
+    if (try std.sys.Fs.lstat(dst)).is_ok() { return false }
+    if std.os.target() is .Windows {
+        return FileMoves.exclusive(std.bytes.of_str(src), std.bytes.of_str(dst)) == 1
+    }
+    (try std.sys.Fs.rename(src, dst)).is_ok()
+}
+
+fn Workbench.move_files(mut s: Workbench, batch: CutItem, dir: str) -> bool needs { std.sys.Fs, FileMoves } {
+    let root = s.tree.root_for(dir)
+    if root.is_empty() || !workspace_dir(dir, root) { s.notice("Select a folder in the workspace."); return false }
+    let names = Set.new<str>()
+    let moves: Vec<CopyEntry> = []
+    // Preflight every move. A late name conflict must leave the entire batch in place.
+    for entry in batch.items {
+        let path = entry.path
+        let st = std.sys.Fs.lstat(path) ?? { s.notice("A selected file is no longer available."); return false }
+        let name = base(path)
+        if entry.stamp != FileMark.of(st) || (st.kind != .File && st.kind != .Dir) || !valid_name(name) ||
+            !s.tree.in_workspace(path) || s.tree.guards_root(path) || !workspace_dir(parent(path), s.tree.root_for(path)) {
+            s.notice("The source changed. Select the items again.")
+            return false
+        }
+        if !s.home.is_empty() && (same_path(path, s.home) || in_folder(s.home, path)) {
+            s.notice("The current profile cannot be moved."); return false
+        }
+        if same_path(dir, path) || in_folder(dir, path) { s.notice("A folder cannot be moved into itself."); return false }
+        if same_path(parent(path), dir) { continue }
+        let dest = join(dir, name)
+        if (try std.sys.Fs.lstat(dest)).is_ok() || !names.insert(git_key(dest)) {
+            s.notice("The destination already contains '$name'.")
+            return false
+        }
+        for tab in s.tabs {
+            if same_path(tab.path, dest) || in_folder(tab.path, dest) { s.notice("A destination is already open for editing."); return false }
+        }
+        moves.push(CopyEntry { source: path.clone(), target: move dest, dir: st.kind == .Dir, mark: entry.stamp })
+    }
+    let last = dir.clone()
+    let count: u64 = 0
+    for entry in moves {
+        if file_stamp(entry.source) != .Some(entry.mark) || !workspace_dir(dir, root) || !move_new(entry.source, entry.target) {
+            s.notice("Move stopped after $count of ${moves.len()} items. Check the source and destination folders.")
+            s.refresh_files(last)
+            return count > 0
+        }
+        s.retarget(entry.source, entry.target)
+        last = entry.target.clone()
+        count += 1
+    }
+    if count > 0 { s.refresh_files(last) }
+    true
+}

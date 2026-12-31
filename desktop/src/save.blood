@@ -1,0 +1,163 @@
+namespace bloodedit
+
+// Keep formatting requests independent of hover/completion cancellation.
+// A pending save belongs to the exact editor, path and revision that issued it.
+const FIRST_SAVE_REQUEST: u64 = 1000000000
+
+struct FormatSave {
+    id: u64
+    path: str
+    version: u64
+    until_ns: u64
+    eol: editor.Eol
+    encoding: editor.Encoding
+}
+
+fn Workbench.queue_format(mut s: Workbench, index: u64) -> bool {
+    if index >= s.tabs.len() { return false }
+    let cfg = s.document_options(s.tabs[index])
+    if !cfg.editor.format_save || cfg.editor.formatter == 1 ||
+        !s.ls.ready || !s.ls.includes(s.tabs[index]) || !s.ls.supports(.Format) || !s.tabs[index].existed { return false }
+    let id = s.next_format
+    s.next_format += 1
+    let tab = s.tabs[index]
+    let uri = std.json.encode(file_uri(tab.path))
+    let body = "{\"textDocument\":{\"uri\":$uri},\"options\":{\"tabSize\":${tab.model.tab_size},\"insertSpaces\":${tab.model.spaces}}}"
+    let request = FormatSave { id, path: tab.path.clone(), version: tab.model.version, until_ns: s.now_ns + 1800000000,
+        eol: tab.model.eol, encoding: tab.model.encoding }
+    if tab.saving is .Some(prior) {
+        s.ls.notify("\x24/cancelRequest", "{\"id\":${prior.id}}")
+    }
+    s.ls.sync(s.tabs.view_of())
+    s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/formatting\",\"params\":$body}")
+    s.tabs[index].saving = .Some(move request)
+    true
+}
+
+fn Workbench.saving(s: Workbench) -> bool {
+    for tab in s.tabs { if tab.saving.is_some() { return true } }
+    false
+}
+
+fn Workbench.finish_format(mut s: Workbench, id: u64, result: std.json.Value, error: bool) -> bool needs { std.sys.Fs } {
+    for i in 0..s.tabs.len() {
+        if !(s.tabs[i].saving is .Some(job) && job.id == id) { continue }
+        let .Some(request) = std.mem.replace(mut s.tabs[i].saving, .None) else { continue }
+        let tab = s.tabs[i]
+        if tab.readonly || tab.path != request.path || tab.model.version != request.version ||
+            tab.model.eol != request.eol || tab.model.encoding != request.encoding || is_dialog(s.mode) {
+            s.notice("The editor changed during formatting. Save again to write your latest changes.")
+            return true
+        }
+        let before = tab.model.version
+        let formatted = !error
+        if !error && !result.is_null() && result.len() > 0 {
+            if language_edits(tab.model, result) is .Some(edits) {
+                let pos = tab.model.position()
+                if s.tabs[i].model.apply(move edits) {
+                    let at = s.tabs[i].model.buffer.offset(pos)
+                    s.tabs[i].model.finish_edit(editor.Selection.at(at))
+                } else { formatted = false }
+            } else { formatted = false }
+        }
+        s.cleanup_save(i, false, before)
+        if s.save_to(i, request.path, false) && !formatted { s.notice("Saved without formatting because the formatter did not return valid edits in time.") }
+        return true
+    }
+    false
+}
+
+fn Workbench.expire_formats(mut s: Workbench, all: bool) -> bool needs { std.sys.Fs } {
+    let redraw = false
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].saving is .Some(job) && (all || s.now_ns >= job.until_ns) {
+            let id = job.id
+            if !all { s.ls.notify("\x24/cancelRequest", "{\"id\":$id}") }
+            if s.finish_format(id, .Null, true) { redraw = true }
+        }
+    }
+    redraw
+}
+
+fn Workbench.cleanup_save(mut s: Workbench, i: u64, native_format: bool, before: u64) {
+    let cfg = s.document_options(s.tabs[i])
+    if native_format && cfg.editor.format_save && cfg.editor.formatter != 2 &&
+        ext(s.tabs[i].language_file()) == "json" { let _ = s.tabs[i].model.format_json() }
+    if cfg.trim { let _ = s.tabs[i].model.trim_trailing() }
+    let _ = s.tabs[i].model.final_newline(cfg.editor.final_newline, cfg.editor.trim_newlines)
+    if s.tabs[i].model.version != before {
+        if s.active == i { s.changed() } else { s.tabs[i].diagnose() }
+    }
+}
+
+test "formatting on save rejects stale results, expires and yields to explicit Save without Formatting" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-format")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "format.ts")
+        std.sys.Fs.write(file, b"start")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        s.editor_options.format_save = true
+        s.ls = LanguageClient { ready: true, running: true, language: "typescript", root: root.clone(),
+            capabilities: std.json.Value.parse("{\"documentFormattingProvider\":true}")? }
+        s.on_text("a")
+        s.command(.Save)
+        assert s.saving() && s.tabs[0].model.dirty()
+        let edit = std.json.Value.parse("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"X\"}]")?
+        s.on_text("b")
+        assert s.finish_format(FIRST_SAVE_REQUEST, edit, false)
+        assert std.sys.Fs.read(file)? == b"start" && s.tabs[0].model.buffer.text() == "abstart"
+        s.command(.Save)
+        s.now_ns = 2000000000
+        assert s.expire_formats(false) && !s.saving() && std.sys.Fs.read(file)? == b"abstart"
+        s.on_text("c")
+        s.command(.Save)
+        assert s.saving()
+        s.command(.SaveWithoutFormatting)
+        assert !s.saving() && std.sys.Fs.read(file)? == b"abcstart"
+        assert !s.finish_format(FIRST_SAVE_REQUEST + 2, edit, false)
+        s.on_text("d")
+        s.command(.Save)
+        std.sys.Fs.write(file, b"outside")?
+        assert s.finish_format(FIRST_SAVE_REQUEST + 3, edit, false)
+        assert std.sys.Fs.read(file)? == b"outside" && s.mode == .Conflict
+    }
+}
+
+test "workspace settings are applied on save only and user dropdowns persist independently" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-settings")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "test.json")
+        let config = join(root, ".vscode/settings.json")
+        std.sys.Fs.write(file, b"{\n  \"x\":2\n}")?
+        let s = Workbench { home: join(root, "profile") }
+        s.folder(root)
+        assert s.open_file(file)
+        assert s.tabs[0].model.tab_size == 2
+        s.command(.Settings)
+        s.on_text("editor.cursorStyle")
+        assert !s.choices.is_empty() && s.choices[0].action == .Setting(.Cursor)
+        s.on_key(.Enter, ui.Mods {})
+        assert s.options_row == .Some(0)
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.editor_options.cursor == 1
+        s.command(.WorkspaceConfig)
+        assert !std.sys.Fs.exists(config)?
+        s.on_text("\"editor.detectIndentation\": false, \"editor.tabSize\": 3, // policy\n    \"editor.formatOnSave\":true,\"files.insertFinalNewline\":true,")
+        s.command(.Save)
+        assert std.sys.Fs.exists(config)? && s.editor_options.format_save && s.tabs[0].model.tab_size == 3
+        assert s.tabs[1].issues.is_empty()
+        s.activate(0)
+        s.command(.Save)
+        assert std.sys.Fs.read(file)? == b"{\n   \"x\": 2\n}\n"
+        assert s.write_profile()
+        let profile = load_profile(s.home)
+        assert profile.preferences.editor.cursor == 1 && profile.preferences.editor.detect
+        assert !profile.preferences.editor.format_save && profile.preferences.tab_size == 4
+        assert line_label(6, 8, 2) == "2" && line_label(7, 8, 3) == ""
+    }
+}

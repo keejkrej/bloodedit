@@ -1,0 +1,29 @@
+{
+  "name": "go",
+  "displayName": "Go Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Go files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "go",
+        "scopeName": "source.go",
+        "path": "./syntaxes/go.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "go",
+        "aliases": [
+          "Go"
+        ],
+        "extensions": [
+          ".go"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

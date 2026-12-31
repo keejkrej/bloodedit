@@ -1,0 +1,52 @@
+namespace bloodedit
+
+test "semantic tokens validate UTF-16 boundaries and apply only over their original spans" {
+    let source = "🌍 ab xyz\nmore"
+    let tab = Tab { name: "test.ts", path: "test.ts", model: editor.Model.new(source) }
+    let b = tab.model.buffer
+    let valid = std.json.Value.parse("[0,3,2,0,1, 0,3,3,1,2, 1,0,4,0,0]")?
+    let maybe = semantic_spans(b, 2, valid)
+    assert maybe.is_some()
+    let spans = maybe ?? []
+    assert spans.len() == 3 && spans[0].lo == 5 && spans[1].lo == 8 && spans[2].line == 2
+    for invalid in ["[0,1,2,0,0]", "[0,2,1,0]", "[0,3,1,4,0]", "[0,5,20,0,0]", "[0,3,2,1,0,0,1,2,0,0]"] {
+        assert semantic_spans(b, 2, std.json.Value.parse(invalid)?).is_none()
+    }
+    let service = SemanticSession { names: ["variable", "method"], mods: ["readonly", "deprecated"] }
+    service.jobs.push(SemanticJob { path: "test.ts", version: 1, synced: 1, finished: true, spans: move spans })
+    let runs: Vec<InkSpan> = [InkSpan { lo: 0, hi: 11, kind: .Plain, ink: 0xffffff }]
+    service.overlay(tab, 1, theme(false), mut runs)
+    assert runs.len() == 4 && runs[0].lo == 0 && runs[0].hi == 5 && runs[0].ink == 0xffffff
+    assert runs[1].ink == 0x79c0ff && runs[2].ink == 0xffffff
+    assert runs[3].ink == 0xd2a8ff && runs[3].strike
+}
+
+test "background token jobs cancel on edits, drop late replies and preserve the foreground LSP request" {
+    provide { std.sys.Host } {
+        let s = Workbench { welcome: false }
+        s.tabs.push(Tab { path: "/p/test.ts", name: "test.ts", model: editor.Model.new("note") })
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript", current: .References, seq: 44 }
+        s.ls.semantic.configure(std.json.Value.parse("{\"semanticTokensProvider\":{\"full\":true,\"legend\":{\"tokenTypes\":[\"class\"]}}}")?)
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.semantic_step() }
+        assert s.ls.semantic.jobs.len() == 1 && s.ls.semantic.jobs[0].id == FIRST_SEMANTIC_REQUEST
+        let first = "{\"id\":$FIRST_SEMANTIC_REQUEST,\"result\":{\"data\":[0,0,4,0,0]}}"
+        s.tabs[0].model.select(editor.Selection.at(4))
+        let _ = s.tabs[0].model.insert("s")
+        assert !s.receive_language(std.json.Value.parse(first)?)
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.semantic_step() }
+        assert !s.receive_language(std.json.Value.parse(first)?)
+        let next = "{\"id\":${FIRST_SEMANTIC_REQUEST + 1},\"result\":{\"data\":[0,0,5,0,0]}}"
+        assert s.receive_language(std.json.Value.parse(next)?)
+        assert s.ls.semantic.jobs[0].spans[0].hi == 5
+        assert s.ls.current == .References && s.ls.seq == 44
+        let _ = s.tabs[0].model.insert("!")
+        s.ls.sync(s.tabs)
+        for _ in 0..4u64 { s.semantic_step() }
+        s.editor_options.semantic = false
+        s.semantic_step()
+        assert s.ls.semantic.jobs.is_empty()
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("/cancelRequest")
+    }
+}

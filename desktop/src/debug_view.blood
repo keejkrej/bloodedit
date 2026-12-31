@@ -1,0 +1,172 @@
+namespace bloodedit
+
+// VS Code Modern UI uses a 28px pane header and 22px tree rows. Keep the
+// bottom panes anchored as the set of supported adapter features changes.
+struct DebugPanes {
+    variables: f32, watch: f32, stack: f32, scripts: f32, breaks: f32, bottom: f32
+}
+
+fn Workbench.debug_panes(s: Workbench, side: ui.Rect) -> DebugPanes {
+    let d = s.debug
+    let top = side.y + 33.0
+    let bottom = side.y + side.h - 1.0
+    let rows = s.breaks.len() + (if d.exception_controls() { 2u64 } else { 0u64 })
+    let capacity = std.f32.max(1.0, side.h * 0.21 / ROW).to_u64()
+    let count = if d.hide_breaks { 0u64 } else { std.num.min(rows, capacity) }
+    let breaks = bottom - 28.0 - count.to_f32() * ROW
+    let show = d.active && !d.sources.is_empty()
+    let extra = if !show || !d.show_scripts { 0.0f32 } else { std.f32.min(side.h * 0.19, d.sources.len().to_f32() * ROW) }
+    let scripts = if show { breaks - 28.0 - extra } else { breaks }
+    let available = std.f32.max(0.0, scripts - top - 84.0)
+    let variables = if d.hide_run { 0.0f32 } else { if d.active { 238.0f32 } else { 252.0f32 } }
+    let watch = if d.hide_watch { 0.0f32 } else { if d.active { 127.0f32 } else { 131.0f32 } }
+    let stack = if d.hide_frames { 0.0f32 } else { if d.active { 128.0f32 } else { 182.0f32 } }
+    let scale = available / std.f32.max(1.0, variables + watch + stack)
+    let middle = top + 28.0 + std.f32.round(variables * scale)
+    DebugPanes { variables: top, watch: middle, stack: middle + 28.0 + std.f32.round(watch * scale), scripts, breaks, bottom }
+}
+
+fn Workbench.debug_scroll(mut s: Workbench, side: ui.Rect, y: f32, amount: f32) {
+    let panes = s.debug_panes(side)
+    if y < panes.watch {
+        let n = std.f32.max(0.0, (panes.watch - panes.variables - 28.0) / ROW).to_u64()
+        s.debug.top = shift_index(s.debug.top, amount, s.debug.variables.len().saturating_sub(n))
+    } else if y < panes.stack {
+        let n = std.f32.max(0.0, (panes.stack - panes.watch - 28.0) / ROW).to_u64()
+        s.debug.watch_top = shift_index(s.debug.watch_top, amount, s.debug.watches.len().saturating_sub(n))
+    } else if y < panes.scripts {
+        let n = std.f32.max(0.0, (panes.scripts - panes.stack - 50.0) / ROW).to_u64()
+        s.debug.frames_top = shift_index(s.debug.frames_top, amount, s.debug.frames.len().saturating_sub(n))
+    } else if y < panes.breaks {
+        let n = std.f32.max(0.0, (panes.breaks - panes.scripts - 28.0) / ROW).to_u64()
+        s.debug.sources_top = shift_index(s.debug.sources_top, amount, s.debug.sources.len().saturating_sub(n))
+    } else {
+        let n = std.f32.max(0.0, (panes.bottom - panes.breaks - 28.0) / ROW).to_u64()
+        let rows = s.breaks.len() + (if s.debug.exception_controls() { 2u64 } else { 0u64 })
+        s.debug.breaks_top = shift_index(s.debug.breaks_top, amount, rows.saturating_sub(n))
+    }
+}
+
+fn debug_heading(mut p: Surface, side: ui.Rect, y: f32, title: str, open: bool, index: u64) {
+    let at = rect(side.x + 5.0, y, side.w - 11.0, 28.0)
+    if index != 0 { p.box(rect(at.x + 4.0, y, at.w - 8.0, 1.0), p.t.border) }
+    p.icon(rect(at.x + 5.0, y, 17.0, 28.0), if open { "chevron-down" } else { "chevron-right" }, p.t.text, 14.0)
+    p.text(rect(at.x + 24.0, y, at.w - 25.0, 28.0), title, p.t.text, 12.0, ui.FACE_SEMIBOLD)
+    p.target(at, .DebugSection(index))
+}
+
+fn debug_button(mut p: Surface, side: ui.Rect, y: f32, title: str, action: Action) {
+    if y + 26.0 > side.y + side.h { return }
+    let at = rect(side.x + 22.0, y, side.w - 44.0, 26.0)
+    let base_color = if p.t.editor == 0x121314 { 0x4c799cu32 } else { p.t.accent }
+    p.box(at, if p.hover == action { mix_rgb(0xffffff, base_color, 32) } else { base_color }, 4.0)
+    p.text(at, title, 0xffffff, 12.0, ui.FACE_SEMIBOLD, .Center)
+    p.target(at, action)
+}
+
+fn draw_run_intro(s: Workbench, side: ui.Rect, mut p: Surface) {
+    let x = side.x + 21.0
+    let y = side.y
+    let w = side.w - 42.0
+    let t = p.t
+    let link = if t.editor == 0x121314 { 0x6b9fc3u32 } else { t.link }
+    p.text(rect(side.x + 13.0, y, side.w - 48.0, 34.0), "Run And Debug: Run", t.text, 13.0, ui.FACE_SEMIBOLD)
+    debug_button(mut p, side, y + 46.0, if s.has_file() { "Run and Debug" } else { "Open File…" }, if s.has_file() { .DebugStart } else { .Open })
+    if side.h < 125.0 { return }
+    if w >= 229.0 {
+        p.text(rect(x, y + 86.0, w, 18.0), "To customize Run and Debug", t.text)
+        p.text(rect(x + 170.0, y + 86.0, w - 170.0, 18.0), "create a", link)
+        p.text(rect(x, y + 104.0, w, 18.0), "launch.json file.", link)
+    } else {
+        p.text(rect(x, y + 86.0, w, 18.0), "Configure debugging", t.text)
+        p.text(rect(x, y + 104.0, w, 18.0), "Open launch.json", link)
+    }
+    p.target(rect(x, y + 86.0, w, 36.0), .OpenLaunch)
+    debug_button(mut p, side, y + 134.0, "Run Without Debugging", .RunFile)
+    if side.h < 232.0 { return }
+    p.text(rect(x, y + 173.0, w, 18.0), "Run the active file in the integrated", t.text)
+    p.text(rect(x, y + 191.0, w, 18.0), "terminal using its configured runtime.", t.text)
+    p.text(rect(x, y + 209.0, w, 18.0), "Open Terminal", link)
+    p.target(rect(x, y + 209.0, w, 18.0), .Terminal)
+    debug_button(mut p, side, y + 241.0, "Run Task…", .RunTask)
+}
+
+fn draw_run(s: Workbench, side: ui.Rect, mut p: Surface) {
+    let d = s.debug
+    let x = side.x
+    let right = x + side.w
+    let y = side.y
+    let t = p.t
+    p.button(rect(right - 27.0, y + 5.0, 22.0, 23.0), "ellipsis", .Menu(5))
+    if !d.active && d.plan.is_none() && s.breaks.is_empty() { draw_run_intro(s, side, mut p); return }
+    let start = x + std.f32.min(110.0, side.w * 0.37)
+    p.text(rect(x + 13.0, y, start - x - 14.0, 34.0), "Run And Debug", t.text, 13.0, ui.FACE_SEMIBOLD)
+    let launch = rect(start, y + 5.0, right - start - 57.0, 24.0)
+    p.box(launch, t.chrome, 1.0, t.key)
+    p.icon(rect(start + 1.0, y + 5.0, 23.0, 24.0), "debug-start", if t.light { 0x358134 } else { 0x89d185 })
+    p.box(rect(start + 24.0, y + 6.0, 1.0, 22.0), t.key)
+    let title = if d.plan is .Some(plan) { plan.run.title.clone() } else { "Debug Current File" }
+    p.text(rect(start + 30.0, y + 5.0, launch.w - 52.0, 24.0), title, t.text, 12.0)
+    p.icon(rect(right - 81.0, y + 5.0, 17.0, 24.0), "chevron-down", t.secondary, 12.0)
+    p.target(launch, .DebugStart)
+    p.button(rect(right - 53.0, y + 5.0, 22.0, 23.0), "settings-gear", .OpenLaunch, 15.0)
+    let panes = s.debug_panes(side)
+    draw_variables(s, side, panes, mut p)
+    draw_watches(s, side, panes, mut p)
+    draw_stack(s, side, panes, mut p)
+    if panes.scripts < panes.breaks { draw_scripts(s, side, panes, mut p) }
+    draw_breakpoints(s, side, panes, mut p)
+}
+
+fn debug_bar_box(s: Workbench, l: Layout) -> ui.Rect {
+    let x = if s.debug.bar_x < 0.0 { std.f32.round((l.w - 193.0) * 0.5) } else { s.debug.bar_x }
+    rect(std.f32.clamp(x, 0.0, l.w - 193.0), std.f32.clamp(s.debug.bar_y, TITLE, l.h - 62.0), 193.0, 30.0)
+}
+
+fn draw_debug_bar(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.debug.active { return }
+    p.next()
+    let r = debug_bar_box(s, l)
+    shadow(mut p, r)
+    p.box(r, p.t.chrome, 8.0, p.t.edge)
+    let grip = rect(r.x + 3.0, r.y + 2.0, 19.0, 26.0)
+    p.icon(grip, "gripper", p.t.secondary, 14.0)
+    p.target(grip, .MoveDebug)
+    let paused = s.debug.paused
+    let icons = [if paused { "debug-continue" } else { "debug-pause" }, "debug-step-over", "debug-step-into", "debug-step-out", "debug-restart", "debug-stop"]
+    let actions: [Action; 6] = [if paused { .DebugStart } else { .DebugPause }, .StepOver, .StepIn, .StepOut, .DebugRestart, .DebugStop]
+    for i in 0..6u64 {
+        let color = if i == 5 { 0xf48771u32 } else if i == 4 { 0x89d185u32 } else { 0x75beffu32 }
+        let at = rect(r.x + 23.0 + i.to_f32() * 26.0, r.y + 4.0, 22.0, 22.0)
+        let enabled = i == 0 || i >= 4 || paused
+        if enabled && s.hover == actions[i] { p.box(at, p.t.hover, 4.0) }
+        p.icon(at, icons[i], if !enabled { p.t.secondary } else if p.t.light { mix_rgb(0, color, 90) } else { color })
+        if enabled { p.target(at, actions[i]) }
+    }
+    p.button(rect(r.x + 173.0, r.y + 4.0, 15.0, 22.0), "chevron-down", .Menu(5), 12.0)
+}
+
+fn draw_debug_gutter(s: Workbench, l: Layout, tab: Tab, row: ViewRow, y: f32, mut p: Surface) {
+    if row.sub > 0 || tab.readonly || tab.path.is_empty() { return }
+    let at = rect(l.area.x + 1.0, y, 18.0, l.line_h)
+    p.target(at, .Breakpoint(row.line))
+    let marked = false
+    for bp in s.breaks {
+        if row.line != bp.line || !same_path(bp.path, tab.path) { continue }
+        p.icon(at, if bp.disabled || !s.debug.active || bp.verified { "circle-filled" } else { "circle-outline" },
+            if bp.disabled { p.t.secondary } else { 0xe51400 }, 15.0)
+        marked = true
+        break
+    }
+    if !marked && s.hover == .Breakpoint(row.line) { p.icon(at, "circle-filled", 0x823934, 15.0) }
+    if s.debug.paused && s.debug.frame < s.debug.frames.len() {
+        let frame = s.debug.frames[s.debug.frame]
+        if frame.line == row.line && same_path(frame.file, tab.path) {
+            let first = s.debug.frame == 0
+            let bg = if p.t.light { if first { 0xffffccu32 } else { 0xcdf5d8u32 } }
+                else if first { 0x4f501eu32 } else { 0x1d3b2bu32 }
+            p.box(rect(l.content.x, y, l.content.w, l.line_h), bg)
+            p.icon(at, if first { "debug-stackframe-active" } else { "debug-stackframe" }, 0xffda58, 16.0)
+        }
+    }
+}

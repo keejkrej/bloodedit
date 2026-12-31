@@ -1,0 +1,118 @@
+namespace bloodedit
+
+fn painted(tab: Tab, cache: GrammarCache, line: u64, focused: bool, t: Theme) -> Vec<InkSpan> {
+    let c = ColorState.new(tab.language_file())
+    let runs: Vec<InkSpan> = []
+    let ok = cache.colored(tab, line, tab.model.buffer.line(line), t, focused, mut c, mut runs)
+    if !ok { return [] }
+    runs
+}
+
+test "native grammar scopes, changing themes and edits inside two views of a file" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets"), width: 1280.0, height: 800.0 }
+        s.discover()
+        assert s.addons.grammars.len() >= 75
+        s.new_file()
+        s.tabs[0].lang = "py"
+        s.on_text("def greet(user):\n    # greeting\n    return f'Hello, {user}'\n")
+        assert s.refresh_tokens()
+        assert s.grammars.loaded.len() == 1
+        assert !s.refresh_tokens()
+        let runs = painted(s.tabs[0], s.grammars, 1, true, theme(false))
+        assert runs.len() >= 5 && runs[0].ink == 0xff7b72 && runs[2].ink == 0xd2a8ff
+        let comment = painted(s.tabs[0], s.grammars, 2, true, theme(false))
+        assert comment[1].ink == 0x8b949e && comment[1].kind == .Comment
+        s.split_editor()
+        assert s.refresh_tokens() && s.grammars.loaded.len() == 1
+        let mirror = painted(s.tabs[0], s.grammars, 2, false, theme(false))
+        assert mirror[1].ink == comment[1].ink
+        assert s.use_theme("Monokai") && s.refresh_tokens()
+        let color = s.custom_theme ?? Theme {}
+        let changed = painted(s.tabs[0], s.grammars, 2, false, color)
+        assert changed[1].ink == 0x88846f
+        s.tabs[0].model.select(editor.Selection.at(0))
+        s.on_text("'''")
+        assert s.refresh_tokens()
+        let note = painted(s.tabs[0], s.grammars, 2, true, color)
+        assert note[1].kind == .StringLit
+        s.command(.Undo)
+        assert s.refresh_tokens()
+        let restored = painted(s.tabs[0], s.grammars, 2, true, color)
+        assert restored[1].kind == .Comment
+    }
+}
+
+test "local grammar extends a file type, resolves an included scope and is discarded on disable" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-grammar")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let folder = join(home, "bundle")
+        std.sys.Fs.create_dir(folder)?
+        let manifest = """
+            {"name":"demo","publisher":"dev","contributes":{
+                "languages":[{"id":"demo","extensions":[".demo"]}],
+                "grammars":[
+                    {"language":"demo","scopeName":"source.demo","path":"./syntax.json"},
+                    {"language":"demo","scopeName":"source.bad","path":"../outside.json"},
+                    {"scopeName":"source.extra","path":"./extra.json"}
+                ]}}
+            """
+        std.sys.Fs.write(join(folder, "package.json"), std.bytes.of_str(manifest))?
+        let grammar = """
+            {"scopeName":"source.demo","patterns":[{"include":"source.extra#word"}]}
+            """
+        let extra = """
+            {"scopeName":"source.extra","repository":{"word":{"match":"note","name":"keyword.control.demo"}}}
+            """
+        std.sys.Fs.write(join(folder,"syntax.json"),std.bytes.of_str(grammar))?
+        std.sys.Fs.write(join(folder,"extra.json"),std.bytes.of_str(extra))?
+        std.sys.Fs.write(join(home,"outside.json"),std.bytes.of_str(extra))?
+        let file = join(home, "a.demo")
+        std.sys.Fs.write(file, std.bytes.of_str("note 12"))?
+        let s = Workbench { home: home.clone(), assets: absolute("desktop/assets") }
+        s.prefs.extension_paths.push(folder.clone())
+        s.discover()
+        assert s.addons.items[0].grammars == 2 && s.open_file(file)
+        assert s.refresh_tokens()
+        let first = painted(s.tabs[0], s.grammars, 1, true, theme(false))
+        assert first.len() == 3 && first[0].kind == .Keyword && first[0].ink == 0xc586c0
+        s.prefs.disabled_extensions.push("dev.demo")
+        s.discover()
+        let _ = s.refresh_tokens()
+        assert s.grammars.loaded.is_empty()
+    }
+}
+
+test "token inspector follows the caret, resolves the theme selector and copies a scope path component" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets"), width: 1280.0, height: 800.0 }
+        s.discover()
+        s.new_file()
+        s.tabs[0].lang = "py"
+        s.on_text("class Report:\n    pass")
+        s.tabs[0].model.select(editor.Selection.at(8))
+        s.command(.InspectScopes)
+        assert s.inspector != 0
+        assert s.token_details(theme(false)).is_some()
+        if s.token_details(theme(false)) is .Some(info) {
+            assert info.text == "Report" && info.length == 6 && info.language == "python"
+            assert info.foreground == "#4EC9B0" && info.background == "#121314" && info.ratio == "9.14"
+            assert info.scopes.len() == 3 && info.selector == "entity.name.type"
+        }
+        for path in ["", "Report.py"] {
+            s.tabs[0].path = path.clone()
+            let l = s.dimensions()
+            let p = render(s, l)
+            assert p.hit(l.content.x + 8.0 * l.cell + 199.0, l.content.y + l.line_h + 205.0) == .CopyScope(7)
+        }
+        s.command(.CopyScope(7))
+        assert s.test_clipboard == "entity.name.type.class.python"
+        s.on_key(.Home, ui.Mods {})
+        s.command(.CopyScope(0))
+        assert s.test_clipboard == "class"
+        s.on_key(.Escape, ui.Mods {})
+        assert s.inspector == 0
+        assert contrast(0, 0xffffff) == "21.00"
+    }
+}

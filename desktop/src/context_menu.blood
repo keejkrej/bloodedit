@@ -1,0 +1,202 @@
+namespace bloodedit
+
+fn Workbench.context_items(s: Workbench, group: u64) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    let pair = group == 10 && s.tree.selection.len() == 2 &&
+        (for row in s.tree.rows { if row.dir && s.tree.is_chosen(row.path) { break false } } else { true })
+    let folder = s.tree.selected.is_empty() || s.tree.is_root(s.tree.selected)
+    if group == 10 {
+        for entry in s.tree.rows { if entry.path == s.tree.selected { folder = entry.dir; break } }
+    }
+    for choice in menu_items(group) {
+        let a = choice.action
+        if group == 10 {
+            if s.tree.has_many() && a == .SelectCompare { continue }
+            if a == .SearchName && !folder && script_path(s.tree.selected) { list.push(item("Find File References", .FileReferences)); continue }
+            if a == .CompareSelected && pair { list.push(item("Compare Selected", .ComparePair)); continue }
+            if folder && (a == .OpenSide || a == .ReopenWith || a == .SelectCompare ||
+                a == .CompareSelected || a == .SearchName || a == .OpenTimeline) { continue }
+            if !folder && (a == .NewFile || a == .NewFolder || a == .Collapse || a == .Refresh || a == .Paste) { continue }
+            if s.tree.selected.is_empty() && (a == .Cut || a == .Copy || a == .Rename || a == .Trash) { continue }
+            if a == .CompareSelected && (s.compare_selection.is_empty() || same_path(s.compare_selection, s.tree.selected)) { continue }
+        }
+        if group == 11 && s.has_file() {
+            let tab = s.tabs[s.active]
+            if tab.path.is_empty() && (a == .CopyPath || a == .CopyRelative || a == .CopyCrumbs || a == .RevealFile ||
+                a == .CopyWindow || a == .RevealExplorer || a == .SearchName || a == .ReopenWith) { continue }
+            if a == .Pin && tab.pinned { list.push(item("Unpin", .Pin, choice.shortcut)); continue }
+        }
+        if group == 9 && s.has_file() && s.tabs[s.active].readonly &&
+            (a == .Cut || a == .Paste || a == .RenameSymbol || a == .QuickFix || a == .OrganizeImports || a == .Format) { continue }
+        list.push(choice.clone())
+    }
+    move list
+}
+
+fn Workbench.close_saved(mut s: Workbench) needs { std.sys.Fs } {
+    let group = s.group_members(s.right)
+    for k in 0..group.len() {
+        let i = group[group.len() - k - 1]
+        if i >= s.tabs.len() || s.tabs[i].pinned || s.tabs[i].model.dirty() { continue }
+        s.close_editor(i)
+    }
+}
+
+fn Workbench.open_to_side(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    let initial = s.active
+    let has_file = s.has_file()
+    let split = s.split.is_some()
+    if split { s.other_group() }
+    if !s.open_file(path) {
+        if split { s.other_group() }
+        return
+    }
+    if has_file && !split { s.create_group(initial, true) }
+    s.reveal()
+}
+
+fn Workbench.editor_kinds(s: Workbench) -> Vec<Choice> {
+    if picture_path(s.pending) {
+        return [Choice { title: "Image Preview", detail: "Built-in", action: .AsImage }]
+    }
+    let list: Vec<Choice> = [Choice { title: "Text Editor", detail: "Built-in", action: .AsText }]
+    if ext(s.pending) == "svg" {
+        list.push(Choice { title: "Image Preview", detail: "Built-in", action: .AsImage })
+    }
+    if label(s.pending) == "Markdown" {
+        list.push(Choice { title: "Markdown Preview", detail: "Built-in", action: .AsMarkdown })
+    }
+    move list
+}
+
+fn Workbench.context_action(mut s: Workbench, action: Action) needs { std.sys.Fs, ui.WindowHost } {
+    let path = if action == .AsText || action == .AsImage || action == .AsMarkdown { s.pending.clone() } else { s.selected_path() }
+    if path.is_empty() { s.notice("Select a file first."); return }
+    match action {
+        .OpenSide => s.open_to_side(path)
+        .TerminalHere => {
+            let dir = if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .Dir { path.clone() } else { parent(path) }
+            s.console.directory = move dir
+            s.command_terminal()
+        }
+        .OpenTimeline => {
+            if !s.open_file(path) { return }
+            s.side = .Explorer
+            s.side_visible = true
+            s.timeline = true
+            s.repo.pending = .History
+        }
+        .SearchName => {
+            s.work.replace = false
+            s.options.regexp = false
+            s.pick(.WorkspaceSearch, base(path))
+        }
+        .SelectCompare => { s.compare_selection = path.clone(); s.notice("Selected ${base(path)} for comparison.") }
+        .CompareSelected | .ComparePair => {
+            if s.focus_tree && s.tree.selection.len() == 2 {
+                let paths = s.tree.selected_files(false)
+                if paths.len() == 2 { let _ = s.compare_files(paths[0], paths[1]); return }
+            }
+            let first = s.compare_selection.clone()
+            if first.is_empty() { s.notice("Use Select for Compare on another file first."); return }
+            if s.compare_files(first, path) { s.compare_selection = "" }
+        }
+        .RevealExplorer => {
+            s.zen = false
+            s.side = .Explorer
+            s.side_visible = true
+            s.focus_tree = true
+            s.tree.collapsed = false
+            s.tree.reveal(path)
+        }
+        .CopyCrumbs => {
+            let text = s.tree.relative(path).replace("\\", " > ").replace("/", " > ")
+            let _ = s.clip_write(text, false)
+        }
+        .CopyWindow => {
+            if !s.has_file() || !s.tabs[s.active].existed || s.tabs[s.active].model.dirty() {
+                s.notice("Save the file before opening it in a new window.")
+                return
+            }
+            s.window_path = path.clone()
+            s.new_window = true
+        }
+        .ReopenWith => { s.pending = path.clone(); s.pick(.EditorKind) }
+        .AsImage | .AsText | .AsMarkdown => {
+            if !s.open_file(path) { return }
+            if action == .AsMarkdown { s.open_markdown(false) }
+            else if s.tabs[s.active].is_svg() { s.show_vector(action == .AsImage) }
+            else if action == .AsText && s.tabs[s.active].markdown.is_some() { let _ = s.show_markdown_source(s.active, .None) }
+        }
+        _ => {}
+    }
+}
+
+test "Explorer file menus compare paths, select a terminal folder, choose an editor and open aside" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-context")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "docs")
+        std.sys.Fs.create_dir(root)?
+        let a = join(root, "first.md")
+        let b = join(root, "second.md")
+        std.sys.Fs.write(a, std.bytes.of_str("a"))?
+        std.sys.Fs.write(b, std.bytes.of_str("b"))?
+        let s = Workbench {}
+        s.folder(home)
+        assert s.open_file(a)
+        let first = for i in 0..s.tree.rows.len() { if same_path(s.tree.rows[i].path, a) { break i } } else { s.tree.rows.len() }
+        assert first < s.tree.rows.len()
+        s.pointer(.Node(first), 108.0, 144.0, 1, ui.Mods {}, .Right)
+        assert s.mode == .Menu(10) && s.choices[0].action == .OpenSide
+        let hit = render(s, s.dimensions())
+        assert hit.hit(161.0, 155.0) == .Command(0)
+        s.accept(4)
+        assert same_path(s.compare_selection, a)
+        s.tree.selected = b.clone()
+        s.focus_tree = true
+        s.command(.CompareSelected)
+        assert s.in_diff() && s.compare_selection.is_empty()
+        s.command(.Close)
+        s.tree.selected = b.clone()
+        s.focus_tree = true
+        s.command(.TerminalHere)
+        assert s.console.create && same_path(s.console.directory, root)
+        s.console = Terminals {}
+        s.panel_visible = false
+        s.tree.selected = b.clone()
+        s.focus_tree = true
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.right && s.tabs.len() == 2 && s.split == .Some(0) && !s.tabs[0].views.shared
+        assert same_path(s.tabs[s.active].path, b)
+        s.command(.ReopenWith)
+        assert s.mode == .EditorKind && s.choices.len() == 2
+        s.accept(1)
+        assert s.tabs[s.active].markdown.is_some()
+        s.command(.MarkdownSource)
+        s.command(.RevealExplorer)
+        assert s.focus_tree && same_path(s.tree.selected, b)
+    }
+}
+
+test "Close to the Right keeps the chosen tab, confirms dirty files and skips the left side" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        for _ in 0..4u64 { s.new_file() }
+        s.activate(0)
+        s.on_text("left")
+        s.activate(2)
+        s.on_text("right")
+        s.activate(1)
+        s.command(.CloseRight)
+        assert s.mode == .Unsaved && s.active == 2
+        s.command(.Cancel)
+        assert s.tabs.len() == 4 && !s.closing_all && !s.only_right
+        s.activate(1)
+        s.command(.CloseRight)
+        s.command(.Discard)
+        assert s.tabs.len() == 2 && s.tabs[0].model.buffer.text() == "left"
+        s.command(.CloseSaved)
+        assert s.tabs.len() == 1 && s.tabs[0].model.dirty()
+    }
+}

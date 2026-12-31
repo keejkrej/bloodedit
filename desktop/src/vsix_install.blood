@@ -1,0 +1,203 @@
+namespace bloodedit
+
+fn vsix_target(home: str, id: str) -> str { join(join(home, "vsix"), "ext-${std.text.lower(id)}") }
+
+fn Workbench.managed(s: Workbench, entry: Extension) -> bool {
+    !entry.builtin && !s.home.is_empty() && entry.managed && same_path(entry.root, vsix_target(s.home, entry.id))
+}
+
+fn Workbench.choose_vsix(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.home.is_empty() { s.notice("Enable a user profile to install VSIX contributions."); return }
+    let result = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Install from VSIX"), directory: s.directory(),
+        can_choose_files: true, can_choose_directories: false, allows_multiple: false
+    }) ?? { s.notice("The system file picker is unavailable."); return }
+    let .Some(paths) = result else { return }
+    if paths.len() == 1 { s.preview_vsix(paths[0]) }
+}
+
+fn Workbench.preview_vsix(mut s: Workbench, source: str) needs { std.sys.Fs } {
+    if !s.render && s.home.is_empty() { s.notice("Enable a user profile to install VSIX contributions."); return }
+    if ext(source) != "vsix" { s.notice("Choose a local .vsix file."); return }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(source, VSIX_ARCHIVE_LIMIT) ?? {
+        s.notice("Cannot open this package. Choose a regular VSIX file up to 32 MiB.")
+        return
+    }
+    let .Some(plan) = plan_vsix(raw.view_of(), source) else {
+        s.notice("Cannot install this VSIX. Expected a valid package with supported JSON contributions.")
+        return
+    }
+    for entry in s.addons.items {
+        if std.text.lower(entry.id) != std.text.lower(plan.id) { continue }
+        if !s.managed(entry) { s.notice("An extension with ID ${plan.id} already exists outside the VSIX installer."); return }
+        plan.installed = file_stamp(join(entry.root, "package.json"))
+    }
+    s.cancel()
+    s.vsix = .Some(move plan)
+    s.mode = .ConfirmExtension
+}
+
+fn Workbench.remove_vsix(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.addons.items.len() { return }
+    let entry = s.addons.items[index]
+    if !s.managed(entry) { return }
+    let stamp = file_stamp(join(entry.root, "package.json"))
+    if stamp.is_none() { s.notice("Extension changed. Refresh Extensions and try again."); return }
+    let plan = VsixPlan { id: entry.id.clone(), name: entry.name.clone(), version: entry.version.clone(),
+        source: entry.root.clone(), remove: true, installed: stamp }
+    s.cancel()
+    s.vsix = .Some(move plan)
+    s.mode = .ConfirmExtension
+}
+
+fn vsix_directory(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = join(home, name)
+    if !(try std.sys.Fs.lstat(path)).is_ok() { std.sys.Fs.create_dir_mode(path, 448) ?? return .None }
+    if !workspace_dir(path, home) { return .None }
+    .Some(move path)
+}
+
+// A write never targets an existing extension. Populate a new directory and
+// exercise the regular loader before making it visible to discovery.
+fn VsixPlan.stage(plan: VsixPlan, home: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = vsix_directory(home, "vsix-staging") ?? return .None
+    let path = ""
+    for i in 0..128u64 {
+        let candidate = join(dir, "pending-$i")
+        if (try std.sys.Fs.create_dir_mode(candidate, 448)).is_ok() { path = move candidate; break }
+    }
+    if path.is_empty() || !workspace_dir(path, dir) { return .None }
+    let ready = false
+    defer { if !ready && workspace_dir(path, dir) { std.sys.Fs.remove_tree(path) ?? () } }
+    for part in plan.files {
+        if !valid_name(part.name) || !part.name.ends_with(".json") { return .None }
+        std.sys.Fs.write(join(path, part.name), std.bytes.of_str(part.data)) ?? return .None
+    }
+    let check = Addons {}
+    if !check.register(path, false) || check.items.is_empty() || check.items[0].id != plan.id { return .None }
+    for theme in check.themes {
+        let colors = Theme {}
+        if !colors.read_theme(theme.file, path, 0) { return .None }
+    }
+    for grammar in check.grammars {
+        let doc = read_config(grammar.file) ?? return .None
+        if string_field(doc, "scopeName") != grammar.scope { return .None }
+    }
+    ready = true
+    .Some(path.clone())
+}
+
+fn VsixPlan.commit(plan: VsixPlan, home: str) -> bool needs { std.sys.Fs, FileMoves } {
+    if !workspace_dir(home, home) || vsix_directory(home, "vsix").is_none() { return false }
+    let target = vsix_target(home, plan.id)
+    let stage = if plan.remove { "" } else { plan.stage(home) ?? return false }
+    let promoted = false
+    defer {
+        if !promoted && !stage.is_empty() && workspace_dir(stage, join(home, "vsix-staging")) { std.sys.Fs.remove_tree(stage) ?? () }
+    }
+    let saved = ""
+    if plan.installed.is_some() {
+        let manifest = join(target, "package.json")
+        if !workspace_dir(target, home) || file_stamp(manifest) != plan.installed { return false }
+        let doc = read_config(manifest) ?? return false
+        if !(field(doc, "bloodeditVSIX").as_bool() ?? false) { return false }
+        let publisher = string_field(doc, "publisher")
+        let package_name = string_field(doc, "name")
+        let original = "$publisher.$package_name"
+        if std.text.lower(original) != std.text.lower(plan.id) { return false }
+        let archive = vsix_directory(home, "vsix-backups") ?? return false
+        for i in 0..1024u64 {
+            let path = join(archive, "ext-${std.text.lower(plan.id)}-$i")
+            if !(try std.sys.Fs.lstat(path)).is_ok() { saved = move path; break }
+        }
+        if saved.is_empty() || !move_new(target, saved) { return false }
+    }
+    if plan.remove { return !saved.is_empty() }
+    if !move_new(stage, target) {
+        if !saved.is_empty() { let _ = move_new(saved, target) }
+        return false
+    }
+    promoted = true
+    true
+}
+
+fn Workbench.commit_vsix(mut s: Workbench) needs { std.sys.Fs, FileMoves } {
+    if s.mode != .ConfirmExtension || s.render { return }
+    let .Some(plan) = std.mem.replace(mut s.vsix, .None) else { return }
+    s.cancel()
+    if !s.ensure_home() { return }
+    let target = vsix_target(s.home, plan.id)
+    if plan.installed.is_some() {
+        for tab in s.tabs {
+            if in_folder(tab.path, target) && tab.model.dirty() { s.notice("Save or discard changes to the extension first."); return }
+        }
+    }
+    if !plan.commit(s.home) {
+        s.notice("Could not change ${plan.id}. Check the package and refresh Extensions.")
+        return
+    }
+    s.side = .Extensions
+    s.side_visible = true
+    if plan.remove {
+        let count = s.tabs.len()
+        for j in 0..count {
+            let i = count - j - 1
+            if s.tabs[i].extension is .Some(page) && same_path(page.root, target) { s.close_tab(i, true) }
+        }
+    }
+    s.discover()
+    if s.theme_named(s.theme_name).is_none() {
+        let _ = s.use_theme(if s.light { "Light 2026" } else { "Dark 2026" })
+        s.preferences_changed(.ToggleTheme)
+    }
+    s.addons.search("@installed")
+    if plan.remove {
+        s.notice("Uninstalled ${plan.name}. The previous files are in the profile’s vsix-backups folder.")
+    } else if s.addons.index_for(target) is .Some(index) {
+        s.show_extension(index)
+        s.notice("Installed ${plan.name} contributions. Extension code is disabled.")
+    }
+}
+
+fn VsixPlan.summary(plan: VsixPlan) -> str {
+    let labels = ["theme", "language", "grammar", "snippet file"]
+    let text = ""
+    for i in 0..4u64 {
+        let n = plan.supplied[i]
+        if n == 0 { continue }
+        if !text.is_empty() { text = "$text, " }
+        text = "$text$n ${labels[i]}"
+        if n > 1 { text = "${text}s" }
+    }
+    text
+}
+
+fn draw_vsix(s: Workbench, l: Layout, mut p: Surface) {
+    if s.vsix is .Some(plan) { draw_vsix_plan(plan, l, mut p) }
+}
+
+fn draw_vsix_plan(plan: VsixPlan, l: Layout, mut p: Surface) {
+    p.next()
+    let t = p.t
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    p.box(screen, 0x000000, 0.0, 0, 0.46)
+    p.target(screen, .Separator)
+    let w = std.f32.min(508.0, l.w - 36.0)
+    let r = rect((l.w - w) * 0.5, (l.h - 218.0) * 0.5, w, 218.0)
+    shadow(mut p, r)
+    let verb = if plan.remove { "Uninstall" } else if plan.installed.is_some() { "Update" } else { "Install" }
+    let x = r.x + 60.0
+    p.icon(rect(r.x + 16.0, r.y + 17.0, 32.0, 32.0), "extensions", t.active, 25.0)
+    p.text(rect(x, r.y + 17.0, w - 76.0, 31.0), "$verb ${plan.name}?", t.active, 15.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, r.y + 47.0, w - 76.0, 22.0), "${plan.id}   v${plan.version}", t.secondary)
+    let summary = if plan.remove { "Remove these contributions from the current profile." } else { plan.summary() }
+    p.text(rect(x, r.y + 79.0, w - 76.0, 22.0), summary, t.text)
+    let behavior = if plan.remove { "Files will be kept in the profile’s vsix-backups folder." }
+        else if plan.has_code { "This package includes extension code. Bloodedit will skip it." }
+        else { "Bloodedit will install only the supported JSON files." }
+    p.text(rect(x, r.y + 103.0, w - 76.0, 22.0), behavior, t.text)
+    let origin = if plan.remove { plan.source.clone() } else { base(plan.source) }
+    p.text(rect(x, r.y + 127.0, w - 76.0, 21.0), origin, t.secondary, 12.0)
+    dialog_button(mut p, rect(r.x + w - 210.0, r.y + 170.0, 90.0, 29.0), verb, .ConfirmVsix, true)
+    dialog_button(mut p, rect(r.x + w - 110.0, r.y + 170.0, 90.0, 29.0), "Cancel", .Cancel, false)
+}

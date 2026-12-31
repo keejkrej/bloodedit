@@ -1,0 +1,135 @@
+// Selection commands adapted from VS Code's multicursor.ts (Microsoft, MIT).
+namespace editor
+
+pub const CURSOR_LIMIT: u64 = 10000
+
+/// Copy the primary selection's UTF-16 columns on each logical line.
+/// As in the workbench, a short line clamps each endpoint separately.
+pub fn Model.cursors_to_edge(mut m: Model, down: bool) -> bool {
+    let source = m.buffer.range(m.primary())
+    let first = source.start.line
+    let count = if down { m.buffer.lines() - first + 1 } else { first }
+    if count > CURSOR_LIMIT { return false }
+    let next: Vec<Selection> = []
+    for i in 0..count {
+        let line = if down { first + i } else { first - i }
+        let text = m.buffer.line(line)
+        let at = m.buffer.start(line)
+        next.push(Selection {
+            anchor: at + column_byte(text, source.start.column)
+            caret: at + column_byte(text, source.end.column)
+        })
+    }
+    m.selections = move next
+    m.goal = .None
+    true
+}
+
+/// Include the final partial line only when some of it is selected.
+pub fn Model.cursors_at_line_ends(mut m: Model) -> bool {
+    let next: Vec<Selection> = []
+    let seen: Set<u64> = Set.new()
+    for sel in m.selections {
+        if sel.empty() { continue }
+        let first = m.buffer.line_at(sel.lo())
+        let last = m.buffer.line_at(sel.hi())
+        if last - first > CURSOR_LIMIT { return false }
+        for line in first..last {
+            let at = m.buffer.end(line)
+            if seen.insert(at) { next.push(Selection.at(at)) }
+            if next.len() > CURSOR_LIMIT { return false }
+        }
+        if sel.hi() != m.buffer.start(last) && seen.insert(sel.hi()) {
+            next.push(Selection.at(sel.hi()))
+            if next.len() > CURSOR_LIMIT { return false }
+        }
+    }
+    if next.is_empty() { return false }
+    m.selections = move next
+    m.goal = .None
+    true
+}
+
+/// Rectangular selection uses display cells so tabs and wide glyphs stay intact.
+pub fn Model.column_select(mut m: Model, first: u64, from: u64, last: u64, to: u64) -> bool {
+    let lo = std.num.min(first, last)
+    let hi = std.num.max(first, last)
+    if lo < 1 || hi > m.buffer.lines() || hi - lo >= CURSOR_LIMIT { return false }
+    let next: Vec<Selection> = []
+    for i in 0..(hi - lo + 1) {
+        let row = if last < first { first - i } else { first + i }
+        let text = m.buffer.line(row)
+        let base = m.buffer.start(row)
+        let a = display_byte(text, from, m.tab_size)
+        let b = display_byte(text, to, m.tab_size)
+        // Skip lines wholly to the left of the selection. A short line
+        // inside a rectangle can still receive a cursor at its end.
+        if a == text.len() && b == a && display_width(text, m.tab_size) < std.num.min(from, to) { continue }
+        next.push(Selection { anchor: base + a, caret: base + b })
+    }
+    if next.is_empty() { return false }
+    m.selections = move next
+    m.goal = .None
+    true
+}
+
+pub fn Model.previous_occurrence(mut m: Model) -> bool {
+    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
+    let text = m.buffer.text()
+    let needle = m.selected()
+    let start = m.selections[m.selections.len() - 1].lo()
+    for pass in 0..2u64 {
+        let at = if pass == 0 { start } else { text.len() }
+        let limit = if pass == 0 { 0u64 } else { start }
+        while at > limit {
+            let found = std.bytes.rfind(std.bytes.of_str(text[limit..at]), std.bytes.of_str(needle)) ?? break
+            let pos = limit + found
+            if m.add_cursor(Selection { anchor: pos, caret: pos + needle.len() }) { return true }
+            at = pos
+        }
+    }
+    false
+}
+
+pub fn Model.skip_occurrence(mut m: Model, backwards: bool) -> bool {
+    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
+    let added = if backwards { m.previous_occurrence() } else { m.next_occurrence() }
+    if !added { return false }
+    let n = m.selections.len()
+    let _ = m.selections.remove(n - 2) ?? return false
+    true
+}
+
+pub fn Model.toggle_cursor(mut m: Model, at: u64) -> bool {
+    if !m.buffer.boundary(at) { return false }
+    for i in 0..m.selections.len() {
+        let sel = m.selections[i]
+        if at >= sel.lo() && at <= sel.hi() {
+            if m.selections.len() == 1 { return false }
+            let _ = m.selections.try_remove(i)
+            m.goal = .None
+            return true
+        }
+    }
+    m.add_cursor(Selection.at(at))
+}
+
+/// With an empty selection the same command copies a complete line.
+pub fn Model.duplicate(mut m: Model) -> bool {
+    let edits: Vec<Edit> = []
+    let rows: Set<u64> = Set.new()
+    for sel in m.selections {
+        if sel.empty() {
+            let line = m.buffer.line_at(sel.caret)
+            if !rows.insert(line) { continue }
+            let at = m.buffer.end(line)
+            let column = sel.caret - m.buffer.start(line)
+            edits.push(Edit { lo: at, hi: at, text: "\n${m.buffer.line(line)}", select: .Some(Selection.at(1 + column)) })
+        } else {
+            let text = m.buffer.slice(sel.lo(), sel.hi())
+            let pick = Selection { caret: text.len() }
+            edits.push(Edit { lo: sel.hi(), hi: sel.hi(), text: move text, select: .Some(pick) })
+        }
+    }
+    m.apply(move edits)
+}

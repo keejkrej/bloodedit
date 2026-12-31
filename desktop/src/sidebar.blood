@@ -1,0 +1,216 @@
+namespace bloodedit
+
+fn draw_side(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.side_visible { return }
+    let area = rect(l.sidebar.x + ACTIVITY, l.sidebar.y, l.sidebar.w - ACTIVITY, l.sidebar.h)
+    match s.side {
+        .Explorer => draw_explorer(s, l, mut p)
+        .Search => draw_search(s, l, area, mut p)
+        .Source => draw_source(s, area, mut p)
+        .References => draw_references(s, area, mut p)
+        .Run => draw_run(s, area, mut p)
+        .Extensions => draw_extensions(s, area, mut p)
+    }
+}
+
+fn draw_sections(s: Workbench, l: Layout, start: f32, mut p: Surface) {
+    let t = p.t
+    let left = l.sidebar.x + ACTIVITY
+    let w = l.sidebar.w - ACTIVITY
+    let y = start
+    for i in 0..2u64 {
+        if s.aux.showing(if i == 0 { .Outline } else { .Timeline }) { continue }
+        let open = if i == 0 { s.outline } else { s.timeline }
+        let h = s.section_height(l.sidebar, i == 0)
+        let at = rect(left + 9.0, y, w - 19.0, 28.0)
+        p.box(rect(at.x, y, at.w, 1.0), t.border)
+        p.icon(rect(at.x + 2.0, y, 16.0, 28.0), if open { "chevron-down" } else { "chevron-right" }, t.text)
+        p.text(rect(at.x + 20.0, y, at.w - 20.0, 28.0), if i == 0 { "Outline" } else { "Timeline" }, t.text, 13.0, ui.FACE_SEMIBOLD)
+        p.target(at, if i == 0 { .ToggleOutline } else { .ToggleTimeline })
+        if open {
+            let action = Action.ResizeSection(i == 0)
+            let grip = rect(at.x, y - 2.0, at.w, 5.0)
+            if s.drag == action || s.hover == action { p.box(grip, t.focus, 2.0) }
+            p.target(grip, action)
+            if i == 1 { draw_history_header(s, at, mut p) }
+            if i == 0 && at.w >= 145.0 {
+                let icon = if s.hidden_symbols.is_empty() { "collapse-all" } else { "expand-all" }
+                p.button(rect(at.x + at.w - 47.0, y + 3.0, 22.0, 22.0), icon, .CollapseOutline)
+                p.button(rect(at.x + at.w - 23.0, y + 3.0, 22.0, 22.0), "ellipsis", .Menu(30))
+            }
+        }
+        y += 28.0
+        if !open { continue }
+        let offset = if i == 0 { s.symbol_top } else { s.history_top }
+        draw_section_rows(s, rect(left, y, w, h), i == 0, offset, mut p)
+        y += h
+    }
+}
+
+fn draw_section_rows(s: Workbench, area: ui.Rect, outline: bool, top: u64, mut p: Surface) {
+    if !outline { draw_timeline(s, area, top, mut p); return }
+    let t = p.t
+    let left = area.x
+    let w = area.w
+    let y = area.y
+    let h = area.h
+    let rows = s.outline_rows()
+    let n = rows.len()
+    let selected = s.current_symbol(rows)
+    if n == 0 {
+        let note = "No symbols found."
+        p.text(rect(left + 24.0, y, w - 34.0, ROW), note, t.secondary, 12.0)
+    }
+    let offset = std.num.min(top, n.saturating_sub((h / ROW).to_u64()))
+    for j in 0..(h / ROW).to_u64() {
+        if offset + j >= n { break }
+        let index = rows[offset + j]
+        let pos = rect(left + 6.0, y + j.to_f32() * ROW, w - 12.0, ROW)
+        let choice = s.symbols[index]
+        let action = Action.Section(index)
+        if selected == .Some(index) { p.box(pos, t.selected, 4.0) }
+        else if s.hover == action || s.hover == .CollapseSymbol(index) { p.box(pos, t.hover, 4.0) }
+        p.target(pos, action)
+        let pad = std.f32.min(w * 0.4, 8.0 * choice.level.to_f32() + 13.0)
+        if index + 1 < s.symbols.len() && s.symbols[index + 1].level > choice.level {
+            let button = rect(left + pad + 3.0, pos.y, 17.0, ROW)
+            let closed = s.hidden_symbols.contains(choice.pos.line)
+            p.button(button, if closed { "chevron-right" } else { "chevron-down" }, .CollapseSymbol(index), 14.0)
+        }
+        let icon = symbol_icon(choice.detail)
+        p.icon(rect(left + 18.0 + pad, pos.y, 17.0, ROW), icon, symbol_color(t, choice.detail))
+        let meta = if s.prefs.outline_numbers { "${choice.pos.line}" } else { "" }
+        let tw = if meta.is_empty() { 0.0f32 } else { 40.0f32 }
+        p.text(rect(left + 40.0 + pad, pos.y, w - 55.0 - tw - pad, ROW), choice.title, t.text)
+        p.text(rect(left + w - tw - 12.0, pos.y, tw, ROW), meta, t.secondary, 11.0, ui.FACE_REGULAR, .Right)
+    }
+
+}
+
+fn search_title(n: u64, files: u64) -> str {
+    let a = if n == 1 { "result" } else { "results" }
+    let b = if files == 1 { "file" } else { "files" }
+    "$n $a in $files $b"
+}
+
+fn draw_search(s: Workbench, l: Layout, side: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let x = side.x
+    let top = side.y
+    let right = side.x + side.w
+    let w = side.w
+    let bottom = top + side.h - 4.0
+    p.text(rect(x + 13.0, top, w - 96.0, 34.0), "Search", t.text, 13.0, ui.FACE_SEMIBOLD)
+    let refresh = rect(right - 131.0, top + 6.0, 23.0, 22.0)
+    if s.index_busy() { p.button(refresh, "search-stop", .SearchCancel) }
+    else { p.button(refresh, "refresh", .SearchRefresh) }
+    p.button(rect(right - 105.0, top + 6.0, 23.0, 22.0), "clear-all", .Clear)
+    p.button(rect(right - 79.0, top + 6.0, 23.0, 22.0), "new-file", .SearchEditor)
+    p.button(rect(right - 54.0, top + 6.0, 23.0, 22.0), if s.work.as_tree { "list-tree" } else { "list-flat" }, .SearchAsTree)
+    p.button(rect(right - 28.0, top + 6.0, 23.0, 22.0), if s.work.hidden.is_empty() { "collapse-all" } else { "expand-all" }, .CollapseSearch)
+    let field = field_box(l, .WorkspaceSearch, 0)
+    let focused = s.mode == .WorkspaceSearch
+    let bad = !s.work.needle.is_empty() && s.work.query.is_none()
+    if focused {
+        draw_field(mut p, field, s.prompt, "Search", "", s.input == 0, bad, 2, field_padding(.WorkspaceSearch, 0, field.w))
+    } else {
+        let model = editor.Model.new(s.work.needle)
+        draw_field(mut p, field, model, "Search", "", false, bad, 2, field_padding(.WorkspaceSearch, 0, field.w))
+    }
+    draw_options(mut p, field, s.work.opts)
+    p.button(rect(x + 3.0, field.y + 2.0, 18.0, 23.0), if s.work.replace { "chevron-down" } else { "chevron-right" }, .SearchReplace, 14.0)
+    let extra = if s.work.replace { 31.0f32 } else { 0.0f32 }
+    if s.work.replace {
+        let second = field_box(l, .WorkspaceSearch, 1)
+        if focused { draw_field(mut p, second, s.replacement, "Replace", "", s.input == 1, false, 3, field_padding(.WorkspaceSearch, 1, second.w)) }
+        else { draw_field(mut p, second, editor.Model.new(s.work.replacement), "Replace", "", false, false, 3, field_padding(.WorkspaceSearch, 1, second.w)) }
+        draw_preserve(mut p, second, s.work.opts.preserve)
+        p.button(rect(right - 36.0, second.y + 1.0, 23.0, 24.0), "replace-all", .PreviewReplace)
+    }
+    p.button(rect(right - 32.0, top + 65.0 + extra, 22.0, 17.0), "ellipsis", .SearchDetails)
+    if s.work.details { draw_search_filters(s, l, mut p); extra += 89.0 }
+    let n = s.work.results.len()
+    let info = if s.tree.root.is_empty() && s.tabs.is_empty() { "Open a folder to search files." }
+        else if bad { "Invalid regular expression" }
+        else if s.work.needle.is_empty() { "" }
+        else if s.index_busy() { "Searching…  $n results" }
+        else if s.work.canceled { "Search canceled.  $n results" }
+        else if n == 0 { "No results found" }
+        else { search_title(n, s.work.matched) }
+    let heading = rect(x + 23.0, top + 80.0 + extra, w - 32.0, ROW)
+    p.text(heading, info, if bad { t.error } else { t.secondary })
+    if s.tree.root.is_empty() && s.tabs.is_empty() { p.target(heading, .Folder) }
+    if n > 0 && !s.index_busy() && !s.work.canceled {
+        let start = heading.x + info.len().to_f32() * 5.39 + 2.0
+        if start + 85.0 < right {
+            let link = rect(start, heading.y, right - start - 8.0, ROW)
+            p.text(link, "- Open in editor", t.link, 13.0)
+            p.target(link, .SearchEditor)
+        }
+    }
+    let y = top + 105.0 + extra
+    let visible = s.work.capacity(side.h)
+    let stop = std.num.min(s.work.rows.len(), s.work.top + visible)
+    for i in s.work.top..stop {
+        if y + ROW > bottom { break }
+        let entry = s.work.rows[i]
+        let j = entry.index
+        let hit = s.work.results[j]
+        let group = rect(x + 7.0, y, w - 14.0, ROW)
+        let base_x = x + std.f32.min(entry.depth.to_f32() * 8.0, std.f32.max(0.0, w - 140.0))
+        let space = right - base_x
+        let current = s.work.highlight && s.work.cursor == i
+        let focused = current && s.mode == .SearchResults
+        if entry.kind == .Match {
+            let hot = current || s.hover == .Result(j) || s.hover == .ReplaceResult(j) || s.hover == .DismissResult(j)
+            let tools = if !hot { 0.0f32 } else if s.work.replace { 45.0f32 } else { 23.0f32 }
+            if hot { p.box(group, if focused { t.selected } else { t.hover }, 4.0, if focused { t.focus } else { 0 }) }
+            if hit.match_width > 0.0 {
+                let left = base_x + 43.0 + hit.match_left
+                let width = std.f32.min(right - left - 11.0 - tools, hit.match_width)
+                p.box(rect(left, y + 3.0, width, 16.0), if t.light { 0xb9dbef } else { 0x1d3d4b }, 2.0)
+            }
+            p.text(rect(base_x + 43.0, y, space - 58.0 - tools, ROW), hit.title, t.text)
+            p.target(group, .Result(j))
+            if hot { search_actions(s, group, j, false, mut p) }
+            y += ROW
+            continue
+        }
+        let folder = entry.kind == .Folder
+        let action: Action = if folder { .SearchFolder(i) } else { .SearchGroup(j) }
+        let hidden = if folder { s.work.hidden.contains(entry.folder) } else { s.work.hidden.contains(hit.path) }
+        p.target(group, action)
+        let over = current || s.hover == action || (!folder && (s.hover == .ReplaceGroup(j) || s.hover == .DismissGroup(j)))
+        let reserve = if over && s.work.replace { 18.0f32 } else { 0.0f32 }
+        if over { p.box(group, if focused { t.selected } else { t.hover }, 4.0, if focused { t.focus } else { 0 }) }
+        p.icon(rect(base_x + 15.0, y, 18.0, ROW), if hidden { "chevron-right" } else { "chevron-down" }, t.text)
+        if folder { p.text(rect(base_x + 35.0, y, space - 80.0, ROW), entry.title, t.text) }
+        else {
+            let name = base(hit.path)
+            p.file(base_x + 36.0, y, ROW, name)
+            let text_w = if hit.file_width > 0.0 { hit.file_width } else { editor.display_width(name, 4).to_f32() * 6.6 }
+            let nw = std.f32.min(space - 106.0 - reserve, text_w + 6.0)
+            p.text(rect(base_x + 56.0, y, nw, ROW), name, t.text)
+            let rel = hit.detail
+            if !s.work.as_tree && rel.len() > name.len() {
+                p.owned_text(rect(base_x + 56.0 + nw, y, space - 105.0 - nw - reserve, ROW), rel[0..rel.len() - name.len() - 1].clone(), t.secondary, 11.0)
+            }
+        }
+        if over && !folder { search_actions(s, group, j, true, mut p) }
+        else {
+            let pill_w = if entry.count < 10 { 19.0f32 } else { 23.0f32 }
+            let pill = rect(right - 18.0 - pill_w, y + 2.0, pill_w, 18.0)
+            p.box(pill, t.accent, 9.0)
+            p.text(pill, "${entry.count}", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+        }
+        y += ROW
+    }
+    let total = s.work.rows.len()
+    if total > visible {
+        let h = visible.to_f32() * ROW
+        let thumb = std.f32.max(18.0, h * (visible.to_f32() / total.to_f32()))
+        let offset = (h - thumb) * std.num.min(total - visible, s.work.top).to_f32() / (total - visible).to_f32()
+        p.box(rect(right - 5.0, top + 105.0 + extra + offset, 3.0, thumb), t.secondary, 2.0, 0, 0.5)
+    }
+}
+

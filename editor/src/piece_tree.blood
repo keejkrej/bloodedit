@@ -1,0 +1,433 @@
+/// Piece table derived from vs/editor/common/model/pieceTreeTextBuffer.
+/// A leaf points into an append-only UTF-8 string and its LF index. Interior
+/// AVL nodes cache bytes, UTF-16 units and newlines. Splitting a large file does not
+/// copy its contents. Slot zero is the empty tree.
+namespace editor
+
+@derive(Copy)
+struct Node {
+    offset: u64 = 0
+    first: u64 = 0
+    bytes: u64 = 0
+    units: u64 = 0
+    breaks: u64 = 0
+    height: u64 = 0
+    left: u64 = 0
+    right: u64 = 0
+}
+
+pub struct Buffer {
+    priv source: str = ""
+    priv lf: Vec<u64> = []
+    priv units: u64 = 0
+    priv samples: Vec<u64> = [0]
+    priv nodes: Vec<Node> = [Node {}]
+    priv free: Vec<u64> = []
+    priv root: u64 = 0
+    display: DisplayIndex = DisplayIndex {}
+}
+
+pub fn Buffer.new(text: str) -> Buffer {
+    let b = Buffer {}
+    b.root = b.append(text)
+    move b
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.nodes[b.root].bytes }
+pub fn Buffer.lines(b: Buffer) -> u64 { b.nodes[b.root].breaks + 1 }
+
+priv fn Buffer.alloc(mut b: Buffer, node: Node) -> u64 {
+    if !b.free.is_empty() {
+        let i = b.free.pop() ?? 0
+        b.nodes[i] = node
+        return i
+    }
+    b.nodes.push(node)
+    b.nodes.len() - 1
+}
+
+priv fn Buffer.drop_tree(mut b: Buffer, id: u64) {
+    if id == 0 { return }
+    let n = b.nodes[id]
+    b.free.push(id)
+    if n.left != 0 {
+        b.drop_tree(n.left)
+        b.drop_tree(n.right)
+    }
+}
+
+priv fn Buffer.append(mut b: Buffer, text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let offset = b.source.len()
+    let first = b.lf.len()
+    let previous = b.units
+    b.source.push(text)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 10 { b.lf.push(offset + i) }
+        b.units += units_for_byte(c)
+        if (offset + i + 1) % UTF_SAMPLE == 0 { b.samples.push(b.units) }
+    }
+    let breaks = b.lf.len() - first
+    let units = b.units - previous
+    b.alloc(Node { offset, first, bytes: text.len(), breaks, units, height: 1 })
+}
+
+priv fn Buffer.branch(mut b: Buffer, left: u64, right: u64) -> u64 {
+    let a = b.nodes[left]
+    let c = b.nodes[right]
+    b.alloc(Node {
+        left, right
+        bytes: a.bytes + c.bytes
+        units: a.units + c.units
+        breaks: a.breaks + c.breaks
+        height: std.num.max(a.height, c.height) + 1
+    })
+}
+
+/// Consume an interior node, handing its two live children to the caller.
+priv fn Buffer.detach(mut b: Buffer, i: u64) -> (u64, u64) {
+    let n = b.nodes[i]
+    b.free.push(i)
+    (n.left, n.right)
+}
+
+priv fn Buffer.balance(mut b: Buffer, left: u64, right: u64) -> u64 {
+    let l = b.nodes[left]
+    let r = b.nodes[right]
+    if l.height > r.height + 1 {
+        let (x, y) = b.detach(left)
+        if b.nodes[x].height >= b.nodes[y].height {
+            let z = b.branch(y, right)
+            return b.branch(x, z)
+        }
+        let (p, q) = b.detach(y)
+        let a = b.branch(x, p)
+        let c = b.branch(q, right)
+        return b.branch(a, c)
+    }
+    if r.height > l.height + 1 {
+        let (x, y) = b.detach(right)
+        if b.nodes[y].height >= b.nodes[x].height {
+            let z = b.branch(left, x)
+            return b.branch(z, y)
+        }
+        let (p, q) = b.detach(x)
+        let a = b.branch(left, p)
+        let c = b.branch(q, y)
+        return b.branch(a, c)
+    }
+    b.branch(left, right)
+}
+
+priv fn Buffer.join(mut b: Buffer, left: u64, right: u64) -> u64 {
+    if left == 0 { return right }
+    if right == 0 { return left }
+    let a = b.nodes[left]
+    let c = b.nodes[right]
+    // Consecutive typing extends one leaf.
+    if a.height == 1 && c.height == 1 && a.offset + a.bytes == c.offset {
+        b.nodes[left].bytes += c.bytes
+        b.nodes[left].units += c.units
+        b.nodes[left].breaks += c.breaks
+        b.free.push(right)
+        return left
+    }
+    if a.height > c.height + 1 {
+        let (l, r) = b.detach(left)
+        let tail = b.join(r, right)
+        return b.balance(l, tail)
+    }
+    if c.height > a.height + 1 {
+        let (l, r) = b.detach(right)
+        let head = b.join(left, l)
+        return b.balance(head, r)
+    }
+    b.branch(left, right)
+}
+
+priv fn Buffer.before(b: Buffer, n: Node, pos: u64) -> u64 {
+    let lo = n.first
+    let hi = lo + n.breaks
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if b.lf[mid] < n.offset + pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo - n.first
+}
+
+priv fn Buffer.split(mut b: Buffer, id: u64, at: u64) -> (u64, u64) {
+    if at == 0 { return (0, id) }
+    let n = b.nodes[id]
+    if at == n.bytes { return (id, 0) }
+    if n.height == 1 {
+        let breaks = b.before(n, at)
+        let units = b.leaf_units(n, at)
+        b.nodes[id].bytes = at
+        b.nodes[id].units = units
+        b.nodes[id].breaks = breaks
+        let r = b.alloc(Node {
+            offset: n.offset + at, first: n.first + breaks
+            bytes: n.bytes - at, units: n.units - units, breaks: n.breaks - breaks, height: 1
+        })
+        return (id, r)
+    }
+    let (left, right) = b.detach(id)
+    let mid = b.nodes[left].bytes
+    if at == mid { return (left, right) }
+    if at < mid {
+        let (x, y) = b.split(left, at)
+        return (x, b.join(y, right))
+    }
+    let (x, y) = b.split(right, at - mid)
+    (b.join(left, x), y)
+}
+
+pub fn Buffer.boundary(b: Buffer, at: u64) -> bool {
+    if at > b.len() { return false }
+    if at == b.len() { return true }
+    let (n, local) = b.locate(at)
+    b.source.is_char_boundary(n.offset + local)
+}
+
+priv fn Buffer.locate(b: Buffer, pos: u64) -> (Node, u64) {
+    let at = pos
+    let n = b.nodes[b.root]
+    while n.left != 0 {
+        let left = b.nodes[n.left]
+        if at < left.bytes { n = left } else { at -= left.bytes; n = b.nodes[n.right] }
+    }
+    (n, at)
+}
+
+/// Refuse reversed, out-of-bounds, or mid-scalar edits before mutating.
+pub fn Buffer.splice(mut b: Buffer, lo: u64, hi: u64, insert: str) -> bool {
+    if lo > hi || !b.boundary(lo) || !b.boundary(hi) { return false }
+    b.display.invalidate(lo)
+    let root = b.root
+    let (prefix, rest) = b.split(root, lo)
+    let (removed, suffix) = b.split(rest, hi - lo)
+    b.drop_tree(removed)
+    let piece = b.append(insert)
+    let head = b.join(prefix, piece)
+    let new_root = b.join(head, suffix)
+    b.root = new_root
+    if b.source.len() > b.len() * 3 + 4194304 {
+        let current = b.text()
+        b = Buffer.new(current)
+    }
+    true
+}
+
+pub fn Buffer.slice(b: Buffer, lo: u64, hi: u64) -> str {
+    if lo >= hi || !b.boundary(lo) || !b.boundary(hi) { return "" }
+    let result = ""
+    let i = lo
+    while i < hi {
+        let (n, local) = b.locate(i)
+        let count = std.num.min(hi - i, n.bytes - local)
+        let start = n.offset + local
+        result.push(b.source[start..start + count])
+        i += count
+    }
+    move result
+}
+
+pub fn Buffer.text(b: Buffer) -> str { b.slice(0, b.len()) }
+
+/// Line numbers are one-based. The first line following EOF starts at EOF.
+pub fn Buffer.start(b: Buffer, line: u64) -> u64 {
+    if line <= 1 { return 0 }
+    if line > b.lines() { return b.len() }
+    let n = b.nodes[b.root]
+    let k = line - 2
+    let base: u64 = 0
+    while n.left != 0 {
+        let left = b.nodes[n.left]
+        if k < left.breaks { n = left } else {
+            k -= left.breaks
+            base += left.bytes
+            n = b.nodes[n.right]
+        }
+    }
+    base + (b.lf[n.first + k] - n.offset) + 1
+}
+
+pub fn Buffer.end(b: Buffer, line: u64) -> u64 {
+    if line >= b.lines() { return b.len() }
+    b.start(std.num.max(line, 1u64) + 1) - 1
+}
+
+pub fn Buffer.line(b: Buffer, number: u64) -> str {
+    b.slice(b.start(number), b.end(number))
+}
+
+pub fn Buffer.line_at(b: Buffer, offset: u64) -> u64 {
+    let n = b.nodes[b.root]
+    let at = std.num.min(offset, n.bytes)
+    let line: u64 = 1
+    while n.left != 0 {
+        let left = b.nodes[n.left]
+        if at < left.bytes { n = left } else {
+            line += left.breaks
+            at -= left.bytes
+            n = b.nodes[n.right]
+        }
+    }
+    line + b.before(n, at)
+}
+
+pub fn Buffer.position(b: Buffer, offset: u64) -> Position {
+    let at = std.num.min(offset, b.len())
+    while !b.boundary(at) { at -= 1 }
+    let line = b.line_at(at)
+    let start = b.start(line)
+    let column = if b.nodes[b.root].units == b.len() { at - start } else { b.units_at(at, false) - b.units_at(start, false) }
+    Position { line, column: 1 + column }
+}
+
+pub fn Buffer.offset(b: Buffer, pos: Position) -> u64 {
+    if pos.line < 1 { return 0 }
+    if pos.line > b.lines() { return b.len() }
+    let start = b.start(pos.line)
+    let end = b.end(pos.line)
+    let column = std.num.min(pos.column.saturating_sub(1), end - start)
+    if column == 0 || b.nodes[b.root].units == b.len() { return start + column }
+    std.num.min(end, b.byte_at_units(b.units_at(start, false) + column, false))
+}
+
+pub fn Buffer.range(b: Buffer, s: Selection) -> Range {
+    Range.new(b.position(s.anchor), b.position(s.caret))
+}
+
+pub fn Buffer.previous(b: Buffer, offset: u64) -> u64 {
+    if offset == 0 { return 0 }
+    let line = b.line_at(offset)
+    let start = b.start(line)
+    if start == offset { return offset - 1 }
+    let (lo, hi) = b.grapheme_window(line, offset, true)
+    lo + std.text.prev_grapheme(b.slice(lo, hi), offset - lo)
+}
+
+pub fn Buffer.next(b: Buffer, offset: u64) -> u64 {
+    if offset >= b.len() { return b.len() }
+    let line = b.line_at(offset)
+    if b.end(line) == offset { return offset + 1 }
+    let (lo, hi) = b.grapheme_window(line, offset, false)
+    lo + std.text.next_grapheme(b.slice(lo, hi), offset - lo)
+}
+
+// The samples map byte boundaries in the append-only source to cumulative
+// UTF-16 lengths. Counting at leading bytes makes a block crossing a scalar
+// safe. Leaf splits reuse this index and never rescan the entire file.
+const UTF_SAMPLE: u64 = 128
+
+priv fn units_for_byte(c: u8) -> u64 {
+    if c < 128 { 1 } else if c < 192 { 0 } else if c < 240 { 1 } else { 2 }
+}
+
+priv fn Buffer.source_units(b: Buffer, at: u64) -> u64 {
+    let block = at / UTF_SAMPLE
+    let count = b.samples[block]
+    for i in (block * UTF_SAMPLE)..at { count += units_for_byte(b.source.byte(i)) }
+    count
+}
+
+priv fn Buffer.leaf_units(b: Buffer, n: Node, at: u64) -> u64 {
+    if at == 0 || n.units == n.bytes { return at }
+    if at == n.bytes { return n.units }
+    b.source_units(n.offset + at) - b.source_units(n.offset)
+}
+
+priv fn Node.length(n: Node, crlf: bool) -> u64 {
+    if crlf { n.units + n.breaks } else { n.units }
+}
+
+/// UTF-16 length of the serialized text, excluding any BOM.
+pub fn Buffer.unit_count(b: Buffer, crlf: bool = false) -> u64 { b.nodes[b.root].length(crlf) }
+
+/// Byte boundary to UTF-16 file offset, accounting for the file's line breaks.
+pub fn Buffer.units_at(b: Buffer, offset: u64, crlf: bool = false) -> u64 {
+    let n = b.nodes[b.root]
+    let at = std.num.min(offset, n.bytes)
+    let total: u64 = 0
+    while n.left != 0 {
+        let left = b.nodes[n.left]
+        if at < left.bytes { n = left } else {
+            total += left.length(crlf)
+            at -= left.bytes
+            n = b.nodes[n.right]
+        }
+    }
+    while at > 0 && !b.source.is_char_boundary(n.offset + at) { at -= 1 }
+    total + b.leaf_units(n, at) + if crlf { b.before(n, at) } else { 0u64 }
+}
+
+/// UTF-16 file offset to byte boundary. A position inside CRLF or a surrogate
+/// pair goes to the beginning of that character, just like column_byte.
+pub fn Buffer.byte_at_units(b: Buffer, units: u64, crlf: bool = false) -> u64 {
+    let n = b.nodes[b.root]
+    if units >= n.length(crlf) { return n.bytes }
+    let remaining = units
+    let start: u64 = 0
+    while n.left != 0 {
+        let left = b.nodes[n.left]
+        let count = left.length(crlf)
+        if remaining < count { n = left } else {
+            start += left.bytes
+            remaining -= count
+            n = b.nodes[n.right]
+        }
+    }
+    if n.bytes == n.units && (!crlf || n.breaks == 0) { return start + remaining }
+    let base = b.source_units(n.offset)
+    let lo = n.offset / UTF_SAMPLE
+    let hi = (n.offset + n.bytes) / UTF_SAMPLE
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let extra = if crlf { b.before(n, mid * UTF_SAMPLE - n.offset) } else { 0u64 }
+        if b.samples[mid] - base + extra <= remaining { lo = mid } else { hi = mid - 1 }
+    }
+    let at = (lo * UTF_SAMPLE).saturating_sub(n.offset)
+    if at > 0 {
+        remaining -= b.samples[lo] - base
+        if crlf { remaining -= b.before(n, at) }
+    }
+    while at < n.bytes {
+        let c = b.source.byte(n.offset + at)
+        let cost = if c == 10 && crlf { 2u64 } else { units_for_byte(c) }
+        if remaining < cost { break }
+        remaining -= cost
+        at += 1
+    }
+    start + at
+}
+
+test "sampled UTF-16 index spans multibyte boundaries, CRLF, appends and AVL splits" {
+    let text = "a".repeat(127)
+    text.push("🙂e\u{301}\n中\né".repeat(48))
+    let b = Buffer.new(text)
+    assert b.splice(8, 24, "no\n🙂")
+    assert !b.splice(12, 12, "xyz")
+    assert b.splice(15, 15, "xyz")
+    assert b.splice(15, 18, "")
+    let end = b.len()
+    assert b.splice(end, end, "\n🙂")
+    let flat = b.text()
+    for crlf in [false, true] {
+        let expected: u64 = 0
+        let offset: u64 = 0
+        while offset < flat.len() {
+            let item = std.text.decode_char(flat, offset)
+            let double = item.len == 4 || (crlf && flat.byte(offset) == 10)
+            assert b.units_at(offset, crlf) == expected
+            assert b.byte_at_units(expected, crlf) == offset
+            if double { assert b.byte_at_units(expected + 1, crlf) == offset }
+            assert b.offset(b.position(offset)) == offset
+            expected += if double { 2u64 } else { 1u64 }
+            offset += item.len
+        }
+        assert b.unit_count(crlf) == expected && b.units_at(offset, crlf) == expected
+        assert b.byte_at_units(expected + 8, crlf) == flat.len()
+    }
+}

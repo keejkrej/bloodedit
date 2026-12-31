@@ -1,0 +1,9 @@
+{
+  "name": "local-line",
+  "publisher": "bloodedit-test",
+  "version": "1.0.0",
+  "private": true,
+  "engines": { "vscode": "^1.100.0" },
+  "activationEvents": ["onLanguage:typescript"],
+  "main": "./extension.cjs"
+}

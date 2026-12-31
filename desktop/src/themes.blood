@@ -1,0 +1,227 @@
+namespace bloodedit
+
+const UNSET_RGB: u32 = 0x1000000
+
+@derive(Copy)
+struct TokenPalette {
+    plain: u32 = UNSET_RGB
+    keyword: u32 = UNSET_RGB
+    string_lit: u32 = UNSET_RGB
+    comment: u32 = UNSET_RGB
+    number: u32 = UNSET_RGB
+    constant: u32 = UNSET_RGB
+    op: u32 = UNSET_RGB
+    function: u32 = UNSET_RGB
+    property: u32 = UNSET_RGB
+    variable: u32 = UNSET_RGB
+    parameter: u32 = UNSET_RGB
+    type_name: u32 = UNSET_RGB
+    added: u32 = UNSET_RGB
+    removed: u32 = UNSET_RGB
+}
+
+fn TokenPalette.lookup(p: TokenPalette, kind: syntax.Tone) -> u32 {
+    match kind {
+        .Keyword => p.keyword, .StringLit => p.string_lit, .Comment => p.comment
+        .Number => p.number, .Constant | .Info => p.constant, .Operator => p.op
+        .Function => p.function, .Property => p.property, .Variable => p.variable
+        .Parameter => p.parameter, .Type => p.type_name, .Addition => p.added, .Deletion => p.removed
+        _ => p.plain
+    }
+}
+
+// Blood syntax classifies tokens more coarsely than TextMate. Match only
+// general scopes, so a language-specific exception never colors every file.
+fn TokenPalette.scope(mut p: TokenPalette, key: str, rgb: u32) {
+    match key.trim() {
+        "keyword" | "keyword.control" | "storage" => p.keyword = rgb
+        "keyword.operator" => p.op = rgb
+        "string" | "string.quoted" => p.string_lit = rgb
+        "comment" | "comment.line" => p.comment = rgb
+        "constant.numeric" => p.number = rgb
+        "constant" | "constant.language" => p.constant = rgb
+        "entity.name.function" | "support.function" | "variable.function" => p.function = rgb
+        "variable.other.property" | "support.type.property-name" | "variable.other.object.property" => p.property = rgb
+        "variable" | "variable.other" | "variable.other.readwrite" => p.variable = rgb
+        "variable.parameter" => p.parameter = rgb
+        "entity.name.type" | "entity.name.class" | "support.class" | "support.type" | "storage.type" => p.type_name = rgb
+        "markup.inserted" => p.added = rgb
+        "markup.deleted" => p.removed = rgb
+        _ => {}
+    }
+}
+
+fn mix_rgb(rgb: u32, background: u32, alpha: u32) -> u32 {
+    let result: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let a = (rgb >> shift) & 255
+        let b = (background >> shift) & 255
+        result |= ((a * alpha + b * (255 - alpha) + 127) / 255) << shift
+    }
+    result
+}
+
+fn css_rgb(value: str, background: u32) -> Option<u32> {
+    let code = parse_hex_color(value) ?? return .None
+    .Some(mix_rgb(code >> 8u32, background, code & 255))
+}
+
+fn themed(colors: std.json.Value, key: str, bg: u32, fallback: u32) -> u32 {
+    css_rgb(string_field(colors, key), bg) ?? fallback
+}
+
+fn Theme.read_colors(mut t: Theme, c: std.json.Value) {
+    t.editor = themed(c, "editor.background", t.editor, t.editor)
+    t.code = themed(c, "editor.foreground", t.editor, t.code)
+    t.chrome = themed(c, "sideBar.background", t.chrome, themed(c, "titleBar.activeBackground", t.chrome, t.chrome))
+    t.active = themed(c, "tab.activeForeground", t.editor, t.code)
+    t.border = themed(c, "panel.border", t.chrome, t.border)
+    t.edge = themed(c, "editorGroup.border", t.editor, t.border)
+    t.text = themed(c, "sideBar.foreground", t.chrome, themed(c, "foreground", t.chrome, t.text))
+    t.secondary = themed(c, "descriptionForeground", t.chrome, themed(c, "tab.inactiveForeground", t.chrome, mix_rgb(t.text, t.chrome, 185)))
+    t.line_number = themed(c, "editorLineNumber.foreground", t.editor, t.line_number)
+    t.focus = themed(c, "focusBorder", t.chrome, t.focus)
+    t.hover = themed(c, "list.hoverBackground", t.chrome, t.hover)
+    t.selected = themed(c, "list.inactiveSelectionBackground", t.chrome, t.selected)
+    t.selection = themed(c, "editor.selectionBackground", t.editor, t.selection)
+    t.word = themed(c, "editor.wordHighlightBackground", t.editor, t.word)
+    t.suggest = themed(c, "quickInputList.focusBackground", t.chrome, t.suggest)
+    t.guide = themed(c, "editorIndentGuide.background1", t.editor, themed(c, "editorIndentGuide.background", t.editor, t.guide))
+    t.tabstrip = themed(c, "editorGroupHeader.tabsBackground", t.editor, t.tabstrip)
+    t.current = themed(c, "editor.lineHighlightBackground", t.editor, t.current)
+    t.read_use = themed(c, "editor.wordHighlightBackground", t.editor, t.word)
+    t.read_active = themed(c, "editor.wordHighlightBackground", t.current, t.word)
+    t.write_use = themed(c, "editor.wordHighlightStrongBackground", t.editor, t.read_use)
+    t.write_active = themed(c, "editor.wordHighlightStrongBackground", t.current, t.read_active)
+    t.text_use = themed(c, "editor.wordHighlightTextBackground", t.editor, t.read_use)
+    t.text_active = themed(c, "editor.wordHighlightTextBackground", t.current, t.read_active)
+    t.active_guide = themed(c, "editorIndentGuide.activeBackground1", t.editor,
+        themed(c, "editorIndentGuide.activeBackground", t.editor, themed(c, "editorWhitespace.foreground", t.editor, t.active_guide)))
+    if t.editor != 0x121314 && !t.light {
+        t.folded = mix_rgb(t.selection, t.editor, 83)
+        t.folded_active = mix_rgb(t.selection, t.current, 83)
+    }
+    t.folded = themed(c, "editor.foldBackground", t.editor, t.folded)
+    t.folded_active = themed(c, "editor.foldBackground", t.current, t.folded_active)
+    t.popup = themed(c, "quickInput.background", t.chrome, themed(c, "editorWidget.background", t.chrome, t.popup))
+    t.accent = themed(c, "button.background", t.chrome, t.accent)
+    t.link = themed(c, "textLink.foreground", t.chrome, t.link)
+    t.error = themed(c, "errorForeground", t.chrome, t.error)
+    t.marker_error = themed(c, "editorError.foreground", t.editor, t.marker_error)
+    t.marker_warning = themed(c, "editorWarning.foreground", t.editor, t.marker_warning)
+    t.marker_info = themed(c, "editorInfo.foreground", t.editor, t.marker_info)
+    t.key = themed(c, "input.border", t.chrome, mix_rgb(t.text, t.chrome, 60))
+    t.hint = themed(c, "editorInlayHint.foreground", t.editor, t.hint)
+    t.hint_bg = themed(c, "editorInlayHint.background", t.editor, t.hint_bg)
+    t.type_hint = themed(c, "editorInlayHint.typeForeground", t.editor, t.hint)
+    t.type_hint_bg = themed(c, "editorInlayHint.typeBackground", t.editor, t.hint_bg)
+    t.parameter_hint = themed(c, "editorInlayHint.parameterForeground", t.editor, t.hint)
+    t.parameter_hint_bg = themed(c, "editorInlayHint.parameterBackground", t.editor, t.hint_bg)
+    t.debug_status = themed(c, "statusBar.debuggingBackground", t.chrome, t.debug_status)
+    t.debug_text = themed(c, "statusBar.debuggingForeground", t.debug_status, t.debug_text)
+    t.current_added_line = themed(c, "diffEditor.insertedLineBackground", t.current, t.current_added_line)
+    t.current_removed_line = themed(c, "diffEditor.removedLineBackground", t.current, t.current_removed_line)
+    t.current_added_text = themed(c, "diffEditor.insertedTextBackground", t.diff_line(true, true), t.current_added_text)
+    t.current_removed_text = themed(c, "diffEditor.removedTextBackground", t.diff_line(false, true), t.current_removed_text)
+    t.added_line = themed(c, "diffEditor.insertedLineBackground", t.editor, t.added_line)
+    t.removed_line = themed(c, "diffEditor.removedLineBackground", t.editor, t.removed_line)
+    t.added_text = themed(c, "diffEditor.insertedTextBackground", t.diff_line(true), t.added_text)
+    t.removed_text = themed(c, "diffEditor.removedTextBackground", t.diff_line(false), t.removed_text)
+    t.tokens.plain = t.code
+}
+
+fn Theme.read_theme(mut t: Theme, file: str, root: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth >= 8 { return false }
+    let .Some(doc) = read_config(file) else { return false }
+    if !doc.is_object() { return false }
+    let include = string_field(doc, "include")
+    if !include.is_empty() {
+        let .Some(other) = contribution_path(root, parent(file), include) else { return false }
+        if !t.read_theme(other, root, depth + 1) { return false }
+    }
+    if doc.get_view("colors") is .Some(colors) { t.read_colors(colors) }
+    if doc.get_view("tokenColors") is .Some(tokens) && tokens.is_array() {
+        for i in 0..std.num.min(10000u64, tokens.len()) {
+            let .Some(token) = tokens.at_view(i) else { continue }
+            let .Some(settings) = token.get_view("settings") else { continue }
+            let .Some(fg) = css_rgb(string_field(settings, "foreground"), t.editor) else { continue }
+            let scopes = joined_strings(field(token, "scope"), ",")
+            for scope in scopes.split(",") { t.tokens.scope(scope, fg) }
+        }
+    }
+    if t.tokens.variable == UNSET_RGB { t.tokens.variable = t.code }
+    true
+}
+
+fn theme_order(a: Choice, b: Choice) -> Ordering {
+    if a.before != b.before { return if a.before < b.before { .Less } else { .Greater } }
+    if a.title < b.title { .Less } else if a.title > b.title { .Greater } else { .Equal }
+}
+
+fn Workbench.theme_choices(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = [
+        Choice { title: "Light 2026", detail: "Default Light", before: 0 },
+        Choice { title: "Dark 2026", detail: "Default Dark", before: 2 }
+    ]
+    for entry in s.addons.themes {
+        if entry.label == "Dark 2026" || entry.label == "Light 2026" { continue }
+        let group = if entry.label.contains("High Contrast") { 4u64 } else if entry.light { 1u64 } else { 3u64 }
+        let detail = if entry.id == entry.label { "" } else { entry.id.clone() }
+        list.push(Choice { title: entry.label.clone(), detail: move detail, before: group })
+    }
+    list.sort_by(theme_order)
+    for i in 0..list.len() {
+        list[i].action = .Option(i)
+        if i == 0 || list[i].before == 2 || (list[i].before == 4 && list[i - 1].before != 4) {
+            list[i].group = if i == 0 { "light themes" } else if list[i].before == 2 { "dark themes" } else { "high contrast themes" }
+        }
+    }
+    move list
+}
+
+fn Workbench.theme_menu(s: Workbench) -> Vec<Choice> {
+    let choices: Vec<Choice> = [item("Load Additional Color Themes from Folder...", .LoadExtension)]
+    for pick in s.theme_choices() { choices.push(pick.clone()) }
+    move choices
+}
+
+fn Workbench.preview_theme(mut s: Workbench) needs { std.sys.Fs } {
+    if s.mode != .Theme || s.selected >= s.choices.len() || s.choices[s.selected].action == .LoadExtension {
+        s.preview_name = ""
+        s.preview_colors = .None
+        return
+    }
+    let name = s.choices[s.selected].title.clone()
+    if name == s.preview_name { return }
+    s.preview_name = name.clone()
+    s.preview_colors = s.theme_named(name)
+}
+
+fn Workbench.theme_named(s: Workbench, name: str) -> Option<Theme> needs { std.sys.Fs } {
+    let lower = std.text.lower(name)
+    if lower == "dark 2026" || lower == "light 2026" { return .Some(theme(lower == "light 2026")) }
+    if lower.is_empty() { return .None }
+    for entry in s.addons.themes {
+        if std.text.lower(entry.id) != lower && std.text.lower(entry.label) != lower { continue }
+        let t = theme(entry.light)
+        if !t.read_theme(entry.file, entry.root, 0) { return .None }
+        return .Some(t)
+    }
+    .None
+}
+
+fn Workbench.use_theme(mut s: Workbench, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(colors) = s.theme_named(name) else { return false }
+    s.light = colors.light
+    s.theme_name = name.clone()
+    s.custom_theme = .Some(colors)
+    if std.text.lower(name) == "dark 2026" || std.text.lower(name) == "light 2026" {
+        s.custom_theme = .None
+        s.theme_name = if colors.light { "Light 2026" } else { "Dark 2026" }
+    } else {
+        for entry in s.addons.themes {
+            if std.text.lower(entry.id) == std.text.lower(name) { s.theme_name = entry.label.clone(); break }
+        }
+    }
+    true
+}

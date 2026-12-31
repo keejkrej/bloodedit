@@ -1,0 +1,142 @@
+namespace bloodedit
+
+struct SelectionSteps {
+    version: u64 = 0
+    after: Vec<editor.Selection> = []
+    steps: Vec<Vec<editor.Selection>> = []
+}
+
+struct SelectionParent {
+    current: editor.Selection
+    best: editor.Selection
+}
+
+priv fn SelectionParent.consider(mut parent: SelectionParent, lo: u64, hi: u64) {
+    if lo > parent.current.lo() || hi < parent.current.hi() { return }
+    let size = hi - lo
+    if size <= parent.current.hi() - parent.current.lo() || size >= parent.best.hi() - parent.best.lo() { return }
+    parent.best = editor.Selection { anchor: lo, caret: hi }
+}
+
+priv fn lower_char(c: u8) -> bool { c >= 97 && c <= 122 }
+priv fn upper_char(c: u8) -> bool { c >= 65 && c <= 90 }
+
+priv fn SelectionParent.word_ranges(mut parent: SelectionParent, m: editor.Model) {
+    let word = m.buffer.word_at(parent.current.lo())
+    if word.empty() || parent.current.hi() > word.hi() { return }
+    let name = m.buffer.slice(word.lo(), word.hi())
+    if !editor.identifier(name) { return }
+    let start = word.lo()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == 95 || c == 36 {
+            parent.consider(start, word.lo() + i)
+            start = word.lo() + i + 1
+        } else if i > 0 && upper_char(c) && (lower_char(name.byte(i - 1)) ||
+            upper_char(name.byte(i - 1)) && i + 1 < name.len() && lower_char(name.byte(i + 1))) {
+            parent.consider(start, word.lo() + i)
+            start = word.lo() + i
+        }
+    }
+    parent.consider(start, word.hi())
+    parent.consider(word.lo(), word.hi())
+}
+
+priv fn Tab.expand_range(tab: Tab, sel: editor.Selection) -> editor.Selection {
+    let m = tab.model
+    let parent = SelectionParent { current: sel, best: editor.Selection { caret: m.buffer.len() } }
+    parent.word_ranges(m)
+    let first = m.buffer.line_at(sel.lo())
+    let last = m.buffer.line_at(sel.hi())
+    let start = m.buffer.start(first)
+    let first_text = m.buffer.line(first)
+    let end = m.buffer.end(last)
+    let trimmed = end - (if first == last { first_text.len() - first_text.trim_end().len() }
+        else { let line = m.buffer.line(last); line.len() - line.trim_end().len() })
+    parent.consider(start + editor.indentation(first_text), trimmed)
+    parent.consider(start, end)
+    if first == last && first_text.len() < 65536 {
+        let lexer = syntax.start(language(tab.language_file()))
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, first_text, mut spans)
+        for span in spans {
+            if span.tone == .StringLit && span.end > span.start + 1 {
+                let c = first_text.byte(span.start)
+                if (c == 39 || c == 34 || c == 96) && c == first_text.byte(span.end - 1) {
+                    parent.consider(start + span.start + 1, start + span.end - 1)
+                }
+                parent.consider(start + span.start, start + span.end)
+            }
+        }
+    }
+    for pair in tab.pairs {
+        if pair.open > sel.lo() || pair.close + 1 < sel.hi() { continue }
+        parent.consider(pair.open + 1, pair.close)
+        parent.consider(pair.open, pair.close + 1)
+        if pair.open > 0 && pair.open == sel.lo() && pair.close + 1 == sel.hi() {
+            let word = m.buffer.word_at(pair.open - 1)
+            if word.hi() == pair.open && editor.identifier(m.buffer.slice(word.lo(), word.hi())) {
+                parent.consider(word.lo(), pair.close + 1)
+            }
+        }
+    }
+    let best = parent.best
+    if sel.anchor > sel.caret { editor.Selection { anchor: best.hi(), caret: best.lo() } } else { best }
+}
+
+fn Tab.smart_select(mut tab: Tab, grow: bool) {
+    let history = std.mem.replace(mut tab.selection_steps, SelectionSteps {})
+    if history.version != tab.model.version || history.after != tab.model.selections {
+        history = SelectionSteps { version: tab.model.version }
+    }
+    if grow {
+        let ranges: Vec<editor.Selection> = []
+        for sel in tab.model.selections { ranges.push(tab.expand_range(sel)) }
+        ranges.sort_by(|x: editor.Selection, y: editor.Selection| -> Ordering {
+            if x.lo() < y.lo() { .Less } else if x.lo() > y.lo() { .Greater } else { .Equal }
+        })
+        let next: Vec<editor.Selection> = []
+        for range in ranges {
+            let n = next.len()
+            if n == 0 || range.lo() >= next[n - 1].hi() { next.push(range) }
+            else {
+                let old = next[n - 1]
+                next[n - 1] = editor.Selection { anchor: old.lo(), caret: std.num.max(old.hi(), range.hi()) }
+            }
+        }
+        if next != tab.model.selections {
+            if history.steps.len() == 64 { history.steps.drop_front(1) }
+            history.steps.push(std.mem.replace(mut tab.model.selections, move next))
+        }
+    } else if (try history.steps.pop()).ok() is .Some(previous) {
+        tab.model.selections = move previous
+    }
+    history.after = tab.model.selections.clone()
+    tab.selection_steps = move history
+}
+
+fn Workbench.column_key(mut s: Workbench, key: ui.KeyIn, pages: u64) -> bool {
+    let i = s.active
+    let m = s.tabs[i].model
+    let anchor = m.primary().anchor
+    let last = m.selections[m.selections.len() - 1].caret
+    let first = m.buffer.line_at(anchor)
+    let line = m.buffer.line_at(last)
+    let from = m.visual(anchor)
+    let to = m.visual(last)
+    match key {
+        .Left => to = to.saturating_sub(1)
+        .Right => to += 1
+        .Home => to = 0
+        .End => to = m.visual(m.buffer.end(line))
+        .Up | .PageUp => line = std.num.max(1u64, line.saturating_sub(if key == .Up { 1u64 } else { pages }))
+        .Down | .PageDown => line = std.num.min(m.buffer.lines(), line + if key == .Down { 1u64 } else { pages })
+        _ => return false
+    }
+    if s.tabs[i].model.column_select(first, from, line, to) {
+        let n = s.tabs[i].model.selections.len()
+        let at = s.tabs[i].model.selections[n - 1].caret
+        s.reveal_at(at)
+    }
+    true
+}

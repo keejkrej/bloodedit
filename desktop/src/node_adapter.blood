@@ -1,0 +1,215 @@
+namespace bloodedit
+
+// The workbench speaks DAP. Keep Node's inspector object ids and zero-based
+// locations within the adapter so the normal debugger UI works for both.
+enum InspectorReply {
+    Ack
+    SetPoint { path: str, line: u64, slot: u64 }
+    Properties(u64)
+    Evaluate
+}
+
+struct InspectorRequest {
+    id: u64
+    seq: u64
+    reply: InspectorReply
+    epoch: u64
+}
+
+struct InspectorPoint {
+    path: str
+    line: u64
+    id: str
+}
+
+struct PointBatch {
+    seq: u64
+    remaining: u64
+    verified: Vec<bool>
+}
+
+struct NodeAdapter {
+    outgoing: Vec<str> = []
+    incoming: Vec<str> = []
+    seq: u64 = 0
+    epoch: u64 = 0
+    entry: bool = false
+    started: bool = false
+    ready: bool = false
+    requests: Vec<InspectorRequest> = []
+    points: Vec<InspectorPoint> = []
+    pending: Vec<PointBatch> = []
+    scripts: Map<str, str> = Map.new()
+    frames: Vec<InspectorFrame> = []
+    objects: Vec<str> = []
+    receiver_for: Map<u64, u64> = Map.new()
+}
+
+fn NodeAdapter.post(mut a: NodeAdapter, method: str, params: str = "{}", seq: u64 = 0, move reply: InspectorReply = .Ack) {
+    a.seq += 1
+    if seq != 0 { a.requests.push(InspectorRequest { id: a.seq, seq, epoch: a.epoch, reply: move reply }) }
+    a.outgoing.push("{\"id\":${a.seq},\"method\":\"$method\",\"params\":$params}")
+}
+
+fn NodeAdapter.reply(mut a: NodeAdapter, seq: u64, body: str = "{}") {
+    a.incoming.push("{\"type\":\"response\",\"success\":true,\"request_seq\":$seq,\"body\":$body}")
+}
+
+fn NodeAdapter.error(mut a: NodeAdapter, seq: u64, why: str) {
+    a.incoming.push("{\"type\":\"response\",\"success\":false,\"request_seq\":$seq,\"message\":${std.json.encode(why)}}")
+}
+
+fn NodeAdapter.event(mut a: NodeAdapter, name: str, body: str = "{}") {
+    a.incoming.push("{\"type\":\"event\",\"event\":\"$name\",\"body\":$body}")
+}
+
+fn NodeAdapter.set_points(mut a: NodeAdapter, seq: u64, args: std.json.Value) {
+    let path = string_field(field(args, "source"), "path")
+    let old = std.mem.replace(mut a.points, [])
+    for point in move old {
+        if same_path(point.path, path) {
+            a.post("Debugger.removeBreakpoint", "{\"breakpointId\":${std.json.encode(point.id)}}")
+        } else { a.points.push(move point) }
+    }
+    let points = field(args, "breakpoints")
+    let url = std.json.encode(file_uri(path))
+    let batch = PointBatch { seq, remaining: 0, verified: [] }
+    for i in 0..std.num.min(points.len(), 4096u64) {
+        let .Some(point) = points.at_view(i) else { continue }
+        let line = number_field(point, "line") ?? 0
+        if line == 0 { continue }
+        let params = "{\"lineNumber\":${line - 1},\"url\":$url}"
+        a.post("Debugger.setBreakpointByUrl", params, seq, .SetPoint { path: path.clone(), line, slot: i })
+        batch.verified.push(false)
+        batch.remaining += 1
+    }
+    if batch.remaining == 0 { a.reply(seq, "{\"breakpoints\":[]}") }
+    else { a.pending.push(move batch) }
+}
+
+fn NodeAdapter.confirm_point(mut a: NodeAdapter, seq: u64, slot: u64, valid: bool) {
+    for i in 0..a.pending.len() {
+        if a.pending[i].seq != seq { continue }
+        if slot < a.pending[i].verified.len() { a.pending[i].verified[slot] = valid }
+        a.pending[i].remaining -= 1
+        if a.pending[i].remaining != 0 { return }
+        let batch = a.pending.remove(i) ?? return
+        let result = ""
+        for ok in batch.verified {
+            if !result.is_empty() { result.push(",") }
+            result.push("{\"verified\":$ok}")
+        }
+        a.reply(seq, "{\"breakpoints\":[$result]}")
+        return
+    }
+}
+
+fn NodeAdapter.accept(mut a: NodeAdapter, message: std.json.Value) {
+    let seq = number_field(message, "seq") ?? return
+    let cmd = string_field(message, "command")
+    let args = field(message, "arguments")
+    match cmd {
+        "initialize" => {
+            a.post("Runtime.enable")
+            a.post("Debugger.enable", "{}", seq)
+        }
+        "launch" => {
+            a.entry = field(args, "stopOnEntry").as_bool() ?? false
+            a.reply(seq)
+            a.event("initialized")
+            a.event("thread", "{\"reason\":\"started\",\"threadId\":1}")
+        }
+        "setBreakpoints" => a.set_points(seq, args)
+        "setExceptionBreakpoints" => {
+            let filters = field(args, "filters")
+            let state = "none"
+            for i in 0..filters.len() {
+                let .Some(filter) = filters.at_view(i) else { continue }
+                let name = filter.as_str() ?? ""
+                if name == "all" { state = "all"; break }
+                if name == "uncaught" { state = "uncaught" }
+            }
+            a.post("Debugger.setPauseOnExceptions", "{\"state\":\"$state\"}", seq)
+        }
+        "configurationDone" => a.post("Runtime.runIfWaitingForDebugger", "{}", seq)
+        "threads" => a.reply(seq, "{\"threads\":[{\"id\":1,\"name\":\"Main\"}]}")
+        "stackTrace" => a.reply(seq, a.stack_frames())
+        "scopes" => {
+            let frame = number_field(args, "frameId") ?? 0
+            let scopes = a.scopes(frame)
+            a.reply(seq, scopes)
+        }
+        "variables" => {
+            let index = number_field(args, "variablesReference") ?? 0
+            if index == 0 || index > a.objects.len() { a.error(seq, "Variable is no longer available."); return }
+            let id = std.json.encode(a.objects[index - 1])
+            a.post("Runtime.getProperties", "{\"objectId\":$id,\"ownProperties\":true,\"generatePreview\":true}", seq, .Properties(index))
+        }
+        "evaluate" => {
+            let frame = number_field(args, "frameId") ?? 0
+            if frame == 0 || frame > a.frames.len() { a.error(seq, "Select a paused frame."); return }
+            let call = std.json.encode(a.frames[frame - 1].id)
+            let expr = std.json.encode(string_field(args, "expression"))
+            a.post("Debugger.evaluateOnCallFrame", "{\"callFrameId\":$call,\"expression\":$expr,\"silent\":true,\"objectGroup\":\"bloodedit-repl\"}", seq, .Evaluate)
+        }
+        "continue" => a.post("Debugger.resume", "{}", seq)
+        "pause" => a.post("Debugger.pause", "{}", seq)
+        "next" => a.post("Debugger.stepOver", "{}", seq)
+        "stepIn" => a.post("Debugger.stepInto", "{}", seq)
+        "stepOut" => a.post("Debugger.stepOut", "{}", seq)
+        "disconnect" => a.reply(seq)
+        _ => a.error(seq, "Unsupported Node debugger request.")
+    }
+}
+
+fn NodeAdapter.receive(mut a: NodeAdapter, packet: std.json.Value) {
+    let .Some(id) = number_field(packet, "id") else {
+        let .Some(params) = packet.get_view("params") else { return }
+        match string_field(packet, "method") {
+            "Debugger.scriptParsed" => {
+                let script = string_field(params, "scriptId")
+                let url = string_field(params, "url")
+                if !script.is_empty() && a.scripts.len() < 50000 && uri_file(url) is .Some(path) {
+                    if a.scripts.len() < 5000 { a.event("loadedSource", "{\"source\":{\"path\":${std.json.encode(path)}}}") }
+                    a.scripts.insert(move script, move path)
+                }
+            }
+            "Debugger.paused" => a.stopped(params)
+            "Debugger.resumed" => {
+                a.epoch += 1
+                a.frames.clear()
+                a.objects.clear()
+                a.receiver_for.clear()
+                a.post("Runtime.releaseObjectGroup", "{\"objectGroup\":\"bloodedit-repl\"}")
+                a.event("continued", "{\"threadId\":1}")
+            }
+            _ => {}
+        }
+        return
+    }
+    let pos = a.requests.len()
+    for i in 0..pos { if a.requests[i].id == id { pos = i; break } }
+    let req = a.requests.remove(pos) ?? return
+    let result = field(packet, "result")
+    if req.reply is .SetPoint { path, line, slot } {
+        let point = string_field(result, "breakpointId")
+        a.confirm_point(req.seq, slot, !point.is_empty())
+        if !point.is_empty() { a.points.push(InspectorPoint { path: path.clone(), line, id: move point }) }
+        return
+    }
+    if packet.get_view("error") is .Some(err) {
+        a.error(req.seq, string_field(err, "message"))
+        return
+    }
+    match req.reply {
+        .Properties(index) => {
+            let vars = if req.epoch == a.epoch { a.properties(field(result, "result"), index) } else { "" }
+            a.reply(req.seq, "{\"variables\":[$vars]}")
+        }
+        .Evaluate => {
+            let value = inspector_value(field(result, "result"))
+            a.reply(req.seq, "{\"result\":${std.json.encode(value)}}")
+        }
+        _ => a.reply(req.seq)
+    }
+}

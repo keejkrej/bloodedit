@@ -1,0 +1,103 @@
+namespace bloodedit
+
+test "background scans drop stale replies, keep dirty buffers and finish editor searches" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-worker-search")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "single.ts")
+        std.sys.Fs.write(path, b"old value\n")?
+        for i in 0..44u64 {
+            let code = if i % 2 == 0 { "fresh-$i" } else { "old-$i" }
+            std.sys.Fs.write(join(home, "note-$i.ts"), std.bytes.of_str(code))?
+        }
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(path)
+        s.io.active = true
+        let requests = std.sync.Channel.new<ScanRequest>(SEARCH_QUEUE)
+        let replies = std.sync.Channel.new<ScanReply>(SEARCH_QUEUE)
+        scope {
+            let a = fork { scan_worker(requests, replies) }
+            let b = fork { scan_worker(requests, replies) }
+            s.pick(.WorkspaceSearch, "old")
+            s.advance_index()
+            s.work.queue_scan(s.tree, mut s.io, requests, SEARCH_QUEUE)
+            let first = s.work.epoch
+            assert first != 0 && s.io.pending > 0 && s.work.scanning()
+            s.pick(.WorkspaceSearch, "fresh")
+            s.work.queue_scan(s.tree, mut s.io, requests, SEARCH_QUEUE)
+            assert s.work.epoch != first && s.work.scanning()
+            s.tabs[0].model.select_all()
+            assert s.tabs[0].model.insert("😀 fresh fresh")
+            while s.index_busy() || s.io.pending != 0 { s.advance_index(); s.io_search(requests, replies, true) }
+            assert s.work.results.len() == 24 && s.work.matched == 23
+            assert s.work.rows.len() == 47 && s.tabs[0].search_marks.len() == 2
+            assert s.work.results[22].pos.column == 4 && s.work.results[23].pos.column == 10
+            for match_row in s.work.results { assert match_row.title.contains("fresh") }
+            s.pick(.WorkspaceSearch, "old")
+            s.work.queue_scan(s.tree, mut s.io, requests, SEARCH_QUEUE)
+            s.command(.SearchCancel)
+            while s.io.pending != 0 { s.io_search(requests, replies, true) }
+            assert s.work.results.is_empty() && s.work.outstanding == 0
+            s.command(.SearchEditor)
+            while !s.searches.is_empty() { s.pump_searches(); s.io_search(requests, replies, true) }
+            assert s.in_search_doc() && s.tabs[s.active].search_marks.len() == 22
+            assert !s.tabs[s.active].model.buffer.text().contains("old value")
+            requests.close()
+            replies.close()
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "workspace symbols share search workers and keep the latest unsaved declaration" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-worker-symbols")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "single.ts")
+        std.sys.Fs.write(path, b"function removed() {}\n")?
+        for i in 0..35u64 {
+            std.sys.Fs.write(join(home, "note-$i.ts"), std.bytes.of_str("export function note$i() { return $i; }\n"))?
+        }
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(path)
+        s.io.active = true
+        let requests = std.sync.Channel.new<ScanRequest>(SEARCH_QUEUE)
+        let replies = std.sync.Channel.new<ScanReply>(SEARCH_QUEUE)
+        scope {
+            let a = fork { scan_worker(requests, replies) }
+            let b = fork { scan_worker(requests, replies) }
+            s.pick(.WorkspaceSearch, "return")
+            s.advance_index()
+            s.pick(.AllSymbols)
+            s.queue_symbols(requests)
+            let first = s.work.symbols.epoch
+            assert first != 0 && s.io.pending > 0
+            s.cancel()
+            s.tabs[0].model.select_all()
+            assert s.tabs[0].model.insert("export function Before() {}\n")
+            s.pick(.AllSymbols)
+            while s.index_busy() || s.io.pending != 0 || s.work.scanning() {
+                s.advance_index()
+                s.io_search(requests, replies, true)
+            }
+            assert s.work.symbols.epoch != first && s.work.results.len() == 35
+            assert s.choices.len() == 36 && s.choices[0].title == "Before"
+            assert s.choices[1].title == "note0" && s.choices[35].title == "note9"
+            s.on_text("note34")
+            assert s.choices.len() == 1 && s.choices[0].title == "note34"
+            s.on_key(.Enter, ui.Mods { cmd: true })
+            assert s.split.is_some() && s.tabs[s.active].name == "note-34.ts"
+            requests.close()
+            replies.close()
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move replies)
+    }
+}

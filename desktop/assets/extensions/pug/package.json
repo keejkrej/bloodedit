@@ -1,0 +1,32 @@
+{
+  "name": "pug",
+  "displayName": "Pug Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Pug files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "jade",
+        "scopeName": "text.pug",
+        "path": "./syntaxes/pug.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "jade",
+        "aliases": [
+          "Pug",
+          "Jade",
+          "jade"
+        ],
+        "extensions": [
+          ".pug",
+          ".jade"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

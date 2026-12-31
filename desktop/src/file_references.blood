@@ -1,0 +1,253 @@
+namespace bloodedit
+
+struct ReferenceList {
+    target: str = ""
+    project: str = ""
+    server: bool = false
+    active: bool = false
+    focus: bool = false
+    list: Workspace = Workspace {}
+}
+
+fn Workbench.find_file_refs(mut s: Workbench, target: str) {
+    if target.is_empty() || !s.tree.in_workspace(target) || !script_path(target) {
+        s.notice("Select a JavaScript or TypeScript file in the workspace.")
+        return
+    }
+    s.cancel()
+    s.focus_tree = false
+    s.side_visible = true
+    s.side = .References
+    s.refs = ReferenceList { target: target.clone(), project: s.tree.identity(), active: true }
+    let file = std.json.encode(file_uri(target))
+    if in_folder(target, s.ls.root) && s.request_language(.FileReferences) {
+        s.ls.fix_payload = "{\"command\":\"typescript.tsserverRequest\",\"arguments\":[\"fileReferences\",{\"file\":$file},{\"expectsResult\":true}]}"
+        s.refs.server = true
+    } else { s.refs.list.index_files(s.tree) }
+}
+
+fn reference_prefix(prefix: str) -> bool {
+    let source = prefix.trim()
+    if source == "import" || source == "from" || source.ends_with(" from") || source.ends_with("}from") { return true }
+    if !source.ends_with("(") { return false }
+    let name = source[0..source.len() - 1].trim()
+    for word in ["import", "require", "require.resolve"] {
+        if name.ends_with(word) && (name.len() == word.len() || !editor.word_byte(name.byte(name.len() - word.len() - 1))) { return true }
+    }
+    false
+}
+
+fn reference_matches(tree: Explorer, path: str, module: str, target: str) -> bool needs { std.sys.Fs } {
+    if !module.starts_with("./") && !module.starts_with("../") { return false }
+    if module.contains(":") || module.contains("\\") || module.contains("\0") || module.len() > 4096 { return false }
+    let stem = clean(join(parent(path), module))
+    if !tree.in_workspace(stem) && !tree.is_root(stem) { return false }
+    let candidates = local_modules(stem)
+    let stop = for j in 0..candidates.len() { if same_path(candidates[j], target) { break j } } else { return false }
+    for j in 0..stop {
+        if (try std.sys.Fs.lstat(candidates[j])).ok() is .Some(st) && st.kind == .File { return false }
+    }
+    true
+}
+
+fn reference_text(path: str, tabs: [Tab]) -> Option<str> needs { std.sys.Fs } {
+    for tab in tabs {
+        if !same_path(tab.path, path) { continue }
+        if tab.readonly || tab.model.buffer.len() > SEARCH_BYTES { return .None }
+        return .Some(tab.model.buffer.text())
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SEARCH_BYTES) ?? return .None
+    let decoded = editor.decode(raw.view_of(), .LF) ?? return .None
+    .Some(decoded.text.clone())
+}
+
+fn ReferenceList.scan_script(mut refs: ReferenceList, path: str, text: str, tree: Explorer) needs { std.sys.Fs } {
+    let lexer = syntax.start(language(path))
+    let spans: Vec<syntax.Span> = []
+    let line: u64 = 0
+    let b = editor.Buffer.new(text)
+    while line < b.lines() {
+        line += 1
+        if b.end(line) - b.start(line) > 32768 { continue }
+        let row = b.line(line)
+        spans.clear()
+        syntax.lex_line(mut lexer, row, mut spans)
+        for span in spans {
+            if refs.list.results.len() >= RESULT_LIMIT { return }
+            if span.tone != .StringLit || span.end < span.start + 4 { continue }
+            let quote = row.byte(span.start)
+            if (quote != 39 && quote != 34 && quote != 96) || row.byte(span.end - 1) != quote { continue }
+            if !reference_prefix(row[0..span.start]) { continue }
+            let module = row[span.start + 1..span.end - 1].clone()
+            if !reference_matches(tree, path, module, refs.target) { continue }
+            let (preview, before) = excerpt(row, span.start + 1, 200)
+            let pos = b.position(b.start(line) + span.start + 1)
+            refs.list.results.push(Choice {
+                title: move preview, path: path.clone(), detail: tree.relative(path), pos, before, length: module.len()
+            })
+        }
+    }
+}
+
+fn ReferenceList.finish(mut refs: ReferenceList) {
+    refs.server = false
+    refs.active = false
+    refs.list.results.sort_by(peek_order)
+    refs.list.matched = 0
+    refs.list.files.clear()
+    refs.list.paths.clear()
+    refs.list.seen = Set.new()
+    refs.list.walker = .None
+    for hit in refs.list.results {
+        if refs.list.hidden.insert(hit.path.clone()) { refs.list.matched += 1 }
+    }
+    refs.list.rebuild_rows()
+}
+
+fn Workbench.file_reference_batch(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.refs.active { return }
+    if s.tree.identity() != s.refs.project { s.refs = ReferenceList {}; return }
+    if s.refs.server {
+        if s.ls.pending == .FileReferences || s.ls.current == .FileReferences { return }
+        s.refs.server = false
+        s.refs.list.index_files(s.tree)
+    }
+    s.refs.list.walk_batch(s.tree)
+    let budget = SEARCH_BYTES
+    for _ in 0..36u64 {
+        let i = s.refs.list.next
+        if i >= s.refs.list.files.len() || budget == 0 || s.refs.list.results.len() >= RESULT_LIMIT { break }
+        s.refs.list.next += 1
+        if !script_path(s.refs.list.files[i]) { continue }
+        let path = s.refs.list.path(i, s.tree.root)
+        let text = reference_text(path, s.tabs) ?? continue
+        budget = budget.saturating_sub(text.len())
+        s.refs.scan_script(path, text, s.tree)
+    }
+    if (s.refs.list.walker.is_none() && s.refs.list.next >= s.refs.list.files.len()) || s.refs.list.results.len() >= RESULT_LIMIT {
+        s.refs.finish()
+    }
+}
+
+// TypeScript returns one-based line and UTF-16 offset pairs in its native
+// fileReferences response. Never follow a server-supplied path out of the project.
+fn Workbench.server_file_references(mut s: Workbench, result: std.json.Value) needs { std.sys.Fs } {
+    if !s.refs.server || !s.refs.active || s.refs.project != s.tree.identity() { return }
+    let entries = field(field(result, "body"), "refs")
+    if !entries.is_array() || string_field(result, "command") != "fileReferences" || !(field(result, "success").as_bool() ?? false) { return }
+    let file = ""
+    let b = editor.Buffer.new("")
+    for j in 0..std.num.min(RESULT_LIMIT, entries.len()) {
+        let row = entries.at_view(j) ?? continue
+        let path = clean(string_field(row, "file"))
+        if !s.tree.in_workspace(path) || !in_folder(path, s.ls.root) || path.contains("\0") { continue }
+        if path != file {
+            if !workspace_dir(parent(path), s.tree.root_for(path)) { continue }
+            let text = reference_text(path, s.tabs) ?? continue
+            b = editor.Buffer.new(text)
+            file = path.clone()
+        }
+        let first = field(row, "start")
+        let last = field(row, "end")
+        let line = number_field(first, "line") ?? continue
+        let column = number_field(first, "offset") ?? continue
+        let until = number_field(last, "offset") ?? continue
+        if line == 0 || line > b.lines() || column == 0 || until <= column || number_field(last, "line") != .Some(line) { continue }
+        let pos = editor.Position { line, column }
+        let lo = b.offset(pos)
+        let hi = b.offset(editor.Position { line, column: until })
+        if hi <= lo || b.position(lo) != pos || b.end(line) - b.start(line) > 32768 { continue }
+        let (title, before) = excerpt(b.line(line), lo - b.start(line), 200)
+        s.refs.list.results.push(Choice { title: move title, before, length: hi - lo, pos, path: path.clone(), detail: s.tree.relative(path) })
+    }
+    s.refs.finish()
+}
+
+test "References view scans local imports and re-exports, ignores comments and follows an unsaved importer" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-ref-list")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let folder = join(home, "src")
+        std.sys.Fs.create_dir(folder)?
+        let target = join(folder, "index.ts")
+        let caller = join(home, "app.ts")
+        let other = join(folder, "other.js")
+        std.sys.Fs.write(target, b"export interface Item {}")?
+        std.sys.Fs.write(caller, b"// see './src'")?
+        std.sys.Fs.write(other, b"export * from './index.js';\nconst m = require('./index');")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(caller)
+        s.tabs[0].model.select_all()
+        s.on_text("// import './src';\nconst msg = './src';\nimport type { Item } from './src';\n")
+        s.find_file_refs(target)
+        assert s.side == .References && s.refs.active && s.tabs.len() == 1
+        for _ in 0..10u64 { s.file_reference_batch() }
+        assert !s.refs.active && s.refs.list.matched == 2 && s.refs.list.results.len() == 3
+        assert s.refs.list.rows.len() == 2 && s.refs.list.results[0].pos.line == 3
+        s.command(.ReferenceRow(0))
+        assert s.refs.list.rows.len() == 3 && s.refs.focus
+        assert s.measure_labels() && s.refs.list.results[0].match_width > 0.0
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.active == 0 && s.tabs[0].model.selected() == "./src"
+        s.on_key(.F { n: 4 }, ui.Mods {})
+        assert s.tabs[s.active].path == other && s.tabs[s.active].model.selected() == "./index.js"
+        s.command(.ClearReferences)
+        assert s.refs.list.rows.is_empty()
+        assert std.sys.Fs.read(caller)? == b"// see './src'"
+    }
+}
+
+test "TypeScript file references reject paths outside the workspace and invalid UTF16 coordinates" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-ref-validation")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let dir = join(root, "docs")
+        std.sys.Fs.create_dir(dir)?
+        let file = join(dir, "a.ts")
+        let other = join(root, "b.ts")
+        std.sys.Fs.write(file, std.bytes.of_str("🙂yes"))?
+        std.sys.Fs.write(other, b"should not appear")?
+        let s = Workbench {}
+        s.folder(dir)
+        s.ls.root = dir.clone()
+        s.refs = ReferenceList { server: true, active: true, target: file.clone(), project: dir.clone() }
+        let good = std.json.encode(file)
+        let bad = std.json.encode(other)
+        let msg = std.json.Value.parse("""
+            {"success":true,"command":"fileReferences","body":{"refs":[
+                {"file":$bad,"start":{"line":1,"offset":1},"end":{"line":1,"offset":4}},
+                {"file":$good,"start":{"line":1,"offset":2},"end":{"line":1,"offset":4}},
+                {"file":$good,"start":{"line":1,"offset":3},"end":{"line":1,"offset":6}}
+            ]}}
+            """)?
+        s.server_file_references(msg)
+        assert s.refs.list.results.len() == 1 && s.refs.list.results[0].path == file
+        assert s.refs.list.results[0].pos.column == 3 && s.refs.list.results[0].length == 3
+    }
+}
+
+// Like VS Code's openTextDocument, make a selected file known to TypeScript
+// even when no editor is showing it. Never take ownership of an open buffer.
+fn Workbench.sync_reference(mut s: Workbench) needs { std.sys.Fs } {
+    let path = s.refs.target.clone()
+    if !s.refs.active || !s.refs.server || path.is_empty() || !s.has_file() { s.ls.pending = .None; return }
+    if !s.ls.reference_file.is_empty() { s.ls.close_reference() }
+    for doc in s.ls.documents { if same_path(doc.path, path) { return } }
+    if !workspace_dir(parent(path), s.tree.root_for(path)) { s.ls.pending = .None; return }
+    let source = reference_text(path, s.tabs) ?? { s.ls.pending = .None; return }
+    let text = std.json.encode(source)
+    let id = std.json.encode(language_id(path))
+    let uri = std.json.encode(file_uri(path))
+    s.ls.serial += 1
+    let params = "{\"textDocument\":{\"uri\":$uri,\"languageId\":$id,\"version\":${s.ls.serial},\"text\":$text}}"
+    s.ls.notify("textDocument/didOpen", params)
+    s.ls.reference_file = move path
+}
+
+fn LanguageClient.close_reference(mut c: LanguageClient) {
+    let uri = std.json.encode(file_uri(c.reference_file))
+    c.notify("textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")
+    c.reference_file = ""
+}

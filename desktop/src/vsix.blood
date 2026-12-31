@@ -1,0 +1,198 @@
+namespace bloodedit
+
+// VSIX is an OPC ZIP container. Read only the manifest and the supported
+// contributions it identifies. Never unpack an archive to the filesystem.
+const VSIX_ARCHIVE_LIMIT: u64 = 33554432
+const VSIX_DATA_LIMIT: u64 = 12582912
+
+struct VsixFile { name: str, data: str }
+
+struct VsixPlan {
+    id: str
+    name: str
+    version: str
+    source: str
+    has_code: bool = false
+    files: Vec<VsixFile> = []
+    supplied: [u64; 4] = [0; 4]
+    bytes: u64 = 0
+    remove: bool = false
+    installed: Option<FileMark> = .None
+}
+
+struct VsixReader {
+    archive: zip.Archive
+    locale: std.json.Value = .Null
+    plan: VsixPlan
+    loaded: Map<str, str> = Map.new()
+    remaining: u64 = VSIX_DATA_LIMIT
+}
+
+fn vsix_bounds() -> zip.Options {
+    zip.Options { max_entries: 8192, max_archive_bytes: VSIX_ARCHIVE_LIMIT, max_entry_bytes: 67108864,
+        max_inflated_bytes: 134217728, max_inflate_bytes: 2097152 }
+}
+
+fn vsix_id_part(value: str) -> bool {
+    if value.is_empty() || value.len() > 80 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == 45 || c == 95 { continue }
+        return false
+    }
+    true
+}
+
+// Resolve relative references inside extension/. A theme can inherit from a
+// sibling folder. No absolute path, alternate data stream or URI is a member.
+fn vsix_member(from: str, relative: str) -> Option<str> {
+    if relative.is_empty() || relative.len() > 1024 || relative.starts_with("/") || relative.contains("\\") ||
+        relative.contains(":") || relative.contains("\x00") || relative.contains("%") { return .None }
+    let parts: Vec<str> = []
+    if !from.is_empty() {
+        for component in from.split("/") { parts.push(component.clone()) }
+        let _ = parts.pop() ?? return .None
+    }
+    for component in relative.split("/") {
+        if component == "." { continue }
+        if component == ".." {
+            if parts.is_empty() { return .None }
+            let _ = parts.pop() ?? return .None
+        } else {
+            if !valid_name(component) || parts.len() >= 32 { return .None }
+            parts.push(component.clone())
+        }
+    }
+    if parts.is_empty() { return .None }
+    let path = ""
+    for component in parts {
+        if !path.is_empty() { path.push("/") }
+        path.push(component)
+    }
+    if !path.ends_with(".json") && !path.ends_with(".jsonc") && !path.ends_with(".code-snippets") { return .None }
+    .Some(move path)
+}
+
+fn vsix_json(archive: zip.Archive, relative: str, mut remaining: u64) -> Option<std.json.Value> {
+    let path = "extension/$relative"
+    let .Some(index) = archive.find(path) else { return .None }
+    let item = archive.entries()[index]
+    if item.uncompressed_size > std.num.min(2097152u64, remaining) || (item.external_attrs & 0xf0000000) == 0xa0000000 { return .None }
+    let bytes = archive.bytes_at(index, vsix_bounds()) ?? return .None
+    remaining -= bytes.len()
+    let text = std.bytes.Bytes.from_vec(move bytes).into_str() ?? return .None
+    let .Some(doc) = jsonc(text) else { return .None }
+    if !doc.is_object() { return .None }
+    .Some(move doc)
+}
+
+fn vsix_label(locale: std.json.Value, value: str, fallback: str) -> str {
+    if value.is_empty() { return fallback.clone() }
+    if value.len() > 2 && value.starts_with("%") && value.ends_with("%") {
+        let replacement = string_field(locale, value[1..value.len() - 1])
+        if replacement.is_empty() { return fallback.clone() }
+        return single_line(limited(replacement, 1024))
+    }
+    single_line(limited(value, 1024))
+}
+
+fn copy_members(doc: std.json.Value, names: [str], mut result: std.json.ObjectBuilder) {
+    for name in names { if doc.get_view(name) is .Some(value) { result.push(name, value) } }
+}
+
+fn VsixPlan.add_data(mut plan: VsixPlan, move name: str, move data: str) -> bool {
+    if data.len() > 2097152 || plan.bytes + data.len() > VSIX_DATA_LIMIT || plan.files.len() >= 384 { return false }
+    plan.bytes += data.len()
+    plan.files.push(VsixFile { name: move name, data: move data })
+    true
+}
+
+fn VsixReader.payload(mut r: VsixReader, path: str, theme: bool, depth: u64 = 0) -> Option<str> {
+    if depth >= 8 { return .None }
+    let key = if theme { "theme:$path" } else { path.clone() }
+    if r.loaded.get_cloned_str(key) is .Some(name) { return .Some(move name) }
+    let .Some(doc) = vsix_json(r.archive, path, mut r.remaining) else { return .None }
+    let content = if theme {
+        let fields = std.json.object()
+        copy_members(doc, ["colors","tokenColors","semanticHighlighting","semanticTokenColors"], mut fields)
+        let include = string_field(doc, "include")
+        if !include.is_empty() {
+            let .Some(source) = vsix_member(path, include) else { return .None }
+            let .Some(file) = r.payload(source, true, depth + 1) else { return .None }
+            fields.push("include", .Str { value: move file })
+        }
+        fields.finish().encode()
+    } else { doc.encode() }
+    let name = "data-${r.plan.files.len()}.json"
+    if !r.plan.add_data(name.clone(), move content) { return .None }
+    r.loaded.insert(move key, name.clone())
+    .Some(move name)
+}
+
+const VSIX_GROUPS: [str; 4] = ["themes", "languages", "grammars", "snippets"]
+
+fn VsixReader.contributions(mut r: VsixReader, source: std.json.Value) -> Option<std.json.Value> {
+    let result = std.json.object()
+    for group in 0..4u64 {
+        let kind = VSIX_GROUPS[group]
+        let .Some(items) = source.get_view(kind) else { continue }
+        if !items.is_array() || items.len() > 100 { return .None }
+        let list = std.buf.new<std.json.Value>()
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { return .None }
+            if !item.is_object() { return .None }
+            let part = std.json.object()
+            let key = if kind == "languages" { "configuration" } else { "path" }
+            let path = string_field(item, key)
+            if kind == "themes" {
+                let label = vsix_label(r.locale, string_field(item, "label"), string_field(item, "id"))
+                if label.is_empty() { continue }
+                part.push("label", .Str { value: move label })
+                copy_members(item, ["uiTheme", "id"], mut part)
+            } else if kind == "languages" {
+                if string_field(item, "id").is_empty() { continue }
+                copy_members(item, ["id","aliases","extensions","filenames","filenamePatterns","firstLine"], mut part)
+            } else if kind == "grammars" {
+                if !path.ends_with(".json") || string_field(item, "scopeName").is_empty() { continue }
+                copy_members(item, ["language","scopeName","embeddedLanguages","injectTo"], mut part)
+            } else { copy_members(item, ["language"], mut part) }
+            if !path.is_empty() {
+                let .Some(member) = vsix_member("", path) else { return .None }
+                let .Some(file) = r.payload(member, kind == "themes") else { return .None }
+                part.push(key, .Str { value: move file })
+            } else if kind != "languages" { continue }
+            list.push(part.finish())
+            r.plan.supplied[group] += 1
+        }
+        result.push(kind, .List { items: move list })
+    }
+    if r.plan.supplied == [0; 4] { return .None }
+    .Some(result.finish())
+}
+
+fn plan_vsix(data: [u8], source: str) -> Option<VsixPlan> {
+    let archive = zip.Archive.from_bytes_with(data, vsix_bounds()) ?? return .None
+    let limit = VSIX_DATA_LIMIT
+    let .Some(doc) = vsix_json(archive, "package.json", mut limit) else { return .None }
+    let publisher = string_field(doc, "publisher")
+    let name = string_field(doc, "name")
+    let version = string_field(doc, "version")
+    if !vsix_id_part(publisher) || !vsix_id_part(name) || version.is_empty() || version.len() > 80 || single_line(version) != version { return .None }
+    let locale = vsix_json(archive, "package.nls.json", mut limit) ?? .Null
+    let label = vsix_label(locale, string_field(doc, "displayName"), name)
+    let id = "$publisher.$name"
+    let code = doc.get_view("main").is_some() || doc.get_view("browser").is_some() || doc.get_view("activationEvents").is_some()
+    let plan = VsixPlan { id, name: label.clone(), version, source: source.clone(), has_code: code }
+    let reader = VsixReader { archive: move archive, locale: move locale, plan: move plan, remaining: limit }
+    let .Some(specs) = doc.get_view("contributes") else { return .None }
+    let .Some(payload) = reader.contributions(specs) else { return .None }
+    let manifest = std.json.object()
+    copy_members(doc, ["name","publisher","version","license"], mut manifest)
+    manifest.push("displayName", .Str { value: move label })
+    let summary = vsix_label(reader.locale, string_field(doc, "description"), "")
+    manifest.push("description", .Str { value: move summary })
+    manifest.push("contributes", payload)
+    manifest.push("bloodeditVSIX", .Bool { value: true })
+    if !reader.plan.add_data("package.json", manifest.finish().encode()) { return .None }
+    .Some(move reader.plan)
+}

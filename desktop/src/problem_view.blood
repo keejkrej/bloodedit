@@ -1,0 +1,267 @@
+namespace bloodedit
+
+struct Problems {
+    query: str = ""
+    errors: bool = true
+    warnings: bool = true
+    info: bool = true
+    current_only: bool = false
+    table: bool = false
+    selected: u64 = 0
+}
+
+@derive(Copy)
+struct IssueRow {
+    tab: u64
+    global: u64
+    local: u64 = 0
+    related: u64 = 0
+    count: u64 = 0
+}
+
+fn problem_focus(m: Mode) -> bool { m == .ProblemFilter || m == .ProblemList }
+
+fn Workbench.problem_rows(s: Workbench) -> Vec<IssueRow> {
+    let list: Vec<IssueRow> = []
+    let filter = s.problems
+    let terms = std.text.lower(filter.query).split(",")
+    let global: u64 = 0
+    for i in 0..s.tabs.len() {
+        let tab = s.tabs[i]
+        let index = global
+        global += tab.issues.len()
+        if tab.issues.is_empty() || (filter.current_only && i != s.active) { continue }
+        let name = std.text.lower(tab.name)
+        let path = std.text.lower(join(s.quick_folder(tab.path), tab.name)).replace("\\", "/")
+        let first = list.len()
+        let count: u64 = 0
+        for j in 0..tab.issues.len() {
+            let item = tab.issues[j]
+            if (item.info && !filter.info) || (item.warning && !filter.warnings) ||
+                (!item.info && !item.warning && !filter.errors) { continue }
+            if !filter.query.is_empty() {
+                let text = std.text.lower("${item.text} ${item.detail()}")
+                let excluded = false
+                let positive = false
+                let found = false
+                for part in terms {
+                    let term = part.trim()
+                    if term.is_empty() || term == "!" { continue }
+                    let negative = term.starts_with("!")
+                    let pattern = if negative { term[1..].clone() } else { term.clone() }
+                    let fits = if pattern.contains("*") || pattern.contains("?") {
+                        walk.Glob.parse(pattern).matches(path, .File) || walk.Glob.parse(pattern).matches(name, .File)
+                    } else { text.contains(pattern) || path.contains(pattern) }
+                    if negative && fits { excluded = true; break }
+                    if !negative { positive = true; if fits { found = true } }
+                }
+                if excluded || (positive && !found) { continue }
+            }
+            if count == 0 && !filter.table { list.push(IssueRow { tab: i, global: index }) }
+            count += 1
+            if !tab.issues_collapsed || filter.table {
+                list.push(IssueRow { tab: i, global: index + j, local: j })
+                if !filter.table && !item.hide_related {
+                    for r in 0..item.related.len() { list.push(IssueRow { tab: i, global: index + j, local: j, related: r + 1 }) }
+                }
+            }
+        }
+        if count > 0 && !filter.table { list[first].count = count }
+    }
+    move list
+}
+
+fn Workbench.problem_action(mut s: Workbench, a: Action) {
+    match a {
+        .FocusProblemFilter => {
+            let q = s.problems.query.clone()
+            s.pick(.ProblemFilter, q)
+            return
+        }
+        .ProblemFilters => {
+            s.anchor_x = s.width - 320.0
+            s.anchor_y = s.dimensions().panel.y + 32.0
+            s.pick(.Menu(13))
+            let flags = [s.problems.errors, s.problems.warnings, s.problems.info, s.problems.current_only]
+            for i in 0..std.num.min(flags.len, s.choices.len()) {
+                if flags[i] { s.choices[i].shortcut = "✓" }
+            }
+            return
+        }
+        .ProblemErrors => s.problems.errors = !s.problems.errors
+        .ProblemWarnings => s.problems.warnings = !s.problems.warnings
+        .ProblemInfo => s.problems.info = !s.problems.info
+        .CurrentProblems => s.problems.current_only = !s.problems.current_only
+        .ProblemTable => s.problems.table = !s.problems.table
+        .CollapseProblems => {
+            let collapse = false
+            for tab in s.tabs { if !tab.issues.is_empty() && !tab.issues_collapsed { collapse = true; break } }
+            for i in 0..s.tabs.len() { s.tabs[i].issues_collapsed = collapse }
+        }
+        .ProblemGroup(i) => if i < s.tabs.len() {
+            s.tabs[i].issues_collapsed = !s.tabs[i].issues_collapsed
+            s.mode = .ProblemList
+            return
+        }
+        _ => return
+    }
+    s.problem_top = 0
+    s.problems.selected = 0
+    s.mode = .ProblemList
+}
+
+fn problem_page(l: Layout, table: bool) -> u64 {
+    let space = l.panel.h - if table { 60.0f32 } else { 38.0f32 }
+    std.num.max(1u64, (std.f32.max(space, 1.0) / ROW).to_u64())
+}
+
+fn Workbench.problem_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods, action: Action)
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if action == .Find || key == .Tab { s.problem_action(.FocusProblemFilter); return }
+    if action == .Commands || action == .QuickOpen || action == .FocusEditor || action == .ShowProblems ||
+        action == .TogglePanel || marker_key(action) || action == .Terminal {
+        s.cancel()
+        s.command(if action == .ShowProblems { .TogglePanel } else { action })
+        return
+    }
+    if s.mode == .ProblemFilter && key != .Enter && key != .Down && key != .Up {
+        s.field_key(key, mods)
+        return
+    }
+    let rows = s.problem_rows()
+    if rows.is_empty() { return }
+    let page = problem_page(s.dimensions(), s.problems.table)
+    let last = rows.len() - 1
+    let i = std.num.min(s.problems.selected, last)
+    let initial = s.mode == .ProblemFilter
+    s.mode = .ProblemList
+    match key {
+        .Down => if !initial { i = std.num.min(last, i + 1) }
+        .Up => i -= std.num.min(i, 1u64)
+        .PageUp => i -= std.num.min(i, page)
+        .PageDown => i = std.num.min(last, i + page)
+        .Home => i = 0
+        .End => i = last
+        .Left | .Right | .Enter => {
+            if rows[i].count > 0 {
+                let tab = rows[i].tab
+                if initial && !s.tabs[tab].issues_collapsed && i < last { s.show_problem(rows[i + 1].global); return }
+                if key == .Enter || (key == .Right) == s.tabs[tab].issues_collapsed { s.problem_action(.ProblemGroup(tab)) }
+            } else if rows[i].related != 0 {
+                if key == .Enter { s.follow_related(rows[i].tab, rows[i].local, rows[i].related - 1); return }
+                if key == .Left { i = i.saturating_sub(rows[i].related) }
+            } else if key == .Enter { s.show_problem(rows[i].global); return }
+            else {
+                let item = s.tabs[rows[i].tab].issues[rows[i].local]
+                if !item.related.is_empty() && (key == .Right) == item.hide_related {
+                    s.toggle_related(rows[i].tab, rows[i].local)
+                    return
+                }
+            }
+        }
+        _ => return
+    }
+    s.problems.selected = i
+    if i < s.problem_top { s.problem_top = i }
+    else if i >= s.problem_top + page { s.problem_top = i - page + 1 }
+}
+
+fn problem_field(l: Layout) -> ui.Rect {
+    let r = l.panel
+    let w = std.f32.min(200.0, std.f32.max(30.0, r.w - if r.w < 680.0 { 253.0f32 } else { 482.0f32 }))
+    rect(r.x + r.w - w - 117.0, r.y + 5.0, w, 23.0)
+}
+
+fn draw_problem_tools(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let r = l.panel
+    let at = problem_field(l)
+    if at.w >= 70.0 || s.mode == .ProblemFilter {
+        if at.w < 70.0 { p.next(); at.x = r.x + 5.0; at.w = r.w - 122.0 }
+        let focus = s.mode == .ProblemFilter
+        if focus { draw_field(mut p, at, s.prompt, "Filter (e.g. text, **/*.ts, !**/node_modules/**)", "", true, false, 0, 25.0) }
+        else {
+            p.box(at, t.chrome, 3.0, t.key)
+            p.target(at, .FocusProblemFilter)
+            let empty = s.problems.query.is_empty()
+            let text = if empty { "Filter (e.g. text, **/*.ts, !**/node_modules/**)" } else { s.problems.query.clone() }
+            p.text(rect(at.x + 7.0, at.y, at.w - 32.0, at.h), text, if empty { t.secondary } else { t.text }, 12.0)
+        }
+    } else { p.button(at, "search", .FocusProblemFilter, 14.0) }
+    let x = r.x + r.w - 117.0
+    let active = !s.problems.errors || !s.problems.warnings || !s.problems.info || s.problems.current_only
+    if active { p.box(rect(x - 24.0, at.y, 23.0, at.h), t.selection, 3.0) }
+    if at.w >= 70.0 || s.mode == .ProblemFilter { p.button(rect(x - 24.0, at.y, 23.0, at.h), "filter", .ProblemFilters) }
+    if !s.problems.table { p.button(rect(x + 4.0, at.y, 23.0, at.h), "collapse-all", .CollapseProblems) }
+    p.button(rect(x + 29.0, at.y, 23.0, at.h), if s.problems.table { "list-tree" } else { "list-unordered" }, .ProblemTable)
+    p.box(rect(x + 58.0, at.y + 3.0, 1.0, 17.0), t.key)
+}
+
+test "Problems filtering, collapse, table layout, F8 wrap and jump over unsorted diagnostics" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].name = "hello.ts"
+        s.on_text("text\nmissing\nextra")
+        let m = s.tabs[0].model.version
+        s.tabs[0].server_version = m
+        s.tabs[0].issues = [
+            Issue { text: "unused variable", pos: editor.Position { line: 3 }, warning: true },
+            Issue { text: "missing argument", pos: editor.Position { line: 2 } }
+        ]
+        s.new_file()
+        s.tabs[1].name = "other.json"
+        s.on_text("{\"bad\":}")
+        s.command(.ShowProblems)
+        assert s.mode == .ProblemList && s.problem_rows().len() == 5
+        s.on_key(.Char { ch: 102 }, ui.Mods { cmd: true })
+        s.on_text("*.ts, !variable")
+        assert s.mode == .ProblemFilter && s.problem_rows().len() == 2
+        let image = render(s, s.dimensions())
+        let field = problem_field(s.dimensions())
+        assert image.hit(field.x + 5.0, field.y + 2.0) == .Input(0)
+        s.on_key(.Enter, ui.Mods {})
+        assert s.active == 0 && s.tabs[0].model.position().line == 2
+        s.command(.CollapseProblems)
+        assert s.problem_rows().len() == 1 && s.problem_rows()[0].count == 1
+        s.command(.ProblemTable)
+        assert s.problem_rows().len() == 1 && s.problem_rows()[0].global == 1
+        s.command(.ProblemErrors)
+        assert s.problem_rows().is_empty()
+        s.command(.ProblemErrors)
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        // The first jump includes a diagnostic under the caret. Subsequent
+        // calls follow the widget's current position, including equal ranges.
+        assert s.marker_visible() && s.tabs[0].model.position().line == 2 && s.marker.count == 3
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.tabs[0].model.position().line == 3 && s.tabs[0].issues[s.marker.local].text.contains("unused")
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.active == 1
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.active == 0 && s.tabs[0].model.position().line == 2
+        s.on_key(.F { n: 8 }, ui.Mods { shift: true })
+        assert s.active == 1 && s.tabs[0].model.version == m
+    }
+}
+
+fn Workbench.total_problems(s: Workbench) -> u64 {
+    let count = 0u64
+    for tab in s.tabs { count += tab.issues.len() }
+    count
+}
+
+fn Workbench.select_active_problem(mut s: Workbench) {
+    if !s.has_file() { return }
+    let rows = s.problem_rows()
+    let pos = s.tabs[s.active].model.position()
+    let first: Option<u64> = .None
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.count != 0 || row.related != 0 { continue }
+        if first.is_none() { first = .Some(i) }
+        if row.tab == s.active && s.tabs[row.tab].issues[row.local].includes(pos) { first = .Some(i); break }
+    }
+    s.problems.selected = first ?? 0
+    let page = problem_page(s.dimensions(), s.problems.table)
+    s.problem_top = (s.problems.selected + 1).saturating_sub(page)
+}

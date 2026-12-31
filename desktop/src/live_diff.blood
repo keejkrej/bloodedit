@@ -1,0 +1,356 @@
+namespace bloodedit
+
+@derive(Copy)
+struct DiffSelection {
+    right: bool
+    range: editor.Selection
+}
+
+// A working-tree diff is a second view of a regular document. The patch and
+// aligned rows are snapshots for painting. All edits, undo and saves belong
+// to the document, which is also the only copy written to crash recovery.
+fn Workbench.live_index(s: Workbench) -> Option<u64> {
+    if !s.has_file() { return .None }
+    let .Some(d) = s.tabs[s.active].comparison else { return .None }
+    if !d.live || d.path.is_empty() { return .None }
+    let j = s.doc_index(d.target, d.path) ?? return .None
+    if j == s.active || s.tabs[j].readonly || !same_path(s.tabs[j].path, d.path) { return .None }
+    .Some(j)
+}
+
+fn Workbench.editing_comparison(s: Workbench) -> bool {
+    if !s.in_diff() { return false }
+    let .Some(d) = s.tabs[s.active].comparison else { return false }
+    d.live && !(d.focus is .Some(pos) && !pos.right)
+}
+
+// A line-based patch can omit the final empty model line. Keep it
+// addressable for typing, End, Ctrl+End and pointer selection.
+fn Comparison.editor_rows(mut d: Comparison) {
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..d.rows.len() {
+        let row = d.rows[d.rows.len() - 1 - i]
+        if a == 0 { a = row.old }
+        if b == 0 { b = row.new }
+        if a != 0 && b != 0 { break }
+    }
+    let old = if a < d.old.lines() { d.old.lines() } else { 0u64 }
+    let new = if b < d.new.lines() { d.new.lines() } else { 0u64 }
+    if new != 0 || old != 0 { d.rows.push(ComparedLine { old, new }) }
+}
+
+fn Comparison.focus_change(mut d: Comparison) {
+    d.focus = .None
+    if !d.live { return }
+    let first = if d.selected < d.changes.len() { d.changes[d.selected] } else { 0u64 }
+    let at = for i in first..d.rows.len() {
+        if d.rows[i].new > 0 { break d.new.start(d.rows[i].new) }
+    } else { d.new.len() }
+    d.focus = .Some(DiffSelection { right: true, range: editor.Selection.at(at) })
+}
+
+fn Comparison.current_line(d: Comparison) -> u64 {
+    if d.focus is .Some(focus) {
+        if focus.right { return d.new.line_at(focus.range.caret) }
+        return d.old.line_at(focus.range.caret)
+    }
+    if d.selected < d.changes.len() {
+        let start = d.changes[d.selected]
+        for j in start..d.rows.len() { if d.rows[j].new > 0 { return d.rows[j].new } }
+    }
+    1
+}
+
+fn Comparison.reveal_cursor(mut d: Comparison, l: Layout, tab: Tab) {
+    let line = tab.model.position().line
+    let row = for i in 0..d.rows.len() { if d.rows[i].new == line { break i } } else { d.rows.len().saturating_sub(1) }
+    if row < d.top { d.top = row }
+    if row >= d.top + l.rows { d.top = (row + 1).saturating_sub(l.rows) }
+    let col = tab.model.visual(tab.model.caret())
+    let side = comparison_layout(l, true)
+    if col < d.left { d.left = col }
+    if col + 2 >= d.left + side.columns { d.left = (col + 2).saturating_sub(side.columns) }
+    d.selected = 0
+    for i in 0..d.changes.len() {
+        if d.changes[i] > row { break }
+        d.selected = i
+    }
+}
+
+fn Workbench.diff_focus(mut s: Workbench, j: u64) {
+    let i = s.active
+    let l = s.dimensions()
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    d.focus = .Some(DiffSelection { right: true, range: s.tabs[j].model.primary() })
+    d.reveal_cursor(l, s.tabs[j])
+    s.tabs[i].comparison = .Some(move d)
+}
+
+fn Workbench.rebuild_comparison(mut s: Workbench, j: u64, base: Option<str> = .None) -> bool {
+    let i = s.active
+    let .Some(previous) = s.tabs[i].comparison else { return false }
+    if !previous.live || i == j || j >= s.tabs.len() { return false }
+    let before = base ?? previous.old.text()
+    let after = s.tabs[j].model.buffer.text()
+    let .Some(d) = Comparison.create(before, after, previous.before, previous.after, previous.path, previous.lang) else { return false }
+    let patch = diff.format_unified(before, after, d.before, d.after, 3)
+    let text = patch.to_str() ?? return false
+    if text.len() > MAX_FILE { return false }
+    d.code = previous.code.clone()
+    d.fixed_base = previous.fixed_base
+    d.editor_rows()
+    d.top = std.num.min(previous.top, d.rows.len().saturating_sub(1))
+    d.centered = previous.centered
+    d.left = previous.left
+    d.selected = std.num.min(previous.selected, d.changes.len().saturating_sub(1))
+    d.inline = previous.inline
+    d.live = true
+    if previous.focus is .Some(pos) && !pos.right && base.is_none() {
+        d.focus = previous.focus
+    } else if previous.focus is .Some(pos) && pos.right && previous.new.text() == after {
+        d.focus = previous.focus
+    } else {
+        d.focus = .Some(DiffSelection { right: true, range: s.tabs[j].model.primary() })
+    }
+    d.index = if base.is_some() { s.repo.index_stamp } else { previous.index }
+    d.version = s.tabs[j].model.version
+    d.disk = s.tabs[j].stamp
+    d.target = s.doc_key(j)
+    s.tabs[i].comparison = .Some(move d)
+    s.tabs[i].model = editor.Model.new(text)
+    true
+}
+
+fn Workbench.refresh_comparison(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    let j = s.live_index() ?? return false
+    let .Some(d) = s.tabs[s.active].comparison else { return false }
+    let current = d.target == s.tabs[j].document_id && d.version == s.tabs[j].model.version && d.disk == s.tabs[j].stamp
+    let stale = !d.fixed_base && s.repo.index_stamp != d.index
+    let base: Option<str> = .None
+    if stale {
+        s.track_changes(j)
+        base = s.tabs[j].lines.baseline.clone()
+    }
+    if base.is_none() && current { return false }
+    if !s.rebuild_comparison(j, base) {
+        s.activate(j)
+        s.notice("The edited file no longer fits in a comparison. Opened its text editor.")
+    }
+    true
+}
+
+fn Workbench.ensure_live(mut s: Workbench) -> Option<u64> needs { std.sys.Fs } {
+    if !s.in_diff() { return .None }
+    let i = s.active
+    let .Some(d) = s.tabs[i].comparison else { return .None }
+    if !d.live || d.path.is_empty() { return .None }
+    let path = d.path.clone()
+    if s.live_index().is_none() {
+        if !s.open_file(path) { return .None }
+        s.activate(i)
+    }
+    let j = s.live_index() ?? return .None
+    let .Some(current) = s.tabs[i].comparison else { return .None }
+    if current.target != s.tabs[j].document_id || current.target == 0 || current.version != s.tabs[j].model.version || current.disk != s.tabs[j].stamp {
+        let changed = current.new.text() != s.tabs[j].model.buffer.text()
+        if !s.rebuild_comparison(j) { s.activate(j); return .None }
+        if changed { s.notice("The file changed. Review the refreshed comparison."); return .None }
+    }
+    // The aligned view owns its selection until the first edit. Switching
+    // tabs or navigating with F7 must not type into the old source caret.
+    if s.tabs[i].comparison is .Some(view) && view.focus is .Some(focus) && focus.right {
+        let selection = focus.range
+        if s.tabs[j].model.primary() != selection { s.tabs[j].model.select(selection) }
+    }
+    .Some(j)
+}
+
+fn Workbench.live_changed(mut s: Workbench, j: u64, version: u64) {
+    if s.tabs[j].model.version != version {
+        s.assist = Assist {}
+        if s.document_options(s.tabs[j]).auto_save { s.save_ticks = 3 }
+        s.edit_search(j)
+        s.tabs[j].preview = false
+        s.tabs[j].diagnose()
+        s.tabs[j].refresh_changes()
+        s.problem_top = 0
+        s.mark = ""
+        if !s.rebuild_comparison(j) {
+            s.notice("Large edit preserved in the source file. Open the source tab to continue.")
+            return
+        }
+    }
+    s.diff_focus(j)
+}
+
+fn Workbench.live_input(mut s: Workbench, text: str) needs { std.sys.Fs } {
+    let j = s.ensure_live() ?? return
+    let version = s.tabs[j].model.version
+    let close = s.document_options(s.tabs[j]).auto_close
+    let _ = s.tabs[j].model.type_text(text, close)
+    s.live_changed(j, version)
+}
+
+fn Workbench.live_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods, action: Action) -> bool needs { std.sys.Fs } {
+    if !s.editing_comparison() || action != .None || mods.opt { return false }
+    match key {
+        .Left | .Right | .Home | .End | .Up | .Down | .PageUp | .PageDown |
+        .Space | .Tab | .Enter | .Backspace | .Delete => {}
+        _ => return false
+    }
+    let j = s.ensure_live() ?? return true
+    let version = s.tabs[j].model.version
+    let rows = s.dimensions().rows
+    let _ = model_key(mut s.tabs[j].model, key, mods, rows, false)
+    s.live_changed(j, version)
+    true
+}
+
+fn Workbench.diff_command(mut s: Workbench, a: Action) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    if !s.in_diff() { return false }
+    if a is .DiffRestore(n) { s.review_change(n, false); return true }
+    if a is .DiffStage(n) { s.review_change(n, true); return true }
+    if a == .DiffPosition {
+        let .Some(d) = s.tabs[s.active].comparison else { return true }
+        let line = d.current_line()
+        let column = if d.focus is .Some(pos) && pos.right { d.new.position(pos.range.caret).column } else { 1u64 }
+        s.jump_comparison(line, column)
+        return true
+    }
+    if !s.editing_comparison() {
+        if a == .Copy || a == .SelectAll { s.copy_comparison(a == .SelectAll); return true }
+        return false
+    }
+    match a {
+        .Save | .SaveWithoutFormatting => {
+            let j = s.ensure_live() ?? return true
+            if a != .Save || !s.queue_format(j) { let _ = s.save(j, false, a != .SaveWithoutFormatting) }
+            let _ = s.refresh_comparison()
+        }
+        .Undo | .Redo | .ChooseUndo | .Cut | .Copy | .Paste | .SelectAll | .SelectLine | .Comment | .BlockComment | .AddComment | .RemoveComment |
+        .AddNext | .AddPrevious | .SkipNext | .SkipPrevious | .CursorsTop | .CursorsBottom | .CursorsAtEnds |
+        .ExpandSelection | .ShrinkSelection | .SelectMatches | .CursorUp | .CursorDown | .LineUp | .LineDown |
+        .CopyUp | .CopyDown | .AddLineAfter | .AddLineBefore | .Duplicate | .DeleteLine | .Trim | .SortLines => {
+            let j = s.ensure_live() ?? return true
+            s.edit_action(a, .Some(j))
+        }
+        _ => return false
+    }
+    true
+}
+
+fn Workbench.copy_comparison(mut s: Workbench, all: bool) needs { ui.WindowHost } {
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    let side = d.focus ?? DiffSelection { right: true, range: editor.Selection {} }
+    let b = if side.right { d.new } else { d.old }
+    if all { d.focus = .Some(DiffSelection { right: side.right, range: editor.Selection { caret: b.len() } }) }
+    else {
+        let r = side.range
+        let text = if !r.empty() { b.slice(r.lo(), r.hi()) } else { b.line(b.line_at(r.caret)) }
+        let _ = s.clip_write(text, false)
+    }
+    s.tabs[i].comparison = .Some(move d)
+}
+
+fn Workbench.review_change(mut s: Workbench, n: u64, stage: bool) needs { std.sys.Fs } {
+    let j = s.ensure_live() ?? return
+    if s.tabs[s.active].comparison is .Some(view) && view.fixed_base {
+        if stage || n >= view.spans.len() || view.new.text() != s.tabs[j].model.buffer.text() { return }
+        let h = view.spans[n]
+        let start = h.start
+        let end = h.end
+        let original = view.old.slice(h.prior_start, h.prior_end)
+        let version = s.tabs[j].model.version
+        if s.tabs[j].model.replace(start, end, original) {
+            if s.tabs[s.active].snapshot.is_some() { s.tabs[j].restored_version = true }
+            s.live_changed(j, version)
+        }
+        return
+    }
+    s.track_changes(j)
+    let tab = s.tabs[j]
+    let .Some(d) = s.tabs[s.active].comparison else { return }
+    if d.index != file_stamp(s.repo.index) || tab.lines.index_stamp != d.index ||
+        tab.lines.version != tab.model.version || n >= tab.lines.hunks.len() || n >= d.changes.len() ||
+        tab.lines.baseline != .Some(d.old.text()) || d.new.text() != tab.model.buffer.text() {
+        s.notice("The editor or Git index changed. Reopen the comparison to review this change.")
+        return
+    }
+    if stage {
+        s.repo.pending = .StageCompared(tab.document_id, n)
+        return
+    }
+    let h = tab.lines.hunks[n].clone()
+    let version = tab.model.version
+    if s.tabs[j].model.replace(h.start, h.end, h.old_text) { s.live_changed(j, version) }
+}
+
+fn diff_hit(d: Comparison, l: Layout, right: bool, x: f32, y: f32, tab_size: u64) -> u64 {
+    let side = comparison_layout(l, right)
+    let local_y = y - l.content.y - d.center_offset(l)
+    let slot = if local_y < 0.0 { d.top.saturating_sub(1) } else { d.top + (local_y / l.line_h).to_u64() }
+    let b = if right { d.new } else { d.old }
+    if slot >= d.rows.len() { return b.len() }
+    let row = d.rows[slot]
+    let line = if right { row.new } else { row.old }
+    if line == 0 {
+        for j in slot + 1..d.rows.len() {
+            let candidate = if right { d.rows[j].new } else { d.rows[j].old }
+            if candidate != 0 { return b.start(candidate) }
+        }
+        return b.len()
+    }
+    let col = d.left + (std.f32.max(0.0, x - side.content.x) / l.cell + 0.5).to_u64()
+    b.start(line) + editor.display_byte(b.line(line), col, tab_size)
+}
+
+fn Workbench.diff_pointer(mut s: Workbench, right: bool, x: f32, y: f32, clicks: u32, extend: bool) {
+    if !s.in_diff() { return }
+    let i = s.active
+    let l = s.dimensions()
+    let target = s.live_index()
+    let tab_size = if target is .Some(j) { s.tabs[j].model.tab_size } else { s.tabs[i].model.tab_size }
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    let at = diff_hit(d, l, right, x, y, tab_size)
+    let anchor = at
+    if extend && d.focus is .Some(previous) && previous.right == right { anchor = previous.range.anchor }
+    let range = editor.Selection { anchor, caret: at }
+    if right && d.live && target is .Some(j) {
+        s.tabs[j].model.select(range)
+        if clicks == 2 { s.tabs[j].model.select_word() }
+        else if clicks > 2 { s.tabs[j].model.select_line() }
+        range = s.tabs[j].model.primary()
+        d.reveal_cursor(l, s.tabs[j])
+    } else if clicks >= 2 {
+        let b = if right { d.new } else { d.old }
+        let line = b.line_at(at)
+        range = editor.Selection { anchor: b.start(line), caret: b.end(line) }
+    }
+    d.focus = .Some(DiffSelection { right, range })
+    s.tabs[i].comparison = .Some(move d)
+    s.focus_tree = false
+    s.console.focus = false
+    if clicks == 1 { s.drag = .DiffText(right) }
+}
+
+// Open the right-hand file lazily when it is not already in the workbench.
+// Its disk stamp and contents are checked again by ensure_live before typing.
+fn Workbench.link_file_diff(mut s: Workbench, title: str, path: str) -> bool needs { std.sys.Fs } {
+    if !s.in_diff() || s.tabs[s.active].name != title || path.is_empty() { return false }
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return false }
+    d.fixed_base = true
+    d.live = true
+    d.editor_rows()
+    d.focus_change()
+    d.disk = file_stamp(path)
+    if s.peek_tab(path) is .Some(j) {
+        d.target = s.doc_key(j)
+        d.version = s.tabs[j].model.version
+        d.live = s.tabs[j].editable_source()
+    }
+    s.tabs[i].comparison = .Some(move d)
+    true
+}

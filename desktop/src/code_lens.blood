@@ -1,0 +1,147 @@
+namespace bloodedit
+
+// Keep lenses out of the model. The same source can be visible in both
+// groups, with two disjoint sets of rows that need a resolve request.
+struct CodeLens {
+    line: u64
+    offset: u64
+    order: u64
+    label: str = ""
+    width: f32 = 0.0
+    payload: str = ""
+    locations: str = ""
+    implementation: bool = false
+    request: u64 = 0
+    age: u64 = 0
+}
+
+struct LensPage {
+    generation: u64 = 0
+    version: u64 = 0
+    serial: u64 = 0
+    sent: u64 = 0
+    request: u64 = 0
+    age: u64 = 0
+    complete: bool = false
+    measure: bool = false
+    items: Vec<CodeLens> = []
+    bytes: u64 = 0
+}
+
+fn LensPage.first(page: LensPage, line: u64) -> u64 {
+    let lo = 0u64
+    let hi = page.items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if page.items[mid].line < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn lens_order(a: CodeLens, b: CodeLens) -> Ordering {
+    if a.offset == b.offset {
+        if a.implementation != b.implementation { return if a.implementation { .Greater } else { .Less } }
+        return a.order.cmp(b.order)
+    }
+    a.offset.cmp(b.offset)
+}
+
+fn Tab.has_code_lenses(tab: Tab) -> bool {
+    tab.lenses.version == tab.model.version && !tab.lenses.items.is_empty()
+}
+
+fn LensPage.has_line(page: LensPage, line: u64) -> bool {
+    let k = page.first(line)
+    for n in k..page.items.len() {
+        if page.items[n].line != line { break }
+        if !page.items[n].label.is_empty() || !page.items[n].payload.is_empty() { return true }
+    }
+    false
+}
+
+// Never forward a command or evaluate a URI supplied by a language server.
+// Only the location-list form of showReferences has a local action.
+fn CodeLens.command(mut lens: CodeLens, command: std.json.Value, budget: u64) -> u64 {
+    let title = string_field(command, "title")
+    if title.is_empty() || title.len() > 1024 || title.contains("\n") || title.contains("\r") || title.contains("\x00") { return 0 }
+    lens.label = limited(title, 160)
+    lens.implementation = std.text.lower(title).contains("implementation")
+    if string_field(command, "command") != "editor.action.showReferences" { return 0 }
+    let args = field(command, "arguments")
+    if !args.is_array() || args.len() < 3 { return 0 }
+    let .Some(list) = args.at_view(2) else { return 0 }
+    if !list.is_array() || list.len() == 0 || list.len() > 5000 { return 0 }
+    let payload = list.encode()
+    let bytes = payload.len()
+    if bytes > budget { return 0 }
+    lens.locations = move payload
+    bytes
+}
+
+const LENS_BYTES: u64 = 2097152
+
+fn LensPage.parse(mut page: LensPage, model: editor.Model, list: std.json.Value, resolve: bool, named_functions: bool = false) {
+    if !list.is_array() || list.len() > 8192 { return }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(sel) = wire_range(model, field(item, "range")) else { continue }
+        // TypeScript's nav tree includes anonymous callbacks. The current
+        // Code OSS provider requires a name span even in "all functions"
+        // mode. Older servers synthesize a span from the callback's body.
+        if named_functions && number_field(field(item, "data"), "type") == .Some(0) {
+            if sel.hi() - sel.lo() > 4096 { continue }
+            let symbol = model.buffer.slice(sel.lo(), sel.hi())
+            if symbol.starts_with("(") || symbol.starts_with("async (") ||
+                symbol.starts_with("function ") || symbol.starts_with("function(") ||
+                symbol.contains("=>") && !symbol.starts_with("'") && !symbol.starts_with("\"") { continue }
+        }
+        let line = model.buffer.line_at(sel.lo())
+        let lens = CodeLens { line, offset: sel.lo(), order: i }
+        if item.get_view("command") is .Some(command) && command.is_object() {
+            page.bytes += lens.command(command, LENS_BYTES - page.bytes)
+            if lens.label.is_empty() { continue }
+        } else if resolve {
+            lens.implementation = number_field(field(item, "data"), "type") == .Some(1)
+            let payload = item.encode()
+            if payload.len() > 32768 || payload.len() > LENS_BYTES - page.bytes { continue }
+            page.bytes += payload.len()
+            lens.payload = move payload
+        } else { continue }
+        page.items.push(move lens)
+    }
+    page.items.sort_by(lens_order)
+    page.measure = true
+}
+
+fn LensPage.resolved(mut page: LensPage, n: u64, result: std.json.Value, model: editor.Model) {
+    page.items[n].request = 0
+    page.bytes -= page.items[n].payload.len()
+    page.items[n].payload = ""
+    let range = wire_range(model, field(result, "range")) ?? return
+    if range.lo() != page.items[n].offset { return }
+    let budget = LENS_BYTES - page.bytes
+    let used = page.items[n].command(field(result, "command"), budget)
+    page.bytes += used
+    page.measure = true
+}
+
+fn Workbench.click_code_lens(mut s: Workbench, index: u64, other: bool) needs { std.sys.Fs } {
+    if other { s.other_group() }
+    if !s.has_file() { return }
+    let i = s.active
+    if !s.tabs[i].has_code_lenses() || index >= s.tabs[i].lenses.items.len() ||
+        s.ls.serial != s.tabs[i].lenses.serial || s.ls.synced(s.tabs[i]) != s.tabs[i].lenses.sent { return }
+    let lens = s.tabs[i].lenses.items[index]
+    let location = lens.offset
+    let heading = "Locations"
+    let list = std.json.Value.parse(lens.locations) ?? return
+    let entries: Vec<Choice> = []
+    for k in 0..list.len() {
+        let .Some(item) = list.at_view(k) else { continue }
+        let .Some(choice) = location_choice(item) else { continue }
+        if in_folder(absolute(choice.path), s.ls.root) || s.peek_tab(choice.path).is_some() { entries.push(move choice) }
+    }
+    if entries.is_empty() { s.notice("No local locations to show."); return }
+    s.tabs[i].model.select(editor.Selection.at(location))
+    s.begin_peek(move entries, heading)
+}

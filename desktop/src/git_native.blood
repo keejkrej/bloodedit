@@ -1,0 +1,129 @@
+namespace bloodedit
+
+// Reading a workspace must not require a Git installation. Blood reads the
+// branch, index and blobs locally. A system Git client remains available for
+// unsupported repository formats, history, and deliberate index operations.
+fn git_branch(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let branch = git.refs.head_branch(repo) ?? return ""
+    if branch is .Some(name) { return name.clone() }
+    let head = git.refs.resolve_head(repo) ?? return ""
+    if head is .Some(oid) {
+        let value = oid.to_hex()
+        return value[0..7].clone()
+    }
+    ""
+}
+
+fn Repository.inspect(mut r: Repository, folder: str, parent_ok: bool) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() || (!parent_ok && !(std.sys.Fs.exists(join(folder, ".git")) ?? false)) { return false }
+    let repo = git.discover(folder) ?? return false
+    if repo.bare || repo.root.is_empty() { return false }
+    r.root = clean(repo.root)
+    r.branch = git_branch(repo)
+    r.head = join(repo.git_dir, "HEAD")
+    r.index = repo.index_path()
+    r.head_stamp = file_stamp(r.head)
+    r.index_stamp = file_stamp(r.index)
+    true
+}
+
+fn Repository.local_status(mut r: Repository, folder: str) -> bool needs { std.sys.Fs } {
+    if !r.inspect(folder, true) { return false }
+    let repo = git.open(r.root) ?? return false
+    let entries = git.status.status(repo, git.status.Options.default()) ?? return false
+    let out = "## ${r.branch}\x00"
+    for entry in entries {
+        if entry.conflict != .None { out.push(" U ${entry.path}\x00") }
+        else { out.push("${entry.xy()} ${entry.path}\x00") }
+    }
+    r.parse(out)
+    if r.unmerged > 0 && r.message.buffer.len() == 0 && !r.message.dirty() {
+        let subject = merge_subject(repo.git_dir)
+        if !subject.is_empty() { r.message = editor.Model.new(subject) }
+    }
+    r.ready = true
+    r.error = ""
+    true
+}
+
+fn git_text(mut store: git.object.Store, id: git.Oid) -> Option<str> needs { std.sys.Fs } {
+    let header = store.read_header(id) ?? return .None
+    if header.size > MAX_COMPARE || header.kind != .Blob { return .None }
+    let bytes = store.read_blob(id) ?? return .None
+    let content = editor.decode(bytes, .LF) ?? return .None
+    .Some(move content.text)
+}
+
+fn index_text(repo: git.Repo, mut store: git.object.Store, path: str) -> Option<str> needs { std.sys.Fs } {
+    let index = git.index.read_with(repo.git_dir, git.index.Options.with_oids()) ?? return .None
+    let i = index.find(path) ?? return .None
+    let id = index.entry_oid(i) ?? return .None
+    git_text(mut store, id)
+}
+
+fn Workbench.local_diff(mut s: Workbench, index: u64) -> bool needs { std.sys.Fs } {
+    if index >= s.repo.changes.len() || s.repo.root.is_empty() { return false }
+    let change = s.repo.changes[index].clone()
+    let rel = change.rel.replace("\\", "/")
+    let name = base(rel)
+    let path = clean(join(s.repo.root, rel))
+    if !in_folder(path, s.repo.root) { return false }
+    let repo = git.open(s.repo.root) ?? return false
+    let store = git.object.Store.open(repo) ?? return false
+    let before = if change.staged { "HEAD" } else { "Index" }
+    let after = if change.staged { "Index" } else { "Working Tree" }
+    let a = ""
+    let b = ""
+    if change.staged {
+        if change.code != "A" {
+            let from = if change.old.is_empty() { rel.clone() } else { change.old.clone() }
+            let oid = git.rev.rev_parse(repo, mut store, "HEAD:$from") ?? return false
+            a = git_text(mut store, oid) ?? return false
+        }
+        if change.code != "D" { b = index_text(repo, mut store, rel) ?? return false }
+    } else {
+        if change.code != "U" && change.code != "A" { a = index_text(repo, mut store, rel) ?? return false }
+        if change.code != "D" {
+            if s.doc_index(0, path) is .Some(i) && !s.tabs[i].readonly {
+                b = s.tabs[i].model.buffer.text()
+            } else {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_COMPARE) ?? return false
+                let content = editor.decode(bytes.view_of(), .LF) ?? return false
+                b = move content.text
+            }
+        }
+    }
+    let dest = if change.code == "D" { "" } else { path.clone() }
+    let title = "$name ($after)"
+    s.compare(title, a, b, "$name ($before)", title, dest, name)
+    if !s.in_diff() || s.tabs[s.active].name != title { return false }
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return false }
+    d.code = change.code.clone()
+    d.live = !change.staged && change.code != "D"
+    d.index = file_stamp(s.repo.index)
+    if d.live {
+        d.editor_rows()
+        d.focus_change()
+        d.disk = file_stamp(path)
+        if s.doc_index(0, path) is .Some(j) && !s.tabs[j].readonly {
+            d.target = s.doc_key(j)
+            d.version = s.tabs[j].model.version
+        }
+    }
+    s.tabs[i].comparison = .Some(move d)
+    true
+}
+
+fn Repository.changed(mut r: Repository, folder: str) -> bool needs { std.sys.Fs } {
+    if r.head.is_empty() { return false }
+    if file_stamp(r.head) == r.head_stamp && file_stamp(r.index) == r.index_stamp { return false }
+    r.inspect(folder, false)
+}
+
+fn git_key(path: str) -> str { if std.os.target() is .Windows { std.text.lower(path) } else { path.clone() } }
+
+fn Repository.decoration(r: Repository, path: str) -> str {
+    if !r.ready || r.changes.is_empty() { return "" }
+    r.decorations.get(git_key(clean(path))) ?? ""
+}

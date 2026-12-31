@@ -1,0 +1,106 @@
+/// One-based line and UTF-16 column, as in vs/editor/common/core/position.ts.
+/// The editor uses UTF-8 byte offsets between the model and the display.
+namespace editor
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Position {
+    pub line: u64 = 1
+    pub column: u64 = 1
+}
+
+pub fn Position.before(p: Position, other: Position) -> bool {
+    p.line < other.line || p.line == other.line && p.column < other.column
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: Position
+    pub end: Position
+}
+
+pub fn Range.new(a: Position, b: Position) -> Range {
+    if b.before(a) { Range { start: b, end: a } } else { Range { start: a, end: b } }
+}
+
+pub fn Range.empty(r: Range) -> bool { r.start == r.end }
+
+pub fn Range.contains(r: Range, point: Position) -> bool {
+    !point.before(r.start) && !r.end.before(point)
+}
+
+pub fn Range.union(r: Range, other: Range) -> Range {
+    Range {
+        start: if other.start.before(r.start) { other.start } else { r.start }
+        end: if other.end.before(r.end) { r.end } else { other.end }
+    }
+}
+
+pub fn Range.intersection(r: Range, other: Range) -> Option<Range> {
+    let a = if r.start.before(other.start) { other.start } else { r.start }
+    let b = if r.end.before(other.end) { r.end } else { other.end }
+    if b.before(a) { .None } else { .Some(Range { start: a, end: b }) }
+}
+
+/// Unlike a Range, a selection keeps the original direction.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Selection {
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub fn Selection.at(offset: u64) -> Selection { Selection { anchor: offset, caret: offset } }
+pub fn Selection.lo(s: Selection) -> u64 { std.num.min(s.anchor, s.caret) }
+pub fn Selection.hi(s: Selection) -> u64 { std.num.max(s.anchor, s.caret) }
+pub fn Selection.empty(s: Selection) -> bool { s.anchor == s.caret }
+
+pub fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for cp in text.chars() { n += if cp > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// Snap a column inside a surrogate pair to the start of that scalar.
+pub fn column_byte(text: str, column: u64) -> u64 {
+    let units: u64 = 1
+    let at: u64 = 0
+    while at < text.len() && units < column {
+        let d = std.text.decode_char(text, at)
+        units += if d.len == 4 { 2 } else { 1 }
+        if units > column { break }
+        at += d.len
+    }
+    at
+}
+
+pub fn display_width(text: str, tab_size: u64) -> u64 {
+    advance_columns(text, tab_size, 0)
+}
+
+fn advance_columns(text: str, tab_size: u64, start: u64) -> u64 {
+    let x = start
+    let i: u64 = 0
+    while i < text.len() {
+        let c = std.text.cluster_in(text, i, text.len())
+        x += if text.byte(i) == 9 { tab_size - x % tab_size } else { c.width }
+        i = c.end
+    }
+    x
+}
+
+/// Choose the closest grapheme boundary to a requested visual column.
+pub fn display_byte(text: str, x: u64, tab_size: u64) -> u64 {
+    byte_from_column(text, x, tab_size, 0)
+}
+
+fn byte_from_column(text: str, x: u64, tab_size: u64, start: u64) -> u64 {
+    let col = start
+    let i: u64 = 0
+    while i < text.len() {
+        let c = std.text.cluster_in(text, i, text.len())
+        let w = if text.byte(i) == 9 { tab_size - col % tab_size } else { c.width }
+        if x < col + (w + 1) / 2 { break }
+        col += w
+        i = c.end
+    }
+    i
+}

@@ -1,0 +1,54 @@
+namespace bloodedit
+
+test "workspace symbols merge live results and reject previous queries and other folders" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-workspace-symbols")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "src")
+        std.sys.Fs.create_dir(root)?
+        let ts = join(root, "first.ts")
+        std.sys.Fs.write(ts, b"export function answer() { return 42; }\n")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(ts)
+        s.ls = LanguageClient { root: root.clone(), running: true, ready: true, language: "typescript",
+            capabilities: std.json.Value.parse("{\"workspaceSymbolProvider\":true}")? }
+        s.command(.AllSymbols)
+        s.on_text("ans")
+        s.workspace_symbol_step()
+        assert s.ls.lookup.id == 0
+        s.now_ns = 200000000
+        s.workspace_symbol_step()
+        let old = s.ls.lookup.id
+        assert old >= FIRST_SYMBOL_REQUEST && s.choices.len() == 1
+        s.on_text("wer")
+        s.now_ns += 200000000
+        s.workspace_symbol_step()
+        let id = s.ls.lookup.id
+        assert id != old && id != 0
+        let first = std.json.encode(file_uri(ts))
+        let second = std.json.encode(file_uri(join(root, "other.ts")))
+        let external = std.json.encode(file_uri(join(home, "other.ts")))
+        let range = "{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":22}}"
+        let results = """
+        [{"name":"answer","kind":12,"location":{"uri":$first,"range":$range}},
+        {"name":"answer","kind":12,"location":{"uri":$first,"range":$range}},
+        {"name":"AnswerClass","kind":5,"containerName":"lib","location":{"uri":$second,"range":$range}},
+        {"name":"answer2","location":{"uri":$second}},
+        {"name":"answers","kind":12,"location":{"uri":$external,"range":$range}}]
+        """
+        assert !s.receive_language(std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":$old,\"result\":$results}")?)
+        assert s.work.symbols.live.items.is_empty()
+        assert s.receive_language(std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$results}")?)
+        assert s.choices.len() == 2 && s.choices[0].title == "answer"
+        assert s.choices[0].pos.column == 17 && s.choices[1].container.contains("lib") && s.choices[1].detail == "class"
+        s.on_text("Class")
+        assert s.choices.is_empty()
+        s.now_ns += 200000000
+        s.workspace_symbol_step()
+        assert s.ls.lookup.id != 0
+        s.cancel()
+        s.workspace_symbol_step()
+        assert s.ls.lookup.id == 0
+    }
+}

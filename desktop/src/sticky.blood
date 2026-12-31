@@ -1,0 +1,183 @@
+namespace bloodedit
+
+// Find successively shallower enclosing lines. The bounded scan works for
+// indentation-based languages and brace-delimited code alike. Do not query
+// the language server or walk an entire file during a scroll.
+fn sticky_lines(tab: Tab, top: u64, max_rows: u64, count: u64 = 5, indentation: bool = false) -> Vec<u64> {
+    sticky_buffer(tab.model.buffer, tab.model.tab_size, top, max_rows, count, indentation, tab, true)
+}
+
+fn sticky_buffer(b: editor.Buffer, size: u64, top: u64, max_rows: u64, count: u64, indentation: bool, tab: Tab, source: bool) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let cap = std.num.min(max_rows / 4, count)
+    if top < 2 || cap == 0 || top > b.lines() || source && tab.readonly { return move list }
+    let indent: u64 = 0
+    for i in top..=std.num.min(top + 6, b.lines()) {
+        if b.end(i) - b.start(i) > 16384 { return move list }
+        let text = b.line(i)
+        let n = editor.indentation(text)
+        if n == text.len() { continue }
+        indent = editor.display_width(text[0..n], size)
+        break
+    }
+    let at = top
+    let remain: u64 = 98304
+    while at > 1 && top - at < 1024 && indent > 0 && list.len() < cap {
+        at -= 1
+        let n = b.end(at) - b.start(at)
+        if n > 16384 || n > remain { break }
+        remain -= n
+        if n == 0 { continue }
+        let text = b.line(at)
+        let a = editor.indentation(text)
+        if a == n { continue }
+        let width = editor.display_width(text[0..a], size)
+        if width >= indent { continue }
+        let clean = text.trim()
+        if clean.starts_with("//") || clean.starts_with("#") || clean.starts_with("/*") { continue }
+        if (!source || !tab.is_folded(at)) && (indentation || clean.ends_with("{") || clean.ends_with(":") || clean.ends_with("[") ||
+            clean.ends_with("(") || clean.ends_with("=>") || symbol(text, false).is_some()) {
+            // The body of a multiline declaration belongs to its opening
+            // line. Reuse syntax-aware bracket pairs, skipping strings.
+            if !indentation && clean.starts_with(")") && source {
+                let close = b.start(at) + a
+                for pair in tab.pairs {
+                    if pair.close == close {
+                        let head = b.line_at(pair.open)
+                        if head < at && at - head <= 128 && b.end(head) - b.start(head) <= 4096 { at = head }
+                        break
+                    }
+                }
+            }
+            list.push(at)
+        }
+        indent = width
+    }
+    let result: Vec<u64> = []
+    for i in 0..list.len() { result.push(list[list.len() - 1 - i]) }
+    move result
+}
+
+fn Options.sticky_mode(o: Options) -> str {
+    if o.sticky_model == 2 { "indentationModel" } else if o.sticky_model == 1 { "foldingProviderModel" } else { "outlineModel" }
+}
+
+fn Options.headers(o: Options, tab: Tab, top: u64, rows: u64) -> Vec<u64> {
+    let count = std.num.clamp(o.sticky_count, 1u64, 20u64)
+    let limit = std.num.min(rows / 4, count)
+    if o.sticky_model == 0 && limit > 0 {
+        let trail = tab.symbol_trail(top, 20)
+        let names: Vec<u64> = []
+        for symbol in trail {
+            let line = symbol.pos.line
+            if line < top && !names.contains(line) { names.push(line) }
+            if names.len() == limit { break }
+        }
+        if !names.is_empty() { return move names }
+    }
+    sticky_lines(tab, top, rows, count, o.sticky_model == 2)
+}
+
+fn draw_sticky(s: Workbench, tab: Tab, l: Layout, view: ViewState, focused: bool, mut p: Surface) {
+    let cfg = s.document_options(tab)
+    if !cfg.editor.sticky || view.top < 2 { return }
+    let headers = cfg.editor.headers(tab, view.top, l.rows)
+    if headers.is_empty() { return }
+    let t = p.t
+    let width = l.content.w + l.gutter
+    let left = l.area.x + 1.0
+    let x = l.content.x
+    let top = l.content.y
+    let bottom = top + l.line_h * headers.len().to_f32()
+    p.next()
+    for i in 0..4u64 {
+        p.box(rect(left, bottom + i.to_f32(), width, 1.0), 0x000000, 0.0, 0, (4 - i).to_f32() * 0.038)
+    }
+    let lexer = syntax.start(language(tab.language_file()))
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let colors = ColorState.new(tab.language_file())
+    for i in 0..headers.len() {
+        let line = headers[i]
+        let y = top + i.to_f32() * l.line_h
+        let at = rect(left, y, width, l.line_h)
+        let action = if focused { Action.Sticky(line) } else { Action.OtherSticky(line) }
+        p.box(at, if p.hover == action { t.hover } else { t.editor })
+        p.target(at, action)
+        if cfg.numbers {
+            let label = line_label(line, tab.model.buffer.line_at(view.sel.caret), cfg.editor.line_style)
+            p.text(rect(left + 2.0, y, l.gutter - 28.0, l.line_h), label, t.line_number, l.font, CODE, .Right)
+        }
+        let text = tab.model.buffer.line(line)
+        spans.clear()
+        syntax.lex_line(mut lexer, text, mut spans)
+        color_runs(text, spans, t, mut colors, mut runs)
+        let col = if cfg.editor.sticky_scroll { view.left } else { 0u64 }
+        let row = ViewRow { line, sub: 0, band: editor.Band { left: col, right: col + l.columns, final_row: true } }
+        paint_line(mut p, l, tab, text, runs, row, y, l.font, cfg.whitespace)
+        if focused && (s.hover == action || s.hover == .Fold(line)) {
+            p.button(rect(x - 20.0, y, 17.0, l.line_h), "chevron-down", .Fold(line), 14.0)
+        }
+    }
+    p.box(rect(left, bottom - 1.0, width, 1.0), t.border)
+}
+
+fn Workbench.jump_sticky(mut s: Workbench, line: u64) {
+    if !s.has_file() { return }
+    let i = s.active
+    if line == 0 || line > s.tabs[i].model.buffer.lines() { return }
+    s.remember()
+    s.cancel()
+    s.focus_tree = false
+    s.tabs[i].model.goto(editor.Position { line })
+    s.tabs[i].top = line
+    s.tabs[i].sub = 0
+    s.reveal()
+}
+
+test "sticky scroll follows the enclosing function and loop without covering a revealed caret" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].name = "sticky.ts"
+        s.on_text("function f() {\n    for (;;) {\n        a()\n        b()\n        c()\n        d()\n    }\n}\n")
+        s.tabs[0].top = 4
+        let l = s.dimensions()
+        let rows = sticky_lines(s.tabs[0], 4, l.rows)
+        assert rows.len() == 2 && rows[0] == 1 && rows[1] == 2
+        let named = render(s, l)
+        assert named.hit(l.content.x + 2.0, l.content.y + 3.0) == .Sticky(1)
+        assert named.hit(l.content.x + 2.0, l.content.y + l.line_h + 3.0) == .Edit
+        s.editor_options.sticky_model = 2
+        let scene = render(s, l)
+        assert scene.hit(l.content.x + 2.0, l.content.y + 3.0) == .Sticky(1)
+        assert scene.hit(l.content.x + 2.0, l.content.y + l.line_h + 3.0) == .Sticky(2)
+        s.command(.Sticky(2))
+        assert s.tabs[0].model.position().line == 2 && s.tabs[0].top == 1
+        s.editor_options.sticky = false
+        s.tabs[0].top = 4
+        let next = render(s, l)
+        assert next.hit(l.content.x + 2.0, l.content.y + 3.0) == .Edit
+    }
+}
+
+test "outline sticky headers resolve multiline declarations and honor the configured maximum" {
+    let source = "export class TextModel {\n    constructor(\n        name: string,\n        associated: number\n    ) {\n        super();\n        this.name = name;\n    }\n}\n"
+    let tab = Tab { name: "test.ts", path: "test.ts", model: editor.Model.new(source) }
+    tab.diagnose()
+    let o = Options {}
+    let all = o.headers(tab, 6, 32)
+    assert all.len() == 2 && all[0] == 1 && all[1] == 2
+    let trail = tab.symbol_trail(7)
+    assert trail.len() == 2 && trail[1].title == "constructor"
+    o.read(std.json.Value.parse("""
+        {"editor.stickyScroll.maxLineCount":1,"editor.stickyScroll.scrollWithEditor":false}
+        """)?)
+    let one = o.headers(tab, 6, 32)
+    assert one.len() == 1 && one[0] == 1 && !o.sticky_scroll
+    o.read(std.json.Value.parse("""
+        {"editor.stickyScroll.defaultModel":"indentationModel","editor.stickyScroll.maxLineCount":32}
+        """)?)
+    assert o.sticky_count == 20 && o.sticky_mode() == "indentationModel"
+    assert o.headers(tab, 6, 32)[1] == 5
+}

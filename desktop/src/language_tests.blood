@@ -1,0 +1,193 @@
+namespace bloodedit
+
+fn drive_client(mut s: Workbench, mut server: Option<std.sys.PipeChild>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    for _ in 0..180u64 {
+        let _ = s.pump_language(mut server, 80000000)
+        if !s.ls.running || (s.ls.ready && s.ls.current == .None && s.ls.pending == .None && !s.saving()) { return }
+    }
+}
+
+test "Blood SDK language server handles real initialization and document symbols" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-lsp")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "example.blood")
+        std.sys.Fs.write(file, std.bytes.of_str("namespace example\n\npub fn answer() -> u64 { 42 }\n"))?
+        std.sys.Fs.write(join(root, "package.blood"), std.bytes.of_str("Package { name: \"example\", src: \".\" }\n"))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.PipeChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready && s.can_request(.Symbols)
+        s.command(.Symbols)
+        drive_client(mut s, mut server)
+        assert s.mode == .Symbols && !s.symbols.is_empty()
+        let found = false
+        for sym in s.symbols { if sym.title == "answer" { found = true } }
+        assert found && s.ls.documents.len() == 1
+        s.cancel()
+        s.command(.LanguageStop)
+        drive_client(mut s, mut server)
+        assert !s.ls.running
+    }
+}
+
+test "live TypeScript server supports hover, definition, member completion, rename preview and dirty buffers" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(cli) = std.sys.Env.var("BLOODEDIT_TEST_TS") else { std.r#test.skip("Set BLOODEDIT_TEST_TS to typescript-language-server/lib/cli.mjs"); return }
+        let node = std.sys.Env.var("BLOODEDIT_TEST_NODE") ?? "node"
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-typescript")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "notes #1.ts")
+        let config = "{\"typescript\":{\"command\":${std.json.encode(node)},\"args\":[${std.json.encode(cli)},\"--stdio\"]}}"
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        let text = "const title = '🌍';\nconst result = title.toUpperCase();\n"
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.PipeChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready && s.can_request(.Suggest)
+        for _ in 0..80u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            if !s.ls.semantic.jobs.is_empty() && s.ls.semantic.jobs[0].finished { break }
+        }
+        assert s.ls.semantic.jobs.len() == 1 && s.ls.semantic.jobs[0].spans.len() >= 4
+        let mark = s.ls.semantic.jobs[0].spans[0]
+        assert mark.lo == 6 && mark.hi == 11 && s.ls.semantic.names[mark.kind] == "variable"
+        assert s.ls.semantic.has(mark.modifiers, "readonly")
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 18 })
+        s.command(.ShowHover)
+        drive_client(mut s, mut server)
+        assert s.assist.tip.contains("title")
+        s.command(.PeekDefinition)
+        drive_client(mut s, mut server)
+        assert s.mode == .References && s.choices.len() == 1 && s.choices[0].pos.line == 1
+        assert s.peek.heading == "Definitions" && s.tabs[0].model.position().line == 2
+        s.cancel()
+        s.command(.PeekReferences)
+        drive_client(mut s, mut server)
+        assert s.mode == .References && s.choices.len() == 2 && s.selected == 1
+        s.cancel()
+        s.command(.GoDefinition)
+        drive_client(mut s, mut server)
+        assert s.tabs[0].model.position().line == 1
+        s.command(.References)
+        drive_client(mut s, mut server)
+        assert s.mode == .Normal && s.tabs[0].model.position().line == 2
+        s.command(.Back)
+        assert s.tabs[0].model.position().line == 1
+        s.command(.RenameSymbol)
+        s.on_text("headline")
+        s.on_key(.Enter, ui.Mods {})
+        drive_client(mut s, mut server)
+        assert s.mode == .Review && s.review.len() == 1
+        s.command(.ApplyReview)
+        assert s.tabs[0].model.buffer.line(2).contains("headline.toUpperCase")
+        assert std.sys.Fs.read(file)? == std.bytes.of_str(text)
+        s.tabs[0].model.navigate(.Bottom, false)
+        s.on_text("headline.toU")
+        s.command(.Suggest)
+        drive_client(mut s, mut server)
+        let member = false
+        for item in s.assist.items { if item.label == "toUpperCase" && item.icon == "symbol-method" { member = true } }
+        assert member
+        s.tabs[0].model.select_all()
+        s.on_text("const result=1+2;")
+        s.editor_options.format_save = true
+        s.command(.Save)
+        assert s.saving()
+        drive_client(mut s, mut server)
+        assert !s.saving() && !s.tabs[0].model.dirty()
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("const result = 1 + 2;")
+        std.sys.Fs.write(join(root, "items.ts"), std.bytes.of_str("export interface Item { name: string; }"))?
+        s.tabs[0].model.select_all()
+        s.on_text("import type { Item } from './items';\nexport const named = (v: Item) => v.name;\n")
+        s.tabs[0].model.navigate(.Top, false)
+        assert s.can_request(.FileReferences)
+        s.find_file_refs(join(root, "items.ts"))
+        assert s.refs.server && s.ls.pending == .FileReferences
+        drive_client(mut s, mut server)
+        assert !s.refs.active && s.refs.list.matched == 1 && s.refs.list.results.len() == 1
+        assert s.ls.reference_file.is_empty() && s.tabs.len() == 1 && s.ls.documents.len() == 1
+        assert same_path(s.refs.list.results[0].path, file) && s.refs.list.results[0].pos.line == 1
+        assert s.can_request(.QuickFix)
+        s.on_key(.Char { ch: 46 }, ui.Mods { cmd: true })
+        drive_client(mut s, mut server)
+        assert s.mode == .QuickFix && !s.fixes.items.is_empty()
+        let rewrite = for j in 0..s.fixes.items.len() {
+            if s.fixes.items[j].title.contains("namespace import") { break j }
+        } else { s.fixes.items.len() }
+        assert rewrite < s.fixes.items.len() && !s.fixes.items[rewrite].server.is_null()
+        let move_file = for j in 0..s.fixes.items.len() {
+            if s.fixes.items[j].title == "Move to a new file" { break j }
+        } else { s.fixes.items.len() }
+        assert move_file < s.fixes.items.len()
+        s.command(.ChooseFix(move_file))
+        drive_client(mut s, mut server)
+        assert s.mode == .Review && s.review.len() >= 2 && s.review_atomic
+        let fresh = for target in s.review { if target.create { break target.path.clone() } } else { "" }
+        assert !fresh.is_empty() && !std.sys.Fs.exists(fresh)?
+        s.command(.Cancel)
+        assert !std.sys.Fs.exists(fresh)? && s.tabs.len() == 1
+        s.command(.QuickFix)
+        drive_client(mut s, mut server)
+        assert s.mode == .QuickFix && s.fixes.items[rewrite].title.contains("namespace import")
+        s.command(.ChooseFix(rewrite))
+        drive_client(mut s, mut server)
+        assert s.mode == .Review && s.review.len() == 1 && s.review_atomic
+        s.command(.ApplyReview)
+        drive_client(mut s, mut server)
+        assert s.tabs[0].model.buffer.line(1).contains("* as items")
+        assert s.tabs[0].model.buffer.line(2).contains("items.Item")
+        assert s.tabs[0].model.dirty() && !s.review_atomic
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("const result = 1 + 2;")
+        s.tabs[0].model.select_all()
+        s.on_text("interface Tool { run(): void }\nclass Wrench implements Tool { run() {} }\ndeclare const tool: Tool;\ntool.run();\n")
+        s.tabs[0].model.goto(editor.Position { line: 4, column: 2 })
+        assert s.can_request(.GoType) && s.can_request(.GoImplementation)
+        s.command(.GoType)
+        drive_client(mut s, mut server)
+        assert s.tabs[0].model.position().line == 1
+        s.on_key(.F { n: 12 }, ui.Mods { cmd: true })
+        drive_client(mut s, mut server)
+        assert s.tabs[0].model.position().line == 2
+        s.command(.LanguageStop)
+        drive_client(mut s, mut server)
+    }
+}
+
+test "workspace edit preflight prevents a partial rename when one file changed" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-review")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "a.ts")
+        let other = join(root, "b.ts")
+        std.sys.Fs.write(file, std.bytes.of_str("name"))?
+        std.sys.Fs.write(other, std.bytes.of_str("name"))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        let edit = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":4}},\"newText\":\"title\"}]"
+        let changes = std.json.Value.parse("{\"changes\":{${std.json.encode(file_uri(file))}:$edit,${std.json.encode(file_uri(other))}:$edit}}")?
+        s.rename_result(changes)
+        assert s.review.len() == 2 && s.mode == .Review
+        std.sys.Fs.write(other, std.bytes.of_str("renamed"))?
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 1 && s.tabs[0].model.buffer.text() == "name"
+        assert std.sys.Fs.read(other)? == std.bytes.of_str("renamed")
+        std.sys.Fs.write(other, std.bytes.of_str("name"))?
+        s.rename_result(changes)
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 2 && s.tabs[0].model.dirty() && s.tabs[1].model.dirty()
+        assert s.tabs[0].model.buffer.text() == "title" && s.tabs[1].model.buffer.text() == "title"
+        assert std.sys.Fs.read(other)? == std.bytes.of_str("name")
+    }
+}

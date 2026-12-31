@@ -1,0 +1,92 @@
+namespace bloodedit
+
+test "Ctrl+. rewrites a type import, previews the changes and preserves unrelated text" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-fix")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "example.ts")
+        let code = "import type { Foo } from './types';\nlet x: Foo;\n// Foo\nconst name = 'Foo';\n"
+        std.sys.Fs.write(path, std.bytes.of_str(code))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(path)
+        s.on_key(.Char { ch: 46 }, ui.Mods { cmd: true })
+        assert s.mode == .QuickFix && s.fixes.items.len() == 1
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.content.x + 52.0, l.content.y + 59.0) == .ChooseFix(0)
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Review && s.review.len() == 1 && s.review[0].edits.len() == 2
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.buffer.text() == "import type * as types from './types';\nlet x: types.Foo;\n// Foo\nconst name = 'Foo';\n"
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(code)
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == code
+    }
+}
+
+test "native quick fixes validate JSON, reject stale menus and repair an unmatched bracket" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.tabs.push(Tab.fresh("document.json", ""))
+        s.activate(0)
+        s.on_text("{\"ok\":true,}")
+        s.command(.QuickFix)
+        assert s.mode == .QuickFix && s.fixes.items[0].title == "Remove trailing comma"
+        s.command(.ChooseFix(0))
+        assert s.tabs[0].model.buffer.text() == "{\"ok\":true}" && s.tabs[0].issues.is_empty()
+        s.command(.Undo)
+        s.command(.QuickFix)
+        let _ = s.tabs[0].model.insert(" ")
+        s.command(.ChooseFix(0))
+        assert s.message.contains("changed") && s.tabs[0].model.buffer.text().contains(",}")
+        s.tabs.push(Tab.fresh("document.ts", ""))
+        s.activate(1)
+        s.on_text("result(value")
+        s.command(.QuickFix)
+        assert s.mode == .QuickFix
+        s.command(.ChooseFix(0))
+        assert s.tabs[1].model.buffer.text() == "result(value)" && s.tabs[1].issues.is_empty()
+    }
+}
+
+test "server workspace edits require selection, confirmation and unchanged in-workspace targets" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-fix-review")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "old.ts")
+        let dest = join(root, "New.ts")
+        std.sys.Fs.write(path, b"example")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(path)
+        let zero = "{\"line\":0,\"character\":0}"
+        let edits = "{\"changes\":{${std.json.encode(file_uri(dest))}:[{\"range\":{\"start\":$zero,\"end\":$zero},\"newText\":\"new text\"}]}}"
+        let value = std.json.Value.parse(edits)?
+        let rpc = std.json.Value.parse("{\"method\":\"workspace/applyEdit\",\"id\":1,\"params\":{\"edit\":$edits}}")?
+        assert !s.receive_language(rpc)
+        assert s.ls.transport.out[0].contains("\"applied\":false") && s.review.is_empty()
+        assert s.begin_fix_review("Extract to file", value) && s.mode == .Review && s.review[0].create
+        s.command(.Cancel)
+        assert !std.sys.Fs.exists(dest)? && s.tabs.len() == 1
+        assert s.begin_fix_review("Extract to file", value)
+        std.sys.Fs.write(dest, b"race")?
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 1 && std.sys.Fs.read(dest)? == b"race"
+        std.sys.Fs.remove(dest)?
+        assert s.begin_fix_review("Extract to file", value)
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 2
+        assert s.tabs[1].model.buffer.text() == "new text" && s.tabs[1].model.dirty() && !(std.sys.Fs.exists(dest)?)
+        assert !s.supported_refactor(std.json.Value.parse("{\"command\":{\"command\":\"unrecognized\"}}")?)
+    }
+}
+
+test "TypeScript refactor offsets may consume an LF but never half a surrogate pair" {
+    let m = editor.Model.new("🌍x\none")
+    assert refactor_offset(m, editor.Position { column: 2 }, true) == .None
+    assert refactor_offset(m, editor.Position { column: 5 }, false) == .None
+    assert refactor_offset(m, editor.Position { column: 5 }, true) == .Some(6)
+    assert refactor_offset(m, editor.Position { column: 6 }, true) == .None
+    assert refactor_offset(m, editor.Position { line: 2, column: 5 }, true) == .None
+}

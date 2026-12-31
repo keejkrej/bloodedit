@@ -1,0 +1,135 @@
+namespace bloodedit
+
+struct Watched { text: str, value: str = "" }
+
+fn Workbench.launch_settings(s: Workbench, path: str) -> bool {
+    let root = parent(parent(path))
+    !root.is_empty() && s.tree.is_root(root) && same_path(path, join(root, ".vscode/launch.json"))
+}
+
+fn Workbench.open_launch(mut s: Workbench) needs { std.sys.Fs } {
+    let root = s.resource_root()
+    if root.is_empty() { s.notice("Open a folder to create a launch configuration."); return }
+    let dir = join(root, ".vscode")
+    let file = join(dir, "launch.json")
+    if (try std.sys.Fs.lstat(dir)).is_ok() && !workspace_dir(dir, root) {
+        s.notice("Cannot use .vscode as a regular directory.")
+        return
+    }
+    if (try std.sys.Fs.lstat(file)).is_ok() && file_stamp(file).is_none() {
+        s.notice("Cannot open a linked launch configuration.")
+        return
+    }
+    let kind = if s.has_file() { language_id(s.tabs[s.active].language_file()) } else { "" }
+    let adapter = if kind == "python" { "debugpy" }
+        else if kind == "" || kind == "typescript" || kind == "javascript" { "node" } else { kind.clone() }
+    s.cancel()
+    if !s.open_file(file, false, true) { return }
+    let i = s.active
+    s.tabs[i].lang = "jsonc"
+    if s.tabs[i].existed || s.tabs[i].model.buffer.len() != 0 { return }
+    let body = "{\n    \"version\": \"0.2.0\",\n    \"configurations\": [\n        {\n"
+    body.push("            \"name\": \"Launch Current File\",\n            \"type\": ${std.json.encode(adapter)},\n")
+    body.push("            \"request\": \"launch\",\n            \"program\": \"\x24{file}\",\n")
+    body.push("            \"cwd\": \"\x24{workspaceFolder}\",\n            \"args\": []\n        }\n    ]\n}\n")
+    let _ = s.tabs[i].model.insert(body)
+    s.tabs[i].model.goto(editor.Position { line: 8, column: 25 })
+    s.changed()
+}
+
+fn DebugSession.add_source(mut d: DebugSession, body: std.json.Value) {
+    let path = string_field(field(body, "source"), "path")
+    if path.is_empty() || d.sources.len() >= 5000 || !std.path.is_abs_in(std.path.host_flavor(), path) { return }
+    if !d.sources.contains(path) { d.sources.push(move path) }
+}
+
+fn DebugSession.node(d: DebugSession) -> bool { d.plan is .Some(plan) && plan.inspector }
+
+fn DebugSession.exception_controls(d: DebugSession) -> bool {
+    d.plan is .Some(plan) && (plan.inspector || plan.kind == "debugpy")
+}
+
+fn DebugSession.set_exceptions(mut d: DebugSession) {
+    if !d.initialized || !d.active { return }
+    let filters: Vec<str> = []
+    if d.exception_controls() {
+        if d.caught { filters.push(if d.node() { "all" } else { "raised" }) }
+        if d.uncaught { filters.push("uncaught") }
+    }
+    d.request("setExceptionBreakpoints", "{\"filters\":${std.json.encode(filters)}}")
+}
+
+fn Workbench.toggle_breakpoint(mut s: Workbench, index: u64) {
+    if index >= s.breaks.len() { return }
+    s.breaks[index].disabled = !s.breaks[index].disabled
+    s.breaks[index].verified = false
+    let path = s.breaks[index].path.clone()
+    s.send_breaks(path)
+    s.profile_dirty = true
+}
+
+fn DebugSession.refresh_watches(mut d: DebugSession) {
+    if !d.paused || d.frame >= d.frames.len() { return }
+    let frame = d.frames[d.frame].id
+    for i in 0..d.watches.len() {
+        let expr = d.watches[i].text.clone()
+        let args = "{\"expression\":${std.json.encode(expr)},\"context\":\"watch\",\"frameId\":$frame}"
+        d.request("evaluate", args, expr, i + 1)
+    }
+}
+
+// Expressions are explicit and local to the current session. Never import
+// executable expressions from workspace files, saved profiles or extensions.
+fn Workbench.watch_input(mut s: Workbench, index: u64) {
+    if !s.debug.active { s.notice("Start debugging before adding a watch expression."); return }
+    let text = if index < s.debug.watches.len() { s.debug.watches[index].text.clone() }
+        else if s.has_file() { limited(single_line(s.tabs[s.active].model.selected()), 2048) } else { "" }
+    s.debug.watch_at = index
+    s.pick(.WatchExpression, text)
+}
+
+fn Workbench.apply_watch(mut s: Workbench) {
+    let index = s.debug.watch_at
+    let expr = s.prompt.buffer.text().trim().clone()
+    s.cancel()
+    if !s.debug.active || expr.is_empty() { return }
+    if expr.len() > 4096 { s.notice("Watch expressions can have up to 4096 bytes."); return }
+    let item = Watched { text: move expr }
+    if index < s.debug.watches.len() { s.debug.watches[index] = move item }
+    else if s.debug.watches.len() < 64 { s.debug.watches.push(move item) }
+    else { s.notice("Remove a watch expression before adding another."); return }
+    s.debug.hide_watch = false
+    s.debug.refresh_watches()
+}
+
+fn Workbench.debug_action(mut s: Workbench, a: Action) needs { std.sys.Fs } {
+    match a {
+        .DebugRestart => if s.debug.active && !s.debug.finishing {
+            s.debug.restart = true
+            s.debug.control(.DebugStop)
+        }
+        .OpenLaunch => s.open_launch()
+        .WatchAdd => { let n = s.debug.watches.len(); s.watch_input(n) }
+        .WatchEdit(i) => s.watch_input(i)
+        .WatchRemove(i) => { let _ = s.debug.watches.try_remove(i); s.debug.refresh_watches() }
+        .WatchClear => { s.debug.watches.clear(); s.debug.watch_top = 0 }
+        .WatchRefresh => s.debug.refresh_watches()
+        .DebugScript(i) => if i < s.debug.sources.len() {
+            let path = s.debug.sources[i].clone()
+            let _ = s.open_file(path, true)
+        }
+        .ToggleBreak(i) => s.toggle_breakpoint(i)
+        .DebugException(caught) => {
+            if caught { s.debug.caught = !s.debug.caught } else { s.debug.uncaught = !s.debug.uncaught }
+            s.debug.set_exceptions()
+        }
+        .DebugFilter | .DebugFind => {
+            s.panel_open(.DebugConsole, false)
+            let find = a == .DebugFind
+            let text = if find { s.debug.log_view.needle.clone() } else { s.debug.log_view.filter.clone() }
+            s.pick(if find { .DebugFind } else { .DebugFilter }, text)
+        }
+        .DebugFindPrevious | .DebugFindNext => s.debug.seek_console(a == .DebugFindPrevious, s.panel_h)
+        _ => {}
+    }
+}

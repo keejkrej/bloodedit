@@ -1,0 +1,178 @@
+namespace bloodedit
+
+@derive(Copy, Eq, Show)
+enum FoldTask {
+    All, Expand, Here, Open, Toggle, Recursive(bool), ToggleRecursive, Level(u64), Other(bool),
+    Comments, Imports, Regions(bool), Manual, Remove, Previous, Next, Parent
+}
+
+fn contains_fold(parent: editor.Fold, child: editor.Fold) -> bool {
+    parent.first <= child.first && child.last <= parent.last
+}
+
+fn covers(f: editor.Fold, line: u64) -> bool { f.first <= line && line <= f.last }
+
+fn Tab.nearest_fold(tab: Tab, line: u64, collapsed: Option<bool> = .None) -> Option<editor.Fold> {
+    let n = editor.first_fold(tab.folding.ranges, line + 1)
+    while n > 0 {
+        n -= 1
+        let f = tab.folding.ranges[n]
+        if f.last < line { continue }
+        if collapsed is .Some(want) && tab.is_folded(f.first) != want { continue }
+        return .Some(f)
+    }
+    .None
+}
+
+fn fold_point(m: editor.Model, at: u64) -> u64 {
+    let line = m.buffer.line_at(at)
+    for f in m.folds {
+        if line <= f.first { break }
+        if line <= f.last { return m.buffer.end(f.first) }
+    }
+    at
+}
+
+fn Tab.show_folded_cursors(mut tab: Tab) {
+    // When folding over the caret Monaco moves it to the last column of
+    // the visible header. Retain the direction of selections crossing it.
+    let old = tab.model.selections.clone()
+    let positions: Vec<editor.Selection> = []
+    for sel in old {
+        let next = editor.Selection { anchor: fold_point(tab.model, sel.anchor), caret: fold_point(tab.model, sel.caret) }
+        if !positions.contains(next) { positions.push(next) }
+    }
+    if !positions.is_empty() && positions != old { tab.model.selections = move positions }
+    tab.top = tab.visible_line(tab.top, false)
+}
+
+fn Tab.fold_selection(mut tab: Tab, remove: bool) {
+    let manual: Vec<editor.Fold> = []
+    let positions: Vec<editor.Selection> = []
+    for sel in tab.model.selections {
+        let start = tab.model.buffer.position(sel.lo())
+        let end = tab.model.buffer.position(sel.hi())
+        let last = if end.column == 1 && end.line > start.line { end.line - 1 } else { end.line }
+        if !remove && start.line >= last { continue }
+        manual.push(editor.Fold { first: start.line, last, kind: .Manual })
+        positions.push(editor.Selection.at(tab.model.buffer.start(start.line)))
+    }
+    if manual.is_empty() { return }
+    let keep: Vec<editor.Fold> = []
+    for old in tab.model.manual_folds {
+        let clear = for fold in manual {
+            if old.first <= fold.last && old.last >= fold.first &&
+                (remove || fold.first == old.first || (!contains_fold(fold, old) && !contains_fold(old, fold))) { break true }
+        } else { false }
+        if !clear { keep.push(old) }
+    }
+    if !remove {
+        for f in manual { keep.push(f) }
+        keep.sort_by(editor.fold_order)
+        editor.fold_levels(mut keep)
+        tab.model.selections = move positions
+    }
+    tab.model.manual_folds = move keep
+    let folded: Vec<editor.Fold> = []
+    for f in tab.model.folds {
+        let conflict = for r in manual {
+            if remove {
+                if f.kind == .Manual && r.first <= f.last && r.last >= f.first { break true }
+            } else if f.first == r.first { break true }
+        } else { false }
+        if !conflict { folded.push(f) }
+    }
+    if !remove { for f in manual { folded.push(f) } }
+    folded.sort_by(editor.fold_order)
+    tab.model.folds = move folded
+    tab.combine_folding()
+    tab.show_folded_cursors()
+}
+
+fn Tab.navigate_fold(mut tab: Tab, task: FoldTask) {
+    let line = tab.model.position().line
+    let target: Option<u64> = .None
+    let current = tab.nearest_fold(line)
+    let neighbor: Option<u64> = .None
+    for f in tab.folding.ranges {
+        if task == .Parent {
+            if f.first < line && f.last >= line { target = .Some(f.first) }
+        } else if task == .Previous && f.first < line {
+            target = .Some(f.first)
+            if current is .Some(c) && c.first == line && c.level == f.level { neighbor = .Some(f.first) }
+        } else if task == .Next && f.first > line {
+            if target.is_none() { target = .Some(f.first) }
+            if current is .Some(c) && c.first == line && c.level == f.level { neighbor = .Some(f.first); break }
+        }
+    }
+    if neighbor.is_some() { target = neighbor }
+    if target is .Some(n) { tab.model.goto(editor.Position { line: n }) }
+}
+
+fn Tab.change_folds(mut tab: Tab, task: FoldTask, at: u64) {
+    if task == .Manual || task == .Remove { tab.fold_selection(task == .Remove); return }
+    if task == .Parent || task == .Next || task == .Previous { tab.navigate_fold(task); return }
+    if task == .Expand { tab.model.folds.clear(); return }
+    let only: Option<bool> = if task == .Here { .Some(false) } else if task == .Open { .Some(true) } else { .None }
+    let selected: Vec<u64> = []
+    if at > 0 { selected.push(at) }
+    else { for sel in tab.model.selections { selected.push(tab.model.buffer.line_at(sel.lo())) } }
+    let roots: Vec<editor.Fold> = []
+    for line in selected {
+        if tab.nearest_fold(line, only) is .Some(f) && (at == 0 || f.first == line) { roots.push(f) }
+    }
+    let close_imports = for f in tab.folding.ranges {
+        if f.kind == .Imports && !tab.is_folded(f.first) { break true }
+    } else { false }
+    let closed: Vec<editor.Fold> = []
+    for f in tab.folding.ranges {
+        let old = tab.is_folded(f.first)
+        let next = old
+        match task {
+            .All => next = true
+            .Level(level) => {
+                let blocked = for line in selected { if covers(f, line) { break true } } else { false }
+                if !blocked && f.level == level { next = true }
+            }
+            .Imports => if f.kind == .Imports { next = close_imports }
+            .Comments => if f.kind == .Comment { next = true }
+            .Regions(close) => if f.kind == .Region { next = close }
+            .Other(close) => {
+                let blocked = for r in roots { if contains_fold(f, r) || contains_fold(r, f) { break true } } else { false }
+                if !blocked { next = close }
+            }
+            .Here | .Open | .Toggle => {
+                for r in roots {
+                    if r.first == f.first {
+                        next = if task == .Toggle { !old } else { task == .Here }
+                        break
+                    }
+                }
+            }
+            .Recursive(close) => { for r in roots { if contains_fold(r, f) { next = close; break } } }
+            .ToggleRecursive => {
+                for r in roots {
+                    if contains_fold(r, f) { next = !tab.is_folded(r.first); break }
+                }
+            }
+            _ => {}
+        }
+        if next { closed.push(f) }
+    }
+    tab.model.folds = move closed
+    tab.show_folded_cursors()
+}
+
+fn Workbench.fold_command(mut s: Workbench, task: FoldTask, at: u64 = 0) {
+    if !s.has_file() { return }
+    let i = s.active
+    let _ = s.ensure_folding(i, true)
+    if !s.tabs[i].folding.complete { return }
+    s.tabs[i].change_folds(task, at)
+    if at == 0 { s.reveal() }
+    let _ = s.refresh_rows()
+}
+
+fn Workbench.fold(mut s: Workbench, line: u64, expand: bool) {
+    s.fold_command(if expand { .Open } else { .Toggle }, line)
+}

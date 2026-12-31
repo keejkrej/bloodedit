@@ -1,0 +1,316 @@
+namespace bloodedit
+
+struct Program {
+    title: str
+    exe: str
+    args: Vec<str> = []
+    dir: str = ""
+}
+
+struct Console {
+    term: vt.Terminal
+    name: str
+    shell: str = ""
+    live: bool = true
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct Terminals {
+    sessions: Vec<Console> = []
+    current: u64 = 0
+    focus: bool = false
+    pending: Option<Program> = .None
+    directory: str = ""
+    create: bool = false
+    profiles: Vec<Program> = []
+    find: TerminalFind = TerminalFind {}
+    pair: Option<TerminalPair> = .None
+    split_from: Option<u64> = .None
+    kill: Option<u64> = .None
+    tick: bool = false
+    anchor: Option<vt.AbsPoint> = .None
+    error: str = ""
+}
+
+fn Terminals.active(h: Terminals) -> bool { h.current < h.sessions.len() }
+
+fn Terminals.running(h: Terminals) -> bool {
+    for session in h.sessions { if session.live { return true } }
+    false
+}
+
+fn Workbench.in_terminal(s: Workbench) -> bool {
+    s.mode == .Normal && s.panel_visible && !s.zen && s.panel == .Terminal && s.console.focus && s.console.active()
+}
+
+fn Workbench.panel_open(mut s: Workbench, panel: Panel, toggle: bool) {
+    if problem_focus(s.mode) { s.cancel() }
+    let was = s.panel_visible && s.panel == panel
+    s.panel_visible = !toggle || !was
+    s.panel = panel
+    if s.panel_visible && s.panel == .Problems { s.mode = .ProblemList; s.focus_tree = false; s.select_active_problem() }
+    s.console.focus = s.panel_visible && panel == .Terminal
+    if s.console.focus {
+        s.focus_tree = false
+        if !s.console.active() { s.console.create = true }
+    }
+    s.reveal()
+}
+
+fn default_shell(dir: str) -> Program needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let ps = join(root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+        if std.sys.Fs.exists(ps) ?? false {
+            return Program { title: "powershell", exe: move ps, dir: dir.clone(), args: ["-NoLogo", "-NoProfile"] }
+        }
+        return Program { title: "cmd", exe: join(root, "System32\\cmd.exe"), dir: dir.clone(), args: ["/D"] }
+    }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    if !shell.starts_with("/") { shell = "/bin/sh" }
+    Program { title: base(shell), exe: move shell, args: ["-i"], dir: dir.clone() }
+}
+
+const TERM_HEIGHT: f32 = 18.0
+const TERM_WIDTH: f32 = 7.697266
+
+fn terminal_size(panel: ui.Rect) -> (u64, u64) {
+    let rows = std.f32.max(2.0, (panel.h - 44.0) / TERM_HEIGHT).to_u64()
+    let cols = std.f32.max(10.0, (panel.w - 34.0) / TERM_WIDTH).to_u64()
+    (std.num.min(rows, 500u64), std.num.min(cols, 1000u64))
+}
+
+fn finish_pty(move slot: Option<pty.Pty>) needs { pty.PtySys, std.os.Libc } {
+    if move slot is .Some(child) { let _ = pty.Pty.kill_and_close(move child) }
+}
+
+fn close_terminals(move handles: Vec<Option<pty.Pty>>) needs { pty.PtySys, std.os.Libc } {
+    Vec.drain_with(move handles) { move slot => finish_pty(move slot) }
+}
+
+fn Console.consume(mut c: Console, bytes: [u8]) {
+    c.term.feed(bytes)
+    let events: Vec<vt.Event> = []
+    c.term.drain_events(mut events)
+    for event in events {
+        // Only protocol replies go back to the child. In particular OSC 52,
+        // links, titles and working-directory requests do not control the host.
+        if event is .Reply(reply) { c.input.push_bytes(reply.view_of()) }
+    }
+}
+
+fn Console.pump(mut c: Console, mut child: pty.Pty, wait_ms: i64 = 0) -> bool needs { pty.PtySys, std.os.Libc } {
+    let redraw = false
+    if !c.input.is_empty() {
+        let n = child.write_some(c.input.view_of()) ?? 0
+        if n == c.input.len() { c.input.clear() }
+        else if n > 0 {
+            let tail = std.bytes.Bytes.new()
+            tail.push_bytes(c.input.view_of()[n..])
+            c.input = move tail
+        }
+    }
+    let buffer = std.bytes.Bytes.new()
+    for round in 0..8u64 {
+        buffer.clear()
+        let n = child.read_within(mut buffer, std.time.millis(if round == 0 { wait_ms } else { 0i64 })) ?? break
+        if n == 0 { break }
+        c.consume(buffer.view_of())
+        redraw = true
+    }
+    redraw
+}
+
+// The linear PTY handles live in the runner. The workbench owns the VT cells,
+// outbound input and view state. Closing a window always reaps every child.
+fn Workbench.pump_terminals(mut s: Workbench, mut handles: Vec<Option<pty.Pty>>, wait_ms: i64 = 0) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let changed = false
+    let l = s.dimensions()
+    if std.mem.replace(mut s.console.kill, .None) is .Some(i) && i < handles.len() {
+        let slot = handles.remove(i) ?? .None
+        finish_pty(move slot)
+        s.console.remove_session(i)
+        if s.mode == .TerminalFind { s.cancel() }
+        if !s.console.active() && s.panel == .Terminal { s.panel_visible = false; s.reveal() }
+        changed = true
+    }
+    if s.console.create && s.restricted() {
+        s.console.create = false
+        s.console.pending = .None
+        s.console.split_from = .None
+        s.console.directory = ""
+        s.manage_trust()
+        return true
+    }
+    if s.console.create {
+        s.console.create = false
+        let split = std.mem.replace(mut s.console.split_from, .None)
+        let (rows, cols) = terminal_size(l.panel)
+        let dir = std.mem.replace(mut s.console.directory, "")
+        if dir.is_empty() { dir = s.resource_root() }
+        let job = std.mem.replace(mut s.console.pending, .None) ?? default_shell(dir)
+        if !std.path.is_abs_in(std.path.host_flavor(), job.exe) {
+            if job.exe.contains("/") || job.exe.contains("\\") { job.exe = clean(join(job.dir, job.exe)) }
+            else if std.sys.which(job.exe, .BinaryOnly) is .Some(exe) { job.exe = exe.clone() }
+            else if job.exe == "npm" && std.os.target() is .Windows && std.sys.which("node", .BinaryOnly) is .Some(node) {
+                let cli = join(parent(node), "node_modules/npm/bin/npm-cli.js")
+                job.exe = node.clone()
+                let argv: Vec<str> = [move cli]
+                for arg in job.args { argv.push(arg.clone()) }
+                job.args = move argv
+            } else {
+                s.console.error = "Unable to find '${job.exe}' on PATH."
+                s.console.focus = false
+                let reason = s.console.error.clone()
+                s.notice(reason)
+                return true
+            }
+        }
+        let size = pty.WinSize.new(rows.to_u16(), cols.to_u16())
+        let child = pty.Pty.spawn(job.exe, job.args, pty.SpawnOptions { size, cwd: job.dir.clone() }) ?? {
+            s.console.error = "Unable to start ${job.title}. Check the executable and working directory."
+            s.console.focus = false
+            let err = s.console.error.clone()
+            s.notice(err)
+            return true
+        }
+        let c = Console { name: job.title.clone(), shell: job.exe.clone(), term: vt.Terminal.new(rows, cols) }
+        s.console.error = ""
+        s.console.focus = true
+        let i = s.console.sessions.len()
+        s.console.current = i
+        handles.push_linear(.Some(move child))
+        s.console.sessions.push(move c)
+        if split is .Some(left) && left < i { s.console.pair = .Some(TerminalPair { left, right: i }) }
+        changed = true
+    }
+    for i in 0..s.console.sessions.len() {
+        if !s.console.sessions[i].live { continue }
+        let .Some(child) = std.mem.replace(mut handles[i], .None) else { continue }
+        let (rows, cols) = terminal_size(s.console.pane(l.panel, i))
+        if s.panel_visible && s.panel == .Terminal && !s.zen &&
+            (s.console.sessions[i].term.rows() != rows || s.console.sessions[i].term.cols() != cols) {
+            child.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) ?? ()
+            s.console.sessions[i].term.resize(rows, cols)
+            changed = true
+        }
+        if s.console.sessions[i].pump(mut child, wait_ms) { changed = true }
+        if child.is_eof() {
+            let status = pty.Pty.close(move child)
+            s.console.sessions[i].live = false
+            let line = if status.code() is .Some(n) { "Process exited with code $n." } else { "Process exited." }
+            s.console.sessions[i].term.feed_str("\r\n\x1b[90m$line\x1b[0m")
+            if i == s.console.current { s.console.focus = false }
+            changed = true
+        } else { finish_pty(std.mem.replace(mut handles[i], .Some(move child))) }
+    }
+    if changed && s.mode == .TerminalFind { s.search_terminal() }
+    changed
+}
+
+fn term_key(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Char { ch } => .Some(.Char(ch))
+        .Enter => .Some(.Enter), .Backspace => .Some(.Backspace), .Tab => .Some(.Tab)
+        .Escape => .Some(.Escape), .Space => .Some(.Char(32)), .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete), .Home => .Some(.Home), .End => .Some(.End)
+        .Up => .Some(.Up), .Down => .Some(.Down), .Left => .Some(.Left), .Right => .Some(.Right)
+        .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown), .F { n } => .Some(.F(n))
+        _ => .None
+    }
+}
+
+fn Console.type_text(mut c: Console, value: str, paste: bool) {
+    if !c.live || c.input.len() > SEARCH_BYTES { return }
+    c.term.scroll(.Bottom)
+    c.term.clear_selection()
+    if paste {
+        let bytes = c.term.encode_paste(value)
+        c.input.push_bytes(bytes.view_of())
+    } else { c.input.push_str(value) }
+}
+
+fn Workbench.terminal_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } {
+    let i = s.console.current
+    if key is .Char { ch } && mods.cmd {
+        let letter = std.text.lower(glyph(ch))
+        if letter == "c" && (mods.shift || s.console.sessions[i].term.selection().is_some()) {
+            let text = s.console.sessions[i].term.selected_text()
+            let _ = s.clip_write(text, false)
+            return
+        }
+        if letter == "v" {
+            if s.clip_read() is .Some(text) {
+                if text.contains("\n") || text.contains("\r") || text.contains("\x1b") {
+                    s.notice("Multiline or escape-sequence paste is disabled in the terminal.")
+                } else { s.console.sessions[i].type_text(text, true) }
+            }
+            return
+        }
+    }
+    if mods.shift && (key == .PageUp || key == .PageDown) {
+        s.console.sessions[i].term.scroll(if key == .PageUp { .PageUp } else { .PageDown })
+        return
+    }
+    let .Some(k) = term_key(key) else { return }
+    let event = vt.KeyEvent {
+        key: k, mods: vt.KeyMods { shift: mods.shift, alt: mods.opt, ctrl: mods.cmd || mods.ctrl }
+    }
+    s.console.sessions[i].term.scroll(.Bottom)
+    s.console.sessions[i].term.clear_selection()
+    let bytes = s.console.sessions[i].term.encode_key(event, .Both)
+    s.console.sessions[i].input.push_bytes(bytes.view_of())
+}
+
+fn Workbench.terminal_point(mut s: Workbench, x: f32, y: f32, clicks: u32) {
+    if !s.console.active() { return }
+    let full = s.dimensions().panel
+    if clicks > 0 {
+        let index = s.console.at(full, x)
+        s.console.use_session(index)
+    }
+    let i = s.console.current
+    let panel = s.console.pane(full, i)
+    let term = s.console.sessions[i].term
+    let row = std.num.min(term.rows() - 1, (std.f32.max(0.0, y - panel.y - 39.0) / TERM_HEIGHT).to_u64())
+    let col = std.num.min(term.cols() - 1, (std.f32.max(0.0, x - panel.x - 19.0) / TERM_WIDTH).to_u64())
+    let abs = term.scrollback_len() - term.viewport_offset() + row
+    let point = vt.AbsPoint.new(abs, col)
+    if clicks > 0 {
+        s.console.focus = true
+        s.console.anchor = .Some(point)
+        s.console.sessions[i].term.clear_selection()
+    }
+    if clicks == 1 { return }
+    let anchor = s.console.anchor ?? point
+    s.console.sessions[i].term.set_selection(vt.Selection {
+        anchor, focus: point, kind: if clicks == 2 { .Word } else if clicks >= 3 { .Line } else { .Char }
+    })
+}
+
+// Recorded VT streams use the same cell renderer as a live shell. They have
+// no PTY and cannot emit control replies to a later session.
+fn Workbench.open_transcript(mut s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    if s.console.sessions.len() >= 16 { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_COMPARE) ?? return false
+    s.panel_visible = true
+    s.panel = .Terminal
+    let index = s.console.sessions.len()
+    let name = base(path)
+    let dot = ext(name)
+    if !dot.is_empty() && name.len() > dot.len() + 1 { name = name[0..name.len() - dot.len() - 1].clone() }
+    let panel = s.dimensions().panel
+    let (rows, cols) = terminal_size(panel)
+    let session = Console { name: move name, term: vt.Terminal.new(rows, cols), live: false }
+    session.consume(bytes.view_of())
+    session.input.clear()
+    s.console.sessions.push(move session)
+    s.console.use_session(index)
+    if index == 1 { s.console.pair = .Some(TerminalPair { left: 0, right: 1 }) }
+    for i in 0..s.console.sessions.len() {
+        let (height, width) = terminal_size(s.console.pane(panel, i))
+        if !s.console.sessions[i].live { s.console.sessions[i].term.resize(height, width) }
+    }
+    true
+}

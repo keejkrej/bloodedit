@@ -1,0 +1,79 @@
+namespace bloodedit
+
+test "debugpy launch, line breakpoint, locals, evaluation, stepping and exit" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(python) = std.sys.Env.var("BLOODEDIT_TEST_PYTHON") else { std.r#test.skip("Set BLOODEDIT_TEST_PYTHON to a Python interpreter with debugpy"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-debug")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let entry = join(root, "fixture.py")
+        let config = "{\"python\":{\"command\":${std.json.encode(python)},\"args\":[\"-I\",\"-m\",\"debugpy.adapter\"]}}"
+        std.sys.Fs.write(join(root, "debug-adapters.json"), std.bytes.of_str(config))?
+        std.sys.Fs.write(entry, std.bytes.of_str("value = 40\nvalue += 2\nprint('answer:', value)\n"))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(entry)
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.F { n: 9 }, ui.Mods {})
+        assert s.breaks.len() == 1 && s.breaks[0].line == 2
+        let child = DebugHost {}
+        defer child.close()
+        s.on_key(.F { n: 5 }, ui.Mods {})
+        assert s.mode == .ConfirmDebug && !s.debug.active && !s.debug.start
+        s.on_key(.Enter, ui.Mods {})
+        assert s.debug.start && s.mode == .Normal
+        let found = false
+        for _ in 0..250u64 {
+            let _ = s.pump_debug(mut child, 70000000)
+            if !s.debug.active { break }
+            for v in s.debug.variables { if v.name == "value" && v.value == "40" { found = true } }
+            if found { break }
+        }
+        if !found { for line in s.debug.console { std.sys.Stdio.eprintln(line) } }
+        assert s.debug.active && s.debug.paused && found
+        assert s.debug.frames[0].line == 2 && s.breaks[0].verified
+        s.command(.DebugRepl)
+        s.on_text("value + 1")
+        s.on_key(.Enter, ui.Mods {})
+        for _ in 0..90u64 {
+            let _ = s.pump_debug(mut child, 60000000)
+            if !s.debug.active || s.debug.console.contains("41") { break }
+        }
+        assert s.debug.console.contains("41")
+        s.on_key(.F { n: 10 }, ui.Mods {})
+        for _ in 0..100u64 {
+            let _ = s.pump_debug(mut child, 60000000)
+            if !s.debug.active || (!s.debug.frames.is_empty() && s.debug.frames[0].line == 3) { break }
+        }
+        assert s.debug.paused && s.debug.frames[0].line == 3
+        s.command(.DebugStart)
+        for _ in 0..160u64 {
+            let _ = s.pump_debug(mut child, 60000000)
+            if !s.debug.active { break }
+        }
+        assert !s.debug.active && s.debug.done
+        let text = ""
+        for line in s.debug.console { text.push(line) }
+        assert text.contains("answer: 42")
+    }
+}
+
+test "launch presets only select configured adapters and always confirm first" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-launch")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "test.py")
+        std.sys.Fs.write(file, std.bytes.of_str("print(1)\n"))?
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        let config = "{\"configurations\":[{\"type\":\"debugpy\",\"request\":\"launch\",\"name\":\"With arguments\",\"program\":\"\x24{file}\",\"args\":[\"argument with spaces\"]},{\"type\":\"unknown\",\"request\":\"launch\",\"program\":\"app.exe\"}]}"
+        std.sys.Fs.write(join(root, ".vscode/launch.json"), std.bytes.of_str(config))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        s.command(.DebugStart)
+        assert s.mode == .DebugConfig && s.choices.len() == 2
+        s.accept(1)
+        assert s.mode == .ConfirmDebug && s.debug_plans[1].run.args[0] == "argument with spaces"
+        s.command(.Cancel)
+        assert !s.debug.start && !s.debug.active
+    }
+}

@@ -1,0 +1,52 @@
+// Port of buildReplaceStringWithCasePreserved in src/vs/base/common/search.ts.
+// Copyright (c) Microsoft Corporation. MIT license, docs/licenses/vscode.txt.
+namespace editor
+
+priv fn matching_parts(source: str, replacement: str, separator: str) -> bool {
+    source.contains(separator) && replacement.contains(separator) &&
+        source.split(separator).len() == replacement.split(separator).len()
+}
+
+pub fn preserve_case(source: str, replacement: str) -> str {
+    if source.is_empty() || replacement.is_empty() { return replacement.clone() }
+    let hyphens = matching_parts(source, replacement, "-")
+    let underscores = matching_parts(source, replacement, "_")
+    if hyphens != underscores {
+        let separator = if hyphens { "-" } else { "_" }
+        let a = source.split(separator)
+        let b = replacement.split(separator)
+        let result = ""
+        for i in 0..a.len() {
+            if i != 0 { result.push(separator) }
+            result.push(preserve_case(a[i], b[i]))
+        }
+        return move result
+    }
+    if std.text.upper(source) == source { return std.text.upper(replacement) }
+    if std.text.lower(source) == source { return std.text.lower(replacement) }
+    let initial = source[0..std.text.decode_char(source, 0).len]
+    let end = std.text.decode_char(replacement, 0).len
+    let first = replacement[0..end].clone()
+    if std.text.lower(initial) != initial { first = std.text.upper(first) }
+    else if std.text.upper(initial) != initial { first = std.text.lower(first) }
+    first.push(replacement[end..])
+    move first
+}
+
+test "case-preserving replacement handles uppercase, title case, camelCase and split identifiers" {
+    assert preserve_case("name", "SAMPLE") == "sample"
+    assert preserve_case("NAME", "sample") == "SAMPLE"
+    assert preserve_case("MyVariable", "newName") == "NewName"
+    assert preserve_case("myVariable", "NewName") == "newName"
+    assert preserve_case("MY_Favorite-value", "new_headline") == "NEW_Headline"
+    assert preserve_case("old-NAME", "New-type") == "new-TYPE"
+    assert preserve_case("Été", "élève") == "Élève"
+    let m = Model.new("name Name NAME name")
+    let .Some(q) = Query.compile("name", FindOptions { preserve: true }) else { assert false; return }
+    let range = Selection { caret: 5, anchor: 14 }
+    assert m.replace_all(q, "field", .Some(range)) == 2
+    assert m.buffer.text() == "name Field FIELD name"
+    assert m.undo() && m.buffer.text() == "name Name NAME name"
+    let .Some(regex) = Query.compile("(name)", FindOptions { preserve: true, regexp: true }) else { assert false; return }
+    assert m.replace_all(regex, "\x241-x") == 4 && m.buffer.text() == "name-x Name-x NAME-x name-x"
+}

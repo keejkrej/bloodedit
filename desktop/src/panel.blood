@@ -1,0 +1,129 @@
+namespace bloodedit
+
+fn packed_color(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+fn terminal_color(term: vt.Terminal, color: vt.Color, fallback: u32) -> u32 {
+    match color {
+        .Default => fallback
+        .Rgb { r, g, b } => packed_color(r, g, b)
+        .Indexed(index) => {
+            let rgb = term.palette.get(.Palette(index))
+            packed_color(rgb.r, rgb.g, rgb.b)
+        }
+    }
+}
+
+fn paint_terminal(term: vt.Terminal, r: ui.Rect, focus: bool, mut p: Surface) {
+    let t = p.t
+    let x = r.x + 19.0
+    let y = r.y + 39.0
+    let offset = term.scrollback_len() - term.viewport_offset()
+    let selection = term.selection()
+    let cursor = term.cursor()
+    let (rows, cols) = terminal_size(r)
+    for j in 0..std.num.min(rows, term.rows()) {
+        let cy = y + j.to_f32() * TERM_HEIGHT
+        let col: u64 = 0
+        let limit = std.num.min(cols, term.cols())
+        if selection is .Some(sel) {
+            let (a, b) = sel.ordered()
+            let line = offset + j
+            if a.abs_row <= line && b.abs_row >= line {
+                let left = if line == a.abs_row { std.num.min(a.col, limit) } else { 0u64 }
+                let right = if line == b.abs_row { std.num.min(b.col + 1, limit) } else { limit }
+                if right > left { p.box(rect(x + left.to_f32() * TERM_WIDTH, cy, (right - left).to_f32() * TERM_WIDTH, TERM_HEIGHT), t.selection) }
+            }
+        }
+        while col < limit {
+            let first = col
+            let style = term.style_at(j, first)
+            let ink = terminal_color(term, style.fg(), t.code)
+            let bg = terminal_color(term, style.bg(), t.chrome)
+            if style.has_attr(vt.ATTR_REVERSE) { let swatch = ink; ink = bg; bg = swatch }
+            let run = ""
+            let until: u64 = 0
+            while col < limit && (col == first || term.style_at(j, col) == style) {
+                let cell = term.cell(j, col)
+                col += 1
+                if cell.width() == .WideTail { continue }
+                if cell.tag() == .Grapheme {
+                    run.push(term.grapheme_at(j, col - 1))
+                    until = run.len()
+                } else if cell.tag() == .Codepoint && cell.codepoint() > 32 {
+                    if std.text.Char.check(cell.codepoint()) is .Some(cp) { run.push_char(cp) }
+                    until = run.len()
+                } else { run.push(" ") }
+            }
+            let cx = x + first.to_f32() * TERM_WIDTH
+            let width = (col - first).to_f32() * TERM_WIDTH
+            if bg != t.chrome { p.box(rect(cx, cy, width, TERM_HEIGHT), bg) }
+            if until > 0 && !style.has_attr(vt.ATTR_HIDDEN) {
+                p.owned_text(rect(cx, cy, r.x + r.w - cx - 2.0, TERM_HEIGHT), run[0..until].clone(), ink, 14.0, CODE)
+                if style.underline != .None { p.box(rect(cx, cy + TERM_HEIGHT - 2.0, width, 1.0), ink) }
+                if style.has_attr(vt.ATTR_STRIKE) { p.box(rect(cx, cy + TERM_HEIGHT / 2.0, width, 1.0), ink) }
+            }
+        }
+    }
+    if cursor.visible && term.viewport_offset() == 0 && cursor.row < rows && cursor.col < cols {
+        let at = rect(x + cursor.col.to_f32() * TERM_WIDTH, y + cursor.row.to_f32() * TERM_HEIGHT, TERM_WIDTH, TERM_HEIGHT)
+        if focus { p.box(at, t.active, 0.0, t.active, 0.37) }
+        else { p.box(at, t.chrome, 0.0, t.secondary, 0.0) }
+    }
+}
+
+fn draw_panel(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let r = l.panel
+    if r.w == 0.0 || r.h == 0.0 { return }
+    let right = r.x + r.w
+    let resize = rect(r.x + 2.0, r.y - GAP, r.w - 4.0, GAP + 1.0)
+    if s.hover == .ResizePanel || s.drag == .ResizePanel { p.box(resize, t.focus, 2.0) }
+    p.target(resize, .ResizePanel)
+    p.box(r, t.chrome, 7.0, t.edge)
+    p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, 32.0), t.popup, 6.0)
+    if s.in_refactor() { draw_refactor(s, l, mut p); return }
+    let panels: [Panel; 4] = [.Problems, .Output, .DebugConsole, .Terminal]
+    let names = ["Problems", "Output", "Debug Console", "Terminal"]
+    let icons = ["warning", "output", "debug-console", "terminal"]
+    let issue_count = s.total_problems()
+    let widths = [if issue_count > 0 { 103.0f32 } else { 86.0f32 }, 75.0, 115.0, 78.0]
+    let compact = r.w < 480.0 || (s.panel == .Terminal && r.w < 555.0) || (s.panel == .Problems && r.w < 680.0)
+    let x = r.x + 1.0
+    for i in 0..4u64 {
+        let w = if compact { 32.0f32 } else { widths[i] }
+        let at = rect(x, r.y + 1.0, w, 32.0)
+        let active = panels[i] == s.panel
+        if active || s.hover == .Panel(panels[i]) { p.box(at, if active { t.chrome } else { t.hover }, 6.0) }
+        let ink = if active && problem_focus(s.mode) { t.active } else if active { t.text } else { t.secondary }
+        if compact { p.icon(at, icons[i], ink) }
+        else if i == 0 && issue_count > 0 {
+            let badge = if issue_count > 99 { "99+" } else { "$issue_count" }
+            let w = if issue_count >= 10 { 23.0f32 } else { 16.0f32 }
+            p.text(rect(at.x + 16.0, at.y, 56.0, at.h), names[i], ink)
+            let label = rect(at.x + 72.0, at.y + 8.0, w, 16.0)
+            p.box(label, if t.light { t.accent } else { 0x4d7b99u32 }, 8.0)
+            p.text(label, badge, 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+        } else { p.text(at, names[i], ink, 13.0, ui.FACE_REGULAR, .Center) }
+        p.target(at, .Panel(panels[i]))
+        x += w
+    }
+    p.button(rect(right - 27.0, r.y + 5.0, 22.0, 23.0), "close", .TogglePanel)
+    p.button(rect(right - 54.0, r.y + 5.0, 22.0, 23.0), if r.h > l.h * 0.5 { "screen-normal" } else { "screen-full" }, .MaxPanel)
+    let body = rect(r.x + 1.0, r.y + 33.0, r.w - 2.0, r.h - 34.0)
+    if s.panel == .Terminal {
+        terminal_panel(s, r, x, mut p)
+    } else if s.panel == .DebugConsole {
+        draw_console_controls(s, l, x, mut p)
+        draw_debug_console(s, l, body, mut p)
+    } else if s.panel == .Output {
+        p.button(rect(right - 82.0, r.y + 5.0, 22.0, 23.0), "clear-all", .ClearConsole)
+        let count = std.num.min(s.output.len(), (std.f32.max(1.0, body.h - 10.0) / 19.0).to_u64())
+        for i in 0..count {
+            let end = s.output.len() - std.num.min(s.output_offset, s.output.len() - count)
+            let text = s.output[end - count + i]
+            p.text(rect(r.x + 20.0, body.y + 5.0 + 19.0 * i.to_f32(), r.w - 36.0, 19.0), text, t.text, 13.0, CODE)
+        }
+    } else { draw_problem_tools(s, l, mut p); draw_problems(s, l, body, mut p) }
+}

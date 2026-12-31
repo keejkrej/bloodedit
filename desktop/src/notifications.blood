@@ -1,0 +1,201 @@
+namespace bloodedit
+
+// Notifications are transient. Dismissing an item must not erase the Output log.
+struct Notifications {
+    items: Vec<str> = []
+    unread: bool = false
+    selected: u64 = 0
+    top: u64 = 0
+}
+
+fn notification_rows(height: f32) -> u64 {
+    std.num.clamp((std.f32.max(1.0, height - 145.0) / 66.0).to_u64(), 1u64, 8u64)
+}
+
+fn Workbench.notice(mut s: Workbench, message: str) {
+    if message.is_empty() { return }
+    let text = limited(message, 16384)
+    s.output.push(text.clone())
+    if s.output.len() > 200 { s.output.drop_front(1) }
+    let n = s.notifications.items.len()
+    if n == 0 || s.notifications.items[n - 1] != text {
+        s.notifications.items.push(text.clone())
+        if n == 100 { s.notifications.items.drop_front(1) }
+    }
+    s.notifications.unread = s.mode != .Notifications
+    s.notifications.top = 0
+    s.notifications.selected = 0
+    s.message = move text
+    s.message_time = if s.mode == .Notifications || s.prefs.quiet { 0u64 } else { 8u64 }
+}
+
+fn Notifications.icon(n: Notifications, quiet: bool) -> str {
+    if quiet { return if n.unread { "bell-slash-dot" } else { "bell-slash" } }
+    if n.unread { "bell-dot" } else { "bell" }
+}
+
+fn Workbench.select_notification(mut s: Workbench, index: u64) {
+    let n = s.notifications.items.len()
+    let row = std.num.min(index, n.saturating_sub(1))
+    s.notifications.selected = row
+    let visible = notification_rows(s.height)
+    let top = std.num.min(s.notifications.top, n.saturating_sub(visible))
+    if row < top { top = row }
+    if row >= top + visible { top = row + 1 - visible }
+    s.notifications.top = top
+}
+
+fn Workbench.notification_action(mut s: Workbench, a: Action) needs { ui.WindowHost } {
+    let n = s.notifications.items.len()
+    match a {
+        .Notifications => {
+            let close = s.mode == .Notifications
+            s.cancel()
+            s.console.focus = false
+            if !close { s.mode = .Notifications }
+            s.notifications.unread = false
+            s.select_notification(0)
+        }
+        .ClearNotifications => s.notifications = Notifications {}
+        .DismissNotification(i) => if i < n {
+            let _ = s.notifications.items.try_remove(n - 1 - i)
+            if n == 1 { s.notifications.unread = false }
+            s.select_notification(i)
+        }
+        .FocusNotification(i) => s.select_notification(i)
+        .CopyNotification(i) => if i < n {
+            let text = s.notifications.items[n - 1 - i].clone()
+            let _ = s.clip_write(text, false)
+        }
+        .Quiet => { s.prefs.quiet = !s.prefs.quiet; s.profile_dirty = true }
+        .PlaceNotifications => {
+            s.prefs.notifications_position = (s.prefs.notifications_position % 3 + 1) % 3
+            s.profile_dirty = true
+        }
+        _ => {}
+    }
+    s.message_time = 0
+    s.message = ""
+}
+
+fn notification_command(a: Action) -> bool {
+    match a {
+        .Notifications | .ClearNotifications | .DismissNotification(_) | .FocusNotification(_) |
+            .CopyNotification(_) | .Quiet | .PlaceNotifications => true
+        _ => false
+    }
+}
+
+fn Workbench.notification_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } {
+    let i = s.notifications.selected
+    let last = s.notifications.items.len().saturating_sub(1)
+    let rows = notification_rows(s.height)
+    match key {
+        .Escape => s.cancel()
+        .Up => s.select_notification(i.saturating_sub(1))
+        .Down => s.select_notification(i + 1)
+        .PageUp => s.select_notification(i.saturating_sub(rows))
+        .PageDown => s.select_notification(i + rows)
+        .Home => s.select_notification(0)
+        .End => s.select_notification(last)
+        .Delete => s.notification_action(.DismissNotification(i))
+        .Backspace => if mods.cmd { s.notification_action(.DismissNotification(i)) }
+        .Char { ch } => if mods.cmd && std.text.lower(glyph(ch)) == "c" { s.notification_action(.CopyNotification(i)) }
+        _ => {}
+    }
+}
+
+fn notification_box(s: Workbench, l: Layout, height: f32) -> ui.Rect {
+    let w = std.f32.min(452.0, std.f32.max(1.0, l.w - 16.0))
+    let edge = if s.zen { 8.0f32 } else { STATUS + GAP }
+    let top = if s.zen { 8.0f32 } else { TITLE + GAP }
+    let corner = s.prefs.notifications_position
+    rect(if corner == 1 { 8.0 } else { l.w - w - 8.0 }, if corner == 2 { top } else { l.h - edge - height }, w, height)
+}
+
+fn draw_notification(s: Workbench, at: ui.Rect, i: u64, mut p: Surface) {
+    let t = p.t
+    let n = s.notifications.items.len()
+    if i >= n { return }
+    let selected = s.mode == .Notifications && s.notifications.selected == i
+    let hot = p.hover == .FocusNotification(i) || p.hover == .CopyNotification(i) || p.hover == .DismissNotification(i)
+    p.target(at, .FocusNotification(i))
+    if selected || hot { p.box(at, if selected { t.selected } else { t.hover }, 4.0, if selected { t.focus } else { t.hover }) }
+    let right = at.x + at.w
+    let rows: Vec<str> = []
+    let msg = s.notifications.items[n - 1 - i]
+    command_rows(limited(msg, 280), std.f32.max(14.0, (at.w - 99.0) / 7.3).to_u64(), mut rows)
+    let count = std.num.min(rows.len(), 3u64)
+    let y = at.y + std.f32.max(4.0, (at.h - count.to_f32() * 18.0) * 0.5)
+    p.icon(rect(at.x + 7.0, y, 22.0, 18.0), "info", t.link, 18.0)
+    for j in 0..count {
+        let line = if j == 2 && rows.len() > 3 { "${rows[j]}…" } else { rows[j].clone() }
+        p.text(rect(at.x + 36.0, y + j.to_f32() * 18.0, at.w - 92.0, 18.0), line, t.text)
+    }
+    if hot || selected { p.button(rect(right - 50.0, at.y + 5.0, 22.0, 22.0), "copy", .CopyNotification(i), 14.0) }
+    p.button(rect(right - 26.0, at.y + 5.0, 22.0, 22.0), "close", .DismissNotification(i))
+}
+
+fn draw_notifications(s: Workbench, l: Layout, mut p: Surface) {
+    if is_dialog(s.mode) { return }
+    let center = s.mode == .Notifications
+    if !center && (s.message_time == 0 || s.prefs.quiet || s.message.is_empty()) { return }
+    let t = p.t
+    let n = s.notifications.items.len()
+    let count = std.num.min(notification_rows(l.h), n)
+    let height = if center { 37.0 + 66.0 * count.to_f32() } else { 66.0f32 }
+    let r = notification_box(s, l, height)
+    let right = r.x + r.w
+    p.next()
+    shadow(mut p, r)
+    if !center { draw_notification(s, rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, 64.0), 0, mut p); return }
+    p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, 35.0), t.current, 7.0)
+    p.text(rect(r.x + 10.0, r.y, r.w - 128.0, 37.0), if n == 0 { "No New Notifications" } else { "Notifications" }, t.text, 12.0, ui.FACE_SEMIBOLD)
+    p.button(rect(right - 108.0, r.y + 7.0, 22.0, 22.0), "clear-all", .ClearNotifications)
+    p.button(rect(right - 82.0, r.y + 7.0, 22.0, 22.0), if s.prefs.quiet { "bell" } else { "bell-slash" }, .Quiet)
+    p.button(rect(right - 56.0, r.y + 7.0, 22.0, 22.0), "arrow-swap", .PlaceNotifications)
+    p.button(rect(right - 30.0, r.y + 7.0, 22.0, 22.0), if s.prefs.notifications_position == 2 { "chevron-up" } else { "chevron-down" }, .Dismiss)
+    let first = std.num.min(s.notifications.top, n - count)
+    for j in 0..count {
+        let y = r.y + 37.0 + j.to_f32() * 66.0
+        if j != 0 { p.box(rect(r.x + 2.0, y, r.w - 4.0, 1.0), t.border) }
+        draw_notification(s, rect(r.x + 2.0, y + 1.0, r.w - 4.0, 64.0), first + j, mut p)
+    }
+    if count < n {
+        let step = (height - 37.0) / n.to_f32()
+        p.box(rect(right - 5.0, r.y + 37.0 + step * first.to_f32(), 4.0, step * count.to_f32()), t.secondary, 2.0)
+    }
+}
+
+test "notification center remembers messages, dismisses a single item and keeps Output independent" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.notice("First")
+        s.notice("Second")
+        s.notice("Second")
+        assert s.notifications.items.len() == 2 && s.notifications.unread
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(1252.0, 781.0) == .Notifications
+        assert p.hit(944.0, 722.0) == .FocusNotification(0)
+        s.on_key(.Char { ch: 107 }, ui.Mods { cmd: true })
+        s.on_key(.Char { ch: 110 }, ui.Mods { cmd: true, shift: true })
+        assert s.mode == .Notifications && !s.notifications.unread && s.message_time == 0
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Char { ch: 99 }, ui.Mods { cmd: true })
+        assert s.test_clipboard == "First"
+        s.on_key(.Delete, ui.Mods {})
+        assert s.notifications.items.len() == 1 && s.notifications.items[0] == "Second"
+        s.command(.ClearNotifications)
+        assert s.notifications.items.len() == 0 && s.output.len() == 3
+        let empty = render(s, l)
+        assert empty.hit(1254.0, 745.0) == .Dismiss
+        s.command(.Quiet)
+        s.on_key(.Escape, ui.Mods {})
+        s.notice("Quiet")
+        assert s.notifications.unread && s.message_time == 0 && s.notifications.icon(s.prefs.quiet) == "bell-slash-dot"
+        for k in 0..110u64 { s.notice("Item $k") }
+        assert s.notifications.items.len() == 100 && s.notifications.items[0] == "Item 10"
+    }
+}

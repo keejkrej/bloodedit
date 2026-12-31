@@ -1,0 +1,164 @@
+namespace bloodedit
+
+// Apply only the reviewed change to the original index contents, even if
+// preceding edits have shifted its line numbers in the live buffer.
+fn Tab.staged_text(tab: Tab, n: u64) -> Option<str> {
+    if n >= tab.lines.hunks.len() || tab.lines.version != tab.model.version { return .None }
+    let .Some(before) = tab.lines.baseline else { return .None }
+    let h = tab.lines.hunks[n]
+    let original = editor.Buffer.new(before)
+    let lo = original.start(h.old_line)
+    let hi = original.start(h.old_line + h.removed)
+    if original.slice(lo, hi) != h.old_text { return .None }
+    let text = before[0..lo].clone()
+    text.push(tab.model.buffer.slice(h.start, h.end))
+    text.push(before[hi..])
+    .Some(move text)
+}
+
+fn patch_body(mut out: str, prefix: str, value: str) {
+    let line: u64 = 0
+    for j in 0..value.len() {
+        if value.byte(j) == 10 {
+            out.push(prefix)
+            out.push(value[line..j + 1])
+            line = j + 1
+        }
+    }
+    if line < value.len() {
+        out.push(prefix)
+        out.push(value[line..])
+        out.push("\n\\ No newline at end of file\n")
+    }
+}
+
+fn patch_range(value: str) -> str {
+    if value.is_empty() { return "0,0" }
+    let lines: u64 = 0
+    for i in 0..value.len() { if value.byte(i) == 10 { lines += 1 } }
+    if !value.ends_with("\n") { lines += 1 }
+    "1,$lines"
+}
+
+// Include the whole preimage so a different staged version cannot have the
+// patch applied at another matching occurrence. No worktree write or temp file.
+fn index_patch(path: str, before: str, after: str) -> Option<str> {
+    if before == after || path.is_empty() || path.starts_with("/") || path.contains("\x00") ||
+        path.contains("\n") || path.contains("\r") || path.contains("\\") || path.contains("\t") { return .None }
+    for part in path.split("/") { if part.is_empty() || part == ".." || part == "." { return .None } }
+    let name = path.replace("\"", "\\\"")
+    let patch = "diff --git \"a/$name\" \"b/$name\"\n--- \"a/$name\"\n+++ \"b/$name\"\n"
+    patch.push("@@ -${patch_range(before)} +${patch_range(after)} @@\n")
+    patch_body(mut patch, "-", before)
+    patch_body(mut patch, "+", after)
+    .Some(move patch)
+}
+
+fn Repository.apply_index(mut repo: Repository, exe: str, patch: str) -> bool needs { std.sys.Process } {
+    let cmd = git_command(exe, repo.root, ["apply", "--cached", "--whitespace=nowarn", "-"])
+    let child = std.sys.spawn_stdin(cmd) ?? { repo.error = "Unable to start Git."; return false }
+    child.write_all(std.bytes.of_str(patch)) ?? { child.abort(); repo.error = "Git could not read this change."; return false }
+    let output = child.close() ?? { repo.error = "Git did not finish applying the change."; return false }
+    if output.status != (std.sys.Exit.Code { code: 0 }) || output.timed_out {
+        repo.error = if output.stderr.is_empty() { "Git could not stage this change." } else { limited(output.stderr.trim(), 256) }
+        return false
+    }
+    true
+}
+
+fn Workbench.queue_stage(mut s: Workbench) {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    let n = if s.mode == .Change { s.selected }
+        else { tab.lines.hit(tab.model.position().line) ?? { s.notice("Place the cursor on a changed line first."); return } }
+    s.repo.pending = .StageChange(n)
+}
+
+fn Workbench.stage_change(mut s: Workbench, exe: str, n: u64, source: Option<u64> = .None) needs { std.sys.Process, std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = source ?? s.active
+    if i >= s.tabs.len() { return }
+    let tab = s.tabs[i]
+    if tab.readonly || tab.lines.index_stamp.is_none() || tab.lines.index_stamp != file_stamp(s.repo.index) ||
+        !same_path(tab.path, tab.lines.path) || !in_folder(tab.path, s.repo.root) ||
+        tab.lines.version != tab.model.version || n >= tab.lines.hunks.len() {
+        s.cancel()
+        s.notice("The editor or Git index changed. Review the change again.")
+        return
+    }
+    let .Some(base_text) = tab.lines.baseline else { return }
+    let rel = std.path.relative_in(std.path.host_flavor(), s.repo.root, tab.path).replace("\\", "/")
+    let repo = git.open(s.repo.root) ?? { s.notice("Unable to read the repository."); return }
+    let index = git.index.read_with(repo.git_dir, git.index.Options.with_oids()) ?? { s.notice("Unable to read the index."); return }
+    let k = index.find(rel) ?? { s.notice("This file is not tracked."); return }
+    let oid = index.entry_oid(k) ?? { s.notice("Unable to read the index entry."); return }
+    let store = git.object.Store.open(repo) ?? { s.notice("Unable to read Git objects."); return }
+    let header = store.read_header(oid) ?? { s.notice("The staged blob is unavailable."); return }
+    if header.kind != .Blob || header.size > SEARCH_BYTES { s.notice("This file is too large to stage by change."); return }
+    let bytes = store.read_blob(oid) ?? { s.notice("Cannot read the staged version."); return }
+    let original = editor.decode(bytes, .LF) ?? { s.notice("Cannot stage a binary change."); return }
+    if original.text != base_text { s.cancel(); s.notice("The staged version changed. Review the change again."); return }
+    if original.encoding == .Utf16BE || original.encoding == .Utf16LE ||
+        editor.encode(original.text, original.eol, original.encoding).view_of() != bytes.view_of() {
+        s.notice("Stage the full file for UTF-16 or mixed line endings.")
+        return
+    }
+    let proposed = tab.staged_text(n) ?? { s.notice("This change is no longer available."); return }
+    let before = std.text.from_utf8_slice(bytes.view_of()) ?? return
+    let encoded = editor.encode(proposed, original.eol, original.encoding)
+    let after = std.text.from_utf8_slice(encoded.view_of()) ?? return
+    let .Some(patch) = index_patch(rel, before, after) else { s.notice("Cannot create a patch for this path."); return }
+    if !s.repo.apply_index(exe, patch) { return }
+    s.cancel()
+    let project = s.resource_root()
+    if !s.repo.local_status(project) { s.repo.status(exe) }
+    s.tabs[i].lines = LineChanges {}
+    s.notice("Staged one change.")
+}
+
+test "Stage Change updates only the selected Git hunk including CRLF, missing final newline and a Unicode path" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-stage")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let name = "test №1.txt"
+        let path = join(root, name)
+        let before = "head\r\nold\r\nkeep\r\nunchanged\r\nlast"
+        std.sys.Fs.write(path, std.bytes.of_str(before))?
+        let r = Repository { root: root.clone() }
+        assert r.run(exe, ["init", "-q", "-b", "main"]).is_some()
+        assert r.run(exe, ["config", "core.autocrlf", "false"]).is_some()
+        assert r.run(exe, ["add", "--", name.clone()]).is_some()
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(path)
+        let edited = "head\nnew\nextra\nkeep\nunchanged\nfinal\n"
+        s.tabs[0].model.select_all()
+        s.on_text(edited)
+        s.tabs[0].refresh_changes()
+        assert s.tabs[0].lines.hunks.len() == 2
+        s.command(.Hunk(1))
+        s.command(.StageHunk)
+        s.git()
+        assert s.repo.error.is_empty() && s.tabs[0].lines.hunks.len() == 1
+        assert s.tabs[0].model.dirty() && s.tabs[0].model.buffer.text() == edited
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(before)
+        let staged = r.run(exe, ["show", ":$name"]) ?? ""
+        assert staged == "head\r\nold\r\nkeep\r\nunchanged\r\nfinal\r\n"
+        s.command(.Hunk(0))
+        let replacement = "replacement\r\n"
+        std.sys.Fs.write(path, std.bytes.of_str(replacement))?
+        assert r.run(exe, ["add", "--", name.clone()]).is_some()
+        s.command(.StageHunk)
+        s.git()
+        assert r.run(exe, ["show", ":$name"]) == .Some(replacement.clone())
+        assert s.tabs[0].model.buffer.text() == edited && s.message.contains("changed")
+    }
+}
+
+test "index patches reject paths that could introduce another file and encode empty preimages" {
+    assert index_patch("first\n--- a/second", "a", "b").is_none()
+    assert index_patch("../a", "x", "y").is_none()
+    let patch = index_patch("nested/a b.ts", "", "x") ?? ""
+    assert patch.contains("@@ -0,0 +1,1 @@\n+x\n\\ No newline at end of file\n")
+}

@@ -1,0 +1,158 @@
+namespace bloodedit
+
+test "Ctrl and Shift select Explorer ranges, compare a pair and recheck recycling every file" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tree-selection")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let a = join(home, "a.txt")
+        let b = join(home, "b.txt")
+        let c = join(home, "c.txt")
+        std.sys.Fs.write(a, b"one")?
+        std.sys.Fs.write(b, b"two")?
+        std.sys.Fs.write(c, b"three")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(a)
+        let ctrl = ui.Mods { cmd: true }
+        s.pointer(.Node(1), 108.0, 144.0, 1, ctrl, .Left)
+        assert s.tree.has_many() && s.tree.selected_files(true).len() == 2 && s.tabs.len() == 1
+        s.pointer(.Node(1), 108.0, 144.0, 1, ui.Mods {}, .Right)
+        assert s.mode == .Menu(10) && s.choices[4].action == .ComparePair
+        s.accept(4)
+        assert s.in_diff()
+        s.command(.Close)
+        s.tree.select_one(a)
+        s.focus_tree = true
+        s.on_key(.Down, ui.Mods { shift: true })
+        s.on_key(.Down, ui.Mods { shift: true })
+        assert s.tree.selection.len() == 3 && s.tree.selected == c
+        s.on_key(.Up, ui.Mods { shift: true })
+        assert s.tree.selection.len() == 2 && !s.tree.is_chosen(c)
+        s.on_key(.Char { ch: 97 }, ctrl)
+        assert s.tree.selection.len() == 3
+        s.command(.CopyRelative)
+        assert (s.clip_read() ?? "").replace("\r", "") == "a.txt\nb.txt\nc.txt"
+        if std.os.target() is .Windows {
+            s.command(.Trash)
+            assert s.mode == .ConfirmTrash && s.recycle_files.items.len() == 3 && s.recycle_ready()
+            std.sys.Fs.write(c, b"changed")?
+            assert !s.recycle_ready()
+            s.command(.Cancel)
+            assert !s.recycle && s.recycle_files.items.is_empty()
+            assert std.sys.Fs.exists(a)? && std.sys.Fs.exists(b)? && std.sys.Fs.exists(c)?
+        }
+    }
+}
+
+test "Batch cut checks every destination before moving and retargets unsaved editors" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tree-batch")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let dir = join(home, "dest")
+        std.sys.Fs.create_dir(dir)?
+        let a = join(home, "a.txt")
+        let b = join(home, "β.txt")
+        let a2 = join(dir, "a.txt")
+        let b2 = join(dir, "β.txt")
+        std.sys.Fs.write(a, b"one")?
+        std.sys.Fs.write(b, b"two")?
+        std.sys.Fs.write(b2, b"existing")?
+        let s = Workbench {}
+        s.folder(home)
+        assert s.open_file(a)
+        s.on_text("dirty ")
+        s.tree.choose(2, false, true)
+        s.focus_tree = true
+        s.command(.Cut)
+        assert s.cut.items.len() == 2 && ui.desktop.clipboard_read_files()?.len() == 2
+        s.tree.select_one(dir)
+        s.command(.Paste)
+        assert s.cut.items.len() == 2 && !std.sys.Fs.exists(a2)?
+        assert !move_new(b, b2) && std.sys.Fs.read(b2)? == b"existing"
+        std.sys.Fs.rename(b2, join(dir, "existing.txt"))?
+        s.command(.Paste)
+        assert !std.sys.Fs.exists(a)? && !std.sys.Fs.exists(b)?
+        assert std.sys.Fs.read(a2)? == b"one" && std.sys.Fs.read(b2)? == b"two"
+        assert s.tabs[0].model.dirty() && s.tabs[0].path == a2
+        s.tree.choose_all()
+        assert s.tree.selected_files(true).len() == 1 && s.tree.selected_files(false).len() == 4
+        s.command(.Copy)
+        assert ui.desktop.clipboard_read_files()?.len() == 1
+    }
+}
+
+test "Explorer release opens a preview, Ctrl drop copies, plain drop confirms and cancellation never changes files" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-drag")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let dir = join(home, "dest")
+        std.sys.Fs.create_dir(dir)?
+        let a = join(home, "a.txt")
+        let b = join(home, "b.txt")
+        let a2 = join(dir, "a.txt")
+        let b2 = join(dir, "b.txt")
+        std.sys.Fs.write(a, b"one")?
+        std.sys.Fs.write(b, b"two")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        let down = Msg.Down { action: .Node(1), x: 108.0, y: 125.0, clicks: 1, mods: ui.Mods {}, button: .Left }
+        let hover = Msg.Move { x: 100.0, y: 107.0, action: .Node(0) }
+        let drop = Msg.PointerUp { x: 100.0, y: 107.0, action: .Node(0), copy: false }
+        handle(mut s, down.clone())
+        handle(mut s, .PointerUp { x: 108.0, y: 125.0, action: .Node(1), copy: false })
+        assert s.tabs.len() == 1 && s.tabs[0].path == a && s.tabs[0].preview
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        assert s.tree_drag.moved
+        handle(mut s, .CancelDrag)
+        assert s.drag == .None && s.mode == .Normal && std.sys.Fs.exists(a)?
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        handle(mut s, drop.clone())
+        assert s.mode == .ConfirmMove && s.drop_files.items.len() == 1 && std.sys.Fs.exists(a)?
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && !std.sys.Fs.exists(a2)?
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        handle(mut s, drop.clone())
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && s.tabs[0].path == a2 && std.sys.Fs.exists(a2)? && !std.sys.Fs.exists(a)?
+        let last = s.tree.rows.len() - 1
+        assert s.tree.rows[last].path == b
+        s.pointer(.Node(last), 98.0, 153.0, 1, ui.Mods {}, .Left)
+        handle(mut s, hover.clone())
+        handle(mut s, .PointerUp { x: 100.0, y: 107.0, action: .Node(0), copy: true })
+        assert s.mode == .Normal && std.sys.Fs.read(b2)? == b"two" && std.sys.Fs.exists(b)?
+    }
+}
+
+test "dropping multiple Explorer files into a new and existing group preserves the complete selection" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-group-drop")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let paths: Vec<str> = []
+        for name in ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"] {
+            let path = join(home, name)
+            std.sys.Fs.write(path, std.bytes.of_str(name))?
+            paths.push(path)
+        }
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(paths[0])
+        for pass in 0..2 {
+            let index = 1u64 + pass * 2
+            s.tree.select_one(paths[index])
+            s.tree.choose(index + 1, false, true)
+            s.tree_click(index, 100.0, 130.0, 1, ui.Mods {})
+            let l = s.dimensions()
+            let x = if pass == 0 { l.area.x + l.area.w - 24.0 } else { l.other.x + 40.0 }
+            s.node_drop(.None, x, 270.0, false)
+            assert s.tabs.len() == index + 2 && s.active == index + 1
+            assert s.right == (pass == 0) && s.split.is_some()
+            assert s.tabs[index].path == paths[index] && s.tabs[index + 1].path == paths[index + 1]
+            assert s.in_group(index, s.right) && s.in_group(index + 1, s.right)
+            assert !s.in_group(index, !s.right) && !s.in_group(index + 1, !s.right)
+        }
+        assert s.group_members(false).len() == 3 && s.group_members(true).len() == 2
+    }
+}

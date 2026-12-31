@@ -1,0 +1,72 @@
+namespace editor
+
+// Acceptance is a single undoable operation. Every range refers to the same
+// original document, including edits that add imports before the insertion.
+fn Model.complete_change(mut m: Model, range: Selection, text: str, move related: Vec<Edit>) -> Option<(u64, bool)> {
+    let lo = range.lo()
+    let hi = range.hi()
+    if !m.buffer.boundary(lo) || !m.buffer.boundary(hi) || text.contains("\r") || related.len() > 1024 { return .None }
+    related.sort_by(compare_edit)
+    let before: u64 = 0
+    let removed: u64 = 0
+    let previous: u64 = 0
+    let merged = ""
+    let edits: Vec<Edit> = []
+    let different = text != m.buffer.slice(lo, hi)
+    let size = text.len()
+    for i in 0..related.len() {
+        let e = related[i]
+        if e.hi < e.lo || e.lo < previous || !m.buffer.boundary(e.lo) || !m.buffer.boundary(e.hi) || e.text.contains("\r") { return .None }
+        if i > 0 && e.lo == related[i - 1].lo { return .None }
+        if e.hi <= lo {
+            before += e.text.len()
+            removed += e.hi - e.lo
+        } else if e.lo < hi || e.lo == lo { return .None }
+        if e.text != m.buffer.slice(e.lo, e.hi) { different = true }
+        previous = e.hi
+        size += e.text.len()
+        if size > 2097152 { return .None }
+        // A server can prepend an import exactly where the user is
+        // completing the first word. Merge these to avoid sort tie rules.
+        if e.lo == lo { merged = e.text.clone() }
+        else { edits.push(Edit { lo: e.lo, hi: e.hi, text: e.text.clone() }) }
+    }
+    let base = lo - removed + before
+    if !different { return .Some((base, false)) }
+    merged.push(text)
+    edits.push(Edit { lo, hi, text: move merged })
+    m.end_snippet()
+    if !m.apply(move edits) { return .None }
+    .Some((base, true))
+}
+
+pub fn Model.complete(mut m: Model, range: Selection, text: str, caret: u64, move related: Vec<Edit>) -> bool {
+    if caret > text.len() || !text.is_char_boundary(caret) || text.len() > 2097152 { return false }
+    let (base, changed) = m.complete_change(range, text, move related) ?? return false
+    let selection = Selection.at(base + caret)
+    if changed { m.finish_edit(selection) } else { m.select(selection) }
+    true
+}
+
+test "completion imports, replacement, cursor and linked snippet stops share a history event" {
+    let m = Model.new("// 🙂\npri\n")
+    let range = Selection { anchor: 8, caret: 11 }
+    m.select(Selection.at(11))
+    let additions: Vec<Edit> = [Edit { lo: 0, hi: 0, text: "use print\n" }]
+    assert m.insert_snippet_edits(range, "print(\x24{1:word})\x240", "test", move additions)
+    assert m.buffer.text() == "use print\n// 🙂\nprint(word)\n" && m.selected() == "word"
+    assert m.undo() && m.buffer.text() == "// 🙂\npri\n" && m.caret() == 11
+    assert m.redo() && m.selected() == "word"
+    let n = Model.new("pr")
+    assert n.complete(Selection { anchor: 0, caret: 2 }, "print()", 6, [Edit { lo: 0, hi: 0, text: "import x\n" }])
+    assert n.buffer.text() == "import x\nprint()" && n.caret() == 15
+    assert n.undo() && n.buffer.text() == "pr"
+}
+
+test "invalid completion edits never leave a partial import or extra cursor" {
+    let m = Model.new("ab\nuser")
+    let range = Selection { anchor: 3, caret: 7 }
+    assert !m.complete(range, "userName", 8, [Edit { lo: 0, hi: 0, text: "header\n" }, Edit { lo: 5, hi: 6, text: "x" }])
+    assert !m.insert_snippet_edits(range, "test(\x241)", "a.ts", [Edit { lo: 9, hi: 10, text: "!" }])
+    assert m.buffer.text() == "ab\nuser" && m.selections.len() == 1 && !m.dirty() && !m.undo()
+}

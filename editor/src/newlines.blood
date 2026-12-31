@@ -1,0 +1,33 @@
+namespace editor
+
+// The buffer uses LF internally, including when a file is encoded as CRLF.
+pub fn Model.final_newline(mut m: Model, insert: bool, trim: bool) -> bool {
+    if !insert && !trim { return false }
+    let n = m.buffer.len()
+    if n == 0 { return false }
+    let line = m.buffer.lines()
+    let selection = m.primary()
+    if m.buffer.start(line) == n {
+        if !trim { return false }
+        while line > 1 && m.buffer.start(line - 1) == m.buffer.end(line - 1) { line -= 1 }
+        let keep = m.buffer.start(line)
+        if keep == n || !m.replace(keep, n, "") { return false }
+    } else if !insert || !m.replace(n, n, "\n") { return false }
+    let after = m.buffer.len()
+    m.finish_edit(Selection { anchor: std.num.min(after, selection.anchor), caret: std.num.min(after, selection.caret) })
+    true
+}
+
+test "save-time final newline cleanup keeps the selection and remains undoable" {
+    let m = Model.new("🌎nd\n\n\n")
+    m.goto(Position { line: 1, column: 3 })
+    assert m.final_newline(true, true)
+    assert m.caret() == 4 && m.buffer.text() == "🌎nd\n"
+    assert !m.final_newline(true, true)
+    assert m.undo() && m.buffer.text() == "🌎nd\n\n\n"
+    assert m.redo() && m.caret() == 4
+    let a = Model.new("x")
+    assert a.final_newline(true, true) && a.buffer.text() == "x\n"
+    let blank = Model.new("")
+    assert !blank.final_newline(true, false)
+}

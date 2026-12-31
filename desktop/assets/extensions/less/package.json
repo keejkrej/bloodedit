@@ -1,0 +1,30 @@
+{
+  "name": "less",
+  "displayName": "Less Language Basics",
+  "description": "Provides syntax highlighting, bracket matching and folding in Less files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "less",
+        "scopeName": "source.css.less",
+        "path": "./syntaxes/less.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "less",
+        "aliases": [
+          "Less",
+          "less"
+        ],
+        "extensions": [
+          ".less"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

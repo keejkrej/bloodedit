@@ -1,0 +1,32 @@
+{
+  "name": "handlebars",
+  "displayName": "Handlebars Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Handlebars files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "handlebars",
+        "scopeName": "text.html.handlebars",
+        "path": "./syntaxes/Handlebars.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "handlebars",
+        "aliases": [
+          "Handlebars",
+          "handlebars"
+        ],
+        "extensions": [
+          ".handlebars",
+          ".hbs",
+          ".hjs"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

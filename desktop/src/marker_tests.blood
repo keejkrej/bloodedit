@@ -1,0 +1,96 @@
+namespace bloodedit
+
+test "problem navigation visits equal ranges and uses a separate active-editor scope" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { welcome: false, width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.tabs[0].name = "a.ts"
+        s.on_text("abc\ndef\nghi\n")
+        s.tabs[0].server_version = s.tabs[0].model.version
+        let pos = editor.Position { line: 2, column: 2 }
+        s.tabs[0].issues = [
+            Issue { text: "end", info: true, pos: editor.Position { line: 3 } },
+            Issue { text: "one", pos },
+            Issue { text: "two", pos }
+        ]
+        s.new_file()
+        s.tabs[1].name = "b.ts"
+        s.on_text("test")
+        s.tabs[1].server_version = s.tabs[1].model.version
+        s.tabs[1].issues.push(Issue { text: "last file", pos: editor.Position { line: 1 }, warning: true })
+        s.activate(0)
+        s.tabs[0].model.goto(editor.Position {})
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.marker_visible() && s.marker.local == 1 && s.marker.ordinal == 1 && s.marker.count == 4
+        let r = s.location_zone(s.dimensions()).box
+        let p = render(s, s.dimensions())
+        let next = p.hit(r.x + r.w - 57.0, r.y + 11.0)
+        assert next == .NextProblem
+        s.command(next)
+        assert s.marker.ordinal == 2 && s.marker.local == 2
+        s.command(.NextProblem)
+        assert s.tabs[0].model.position().line == 3 && s.marker.local == 0
+        s.command(.NextProblem)
+        assert s.active == 1 && s.marker.ordinal == 4
+        s.on_key(.F { n: 8 }, ui.Mods { opt: true })
+        assert s.active == 1 && s.marker.only && s.marker.count == 1
+        s.on_key(.F { n: 8 }, ui.Mods { opt: true, shift: true })
+        assert s.active == 1 && s.marker.only
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.marker_visible() && s.mode == .Normal
+        s.command(.NextProblem)
+        s.on_text("X")
+        assert s.mode == .Normal && !s.marker_visible() && s.tabs[1].model.buffer.line(1) == "Xtest"
+        assert s.total_problems() == 3
+        s.command(.ShowProblems)
+        s.command(.ProblemInfo)
+        assert s.problem_rows().len() == 3
+    }
+}
+
+test "published diagnostics preserve codes and related locations, skip broken ranges and discard stale markers" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-diagnostics")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let source = join(root, "first.ts")
+        let other = join(root, "other.ts")
+        std.sys.Fs.write(source, std.bytes.of_str("a😀c\nvalue\n"))?
+        std.sys.Fs.write(other, std.bytes.of_str("first\nsecond\n"))?
+        let s = Workbench { welcome: false, width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(source)
+        s.ls = LanguageClient { root: root.clone(), ready: true, running: true, language: "typescript" }
+        s.ls.sync(s.tabs)
+        let uri = std.json.encode(file_uri(source))
+        let peer = std.json.encode(file_uri(other))
+        let data = """
+        {"uri":$uri,"diagnostics":[
+            {"message":"invalid position","range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}}},
+            {"message":"oops","source":"ts","code":2551,"range":{"start":{"line":1,"character":1},"end":{"line":1,"character":4}},
+             "relatedInformation":[
+                {"location":{"uri":$peer,"range":{"start":{"line":1,"character":1}}},"message":"declared here"},
+                {"location":{"uri":"https://example.test/","range":{"start":{"line":0,"character":1}}},"message":"ignored"}
+             ]}]}
+        """
+        assert s.diagnostics(std.json.Value.parse(data)?)
+        assert s.tabs[0].issues.len() == 1 && s.tabs[0].issues[0].detail() == "ts(2551)"
+        assert s.tabs[0].issues[0].related.len() == 1
+        assert s.problem_rows().len() == 3
+        s.command(.ToggleRelated(0, 0))
+        assert s.problem_rows().len() == 2
+        s.command(.ToggleRelated(0, 0))
+        s.command(.NextProblem)
+        assert s.marker_visible() && s.marker.pos.column == 2
+        let zone = s.location_zone(s.dimensions())
+        let p = render(s, s.dimensions())
+        let follow = p.hit(zone.box.x + 33.0, zone.box.y + zone.header + 46.0)
+        assert follow == .RelatedProblem(0, 0, 0)
+        s.command(follow)
+        assert s.active == 1 && s.tabs[1].model.position() == editor.Position { line: 2, column: 2 }
+        s.activate(0)
+        s.command(.NextInEditor)
+        assert s.marker_visible()
+        assert s.diagnostics(std.json.Value.parse("{\"uri\":$uri,\"diagnostics\":[]}")?)
+        assert !s.marker_visible() && s.mode == .Normal && s.tabs[0].issues.is_empty()
+    }
+}

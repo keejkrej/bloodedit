@@ -1,0 +1,90 @@
+namespace editor
+
+pub fn first_fold(folds: [Fold], line: u64) -> u64 {
+    let a = 0u64
+    let b = folds.len
+    while a < b {
+        let middle = a + (b - a) / 2
+        if folds[middle].first < line { a = middle + 1 } else { b = middle }
+    }
+    a
+}
+
+pub fn fold_order(a: Fold, b: Fold) -> Ordering {
+    if a.first != b.first { return a.first.cmp(b.first) }
+    if a.kind == .Manual && b.kind != .Manual { return .Less }
+    if a.kind != .Manual && b.kind == .Manual { return .Greater }
+    b.last.cmp(a.last)
+}
+
+priv fn shift_ranges(mut ranges: Vec<Fold>, first: u64, last: u64, before: bool, added: u64) {
+    let removed = last - first
+    let keep = 0u64
+    for i in 0..ranges.len() {
+        let f = ranges[i]
+        if f.last >= first {
+            if f.first > last || f.first == last && before {
+                f.first = f.first - removed + added
+                f.last = f.last - removed + added
+            } else if first > f.first && last <= f.last {
+                f.last = f.last - removed + added
+            } else {
+                // A replaced heading or an edit spanning a boundary
+                // invalidates this fold, but not unrelated siblings.
+                continue
+            }
+        }
+        if f.last > f.first {
+            ranges[keep] = f
+            keep += 1
+        }
+    }
+    ranges.truncate(keep)
+}
+
+fn Model.track_folds(mut m: Model, lo: u64, hi: u64, text: str) {
+    let first = m.buffer.line_at(lo)
+    let last = m.buffer.line_at(hi)
+    let added = 0u64
+    for i in 0..text.len() { if text.byte(i) == 10 { added += 1 } }
+    if first == last && added == 0 { return }
+    let before = hi == m.buffer.start(last)
+    shift_ranges(mut m.folds, first, last, before, added)
+    shift_ranges(mut m.manual_folds, first, last, before, added)
+}
+
+test "fold anchors move through edits, inverse edits and multiline indentation" {
+    let m = Model.new("heading\none\n  child\ntwo\n  second\nend")
+    m.folds = [Fold { first: 2, last: 3 }, Fold { first: 4, last: 5, kind: .Manual }]
+    m.manual_folds = [m.folds[1]]
+    let at = m.buffer.start(2)
+    assert m.replace(at, at, "👀\n\n")
+    assert m.folds[0].first == 4 && m.folds[0].last == 5 && m.manual_folds[0].first == 6
+    assert m.undo() && m.folds[0].first == 2 && m.manual_folds[0].first == 4
+    assert m.redo() && m.folds[0].first == 4
+    assert m.undo()
+    let child = m.buffer.end(3)
+    assert m.replace(child, child, "\n  more")
+    assert m.folds[0].last == 4 && m.folds[1].first == 5
+    assert m.undo() && m.folds[1].first == 4
+    let end = m.buffer.start(4)
+    assert m.replace(at, end, "")
+    assert m.folds.len() == 1 && m.folds[0].first == 2 && m.folds[0].kind == .Manual
+}
+
+test "incremental fold provider honors tab stops, region nesting and offside blank lines" {
+    let b = Buffer.new("A\n\tchild\n\t\tdeeper\n\nend\n// #region group\n  a\n  b\n// #endregion\n")
+    let rules = FoldRules { start: "^\\s*// #region", end: "^\\s*// #endregion", offside: true }
+    let scanner = FoldScanner.new(b, 4, rules)
+    assert !scanner.advance(b, 1, 16)
+    while !scanner.advance(b, 2, 20) {}
+    let ranges = scanner.finish()
+    assert ranges == b.fold_ranges(4, rules)
+    assert ranges.len() == 3 && ranges[0].last == 3 && ranges[1].level == 2
+    assert ranges[2].first == 6 && ranges[2].last == 9 && ranges[2].kind == .Region
+    rules.offside = false
+    let plain = b.fold_ranges(4, rules)
+    assert plain[0].last == 4 && plain[1].last == 4
+    let limited = b.fold_ranges(4, rules, 2)
+    assert limited.len() == 2 && limited[1].first == 6
+}

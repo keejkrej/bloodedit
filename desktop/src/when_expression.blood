@@ -1,0 +1,167 @@
+namespace bloodedit
+
+// A small parser for the when clauses used by VS Code keybinding entries.
+// Compile once at load time. Unrecognized context keys never become true
+// through negation and cannot suppress a working system shortcut.
+@derive(Copy, Eq)
+enum WhenOp { Set, Equal, Different, Match, Below, Above, AtMost, AtLeast, And, Or, Not }
+
+struct WhenTerm {
+    op: WhenOp
+    name: str = ""
+    value: str = ""
+    pattern: Option<editor.Query> = .None
+}
+
+struct WhenExpression {
+    terms: Vec<WhenTerm> = []
+}
+
+struct WhenParser {
+    text: str
+    i: u64 = 0
+    expr: WhenExpression = WhenExpression {}
+}
+
+fn WhenParser.space(mut p: WhenParser) {
+    while p.i < p.text.len() && p.text.byte(p.i) <= 32 { p.i += 1 }
+}
+
+fn WhenParser.take(mut p: WhenParser, token: str) -> bool {
+    p.space()
+    if !p.text[p.i..].starts_with(token) { return false }
+    p.i += token.len()
+    true
+}
+
+fn WhenParser.atom(mut p: WhenParser) -> str {
+    p.space()
+    let start = p.i
+    while p.i < p.text.len() {
+        let c = p.text.byte(p.i)
+        if c <= 32 || c == 40 || c == 41 || c == 33 || c == 61 || c == 124 || c == 38 || c == 60 || c == 62 ||
+            c == 39 || c == 34 { break }
+        p.i += 1
+    }
+    p.text[start..p.i].clone()
+}
+
+fn WhenParser.quoted(mut p: WhenParser, delimiter: u8) -> Option<str> {
+    let value = ""
+    let start = p.i
+    while p.i < p.text.len() {
+        let c = p.text.byte(p.i)
+        p.i += 1
+        if c == delimiter {
+            value.push(p.text[start..p.i - 1])
+            return .Some(move value)
+        }
+        if c == 92 && p.i < p.text.len() {
+            if p.text.byte(p.i) == delimiter || (delimiter != 47 && p.text.byte(p.i) == 92) {
+                value.push(p.text[start..p.i - 1])
+                start = p.i
+            }
+            p.i += 1
+        }
+    }
+    .None
+}
+
+fn WhenParser.clause(mut p: WhenParser, depth: u64) -> bool {
+    if depth > 32 { return false }
+    if p.take("!") {
+        if !p.clause(depth + 1) { return false }
+        p.expr.terms.push(WhenTerm { op: .Not })
+        return true
+    }
+    if p.take("(") { return p.disjunction(depth + 1) && p.take(")") }
+    let name = p.atom()
+    if name.is_empty() { return false }
+    let op: WhenOp = if p.take("===") || p.take("==") { .Equal }
+        else if p.take("!==") || p.take("!=") { .Different }
+        else if p.take("=~") { .Match }
+        else if p.take(">=") { .AtLeast } else if p.take("<=") { .AtMost }
+        else if p.take(">") { .Above } else if p.take("<") { .Below }
+        else { .Set }
+    let term = WhenTerm { name: move name, op }
+    if op == .Match {
+        if !p.take("/") { return false }
+        let pattern = p.quoted(47) ?? return false
+        let sensitive = true
+        while p.i < p.text.len() {
+            let c = p.text.byte(p.i)
+            if c == 105 { sensitive = false } else if c != 117 && c != 109 { break }
+            p.i += 1
+        }
+        term.pattern = editor.Query.compile(pattern, editor.FindOptions { regexp: true, sensitive })
+        if term.pattern.is_none() { return false }
+    } else if op != .Set {
+        if p.take("'") { term.value = p.quoted(39) ?? return false }
+        else if p.take("\"") { term.value = p.quoted(34) ?? return false }
+        else { term.value = p.atom(); if term.value.is_empty() { return false } }
+        if op != .Equal && op != .Different { let _ = std.num.parse_i64(term.value) ?? return false }
+    }
+    p.expr.terms.push(move term)
+    true
+}
+
+fn WhenParser.conjunction(mut p: WhenParser, depth: u64) -> bool {
+    if !p.clause(depth) { return false }
+    while p.take("&&") {
+        if !p.clause(depth) { return false }
+        p.expr.terms.push(WhenTerm { op: .And })
+    }
+    true
+}
+
+fn WhenParser.disjunction(mut p: WhenParser, depth: u64) -> bool {
+    if !p.conjunction(depth) { return false }
+    while p.take("||") {
+        if !p.conjunction(depth) { return false }
+        p.expr.terms.push(WhenTerm { op: .Or })
+    }
+    true
+}
+
+fn WhenExpression.parse(input: str) -> Option<WhenExpression> {
+    if input.len() > 512 { return .None }
+    let p = WhenParser { text: input.trim().clone() }
+    if p.text.is_empty() { return .Some(WhenExpression {}) }
+    if !p.disjunction(0) || p.i != p.text.len() { return .None }
+    .Some(move p.expr)
+}
+
+fn WhenTerm.test(term: WhenTerm, value: str) -> bool {
+    match term.op {
+        .Set => !value.is_empty() && value != "false" && value != "0"
+        .Equal => value == term.value
+        .Different => value != term.value
+        .Match => if term.pattern is .Some(q) { !q.collect(value, 1).is_empty() } else { false }
+        .Below | .Above | .AtLeast | .AtMost => {
+            let a = std.num.parse_i64(value) ?? return false
+            let b = std.num.parse_i64(term.value) ?? return false
+            if term.op == .Below { a < b } else if term.op == .Above { a > b }
+            else if term.op == .AtLeast { a >= b } else { a <= b }
+        }
+        _ => false
+    }
+}
+
+fn WhenExpression.evaluate(expr: WhenExpression, s: Workbench) -> Option<bool> {
+    if expr.terms.is_empty() { return .Some(true) }
+    let stack: Vec<bool> = []
+    for t in expr.terms {
+        if t.op == .Not {
+            let top = stack.pop() ?? return .None
+            stack.push(!top)
+        } else if t.op == .And || t.op == .Or {
+            let b = stack.pop() ?? return .None
+            let a = stack.pop() ?? return .None
+            stack.push(if t.op == .And { a && b } else { a || b })
+        } else {
+            let .Some(value) = s.key_context(t.name) else { return .None }
+            stack.push(t.test(value))
+        }
+    }
+    if stack.len() == 1 { .Some(stack[0]) } else { .None }
+}

@@ -1,0 +1,195 @@
+namespace bloodedit
+
+fn Tab.word(tab: Tab, at: u64) -> str {
+    let range = tab.model.buffer.identifier_at(at)
+    if range.empty() || range.hi() - range.lo() > 1024 { return "" }
+    let text = tab.model.buffer.slice(range.lo(), range.hi())
+    if editor.identifier(text) { move text } else { "" }
+}
+
+// This fallback is deliberately file-scoped and lexical. Do not mix code
+// tokens with comments, quoted strings, substrings or partial identifiers.
+fn Tab.occurrences(tab: Tab, name: str) -> Vec<editor.Selection> {
+    let result: Vec<editor.Selection> = []
+    if !editor.identifier(name) || tab.model.buffer.len() > SEARCH_BYTES { return move result }
+    let lexer = syntax.start(language(tab.language_file()))
+    let spans: Vec<syntax.Span> = []
+    for row in 1..=tab.model.buffer.lines() {
+        let line = tab.model.buffer.line(row)
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        if !line.contains(name) { continue }
+        let start = tab.model.buffer.start(row)
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < line.len() {
+            if !editor.word_byte(line.byte(i)) { i += 1; continue }
+            let lo = i
+            while i < line.len() && editor.word_byte(line.byte(i)) { i += 1 }
+            if line[lo..i] != name { continue }
+            while j < spans.len() && spans[j].end <= lo { j += 1 }
+            if j < spans.len() && (spans[j].tone == .Comment || spans[j].tone == .StringLit) { continue }
+            result.push(editor.Selection { anchor: start + lo, caret: start + i })
+            if result.len() > RESULT_LIMIT { return move result }
+        }
+    }
+    move result
+}
+
+fn Workbench.begin_rename(mut s: Workbench) {
+    if !s.has_file() || s.tabs[s.active].readonly { return }
+    let i = s.active
+    let at = s.tabs[i].model.caret()
+    let name = s.tabs[i].word(at)
+    if s.can_request(.RenameSymbol) && !name.is_empty() {
+        s.reveal()
+        s.pick(.RenameSymbol, name)
+        s.pending = move name
+        return
+    }
+    let matches = s.tabs[i].occurrences(name)
+    if matches.is_empty() || matches.len() > RESULT_LIMIT {
+        s.notice("No editable identifier here, or too many occurrences.")
+        return
+    }
+    let here = false
+    for hit in matches { if at >= hit.lo() && at <= hit.hi() { here = true; break } }
+    if !here { s.notice("Place the cursor on a code identifier."); return }
+    s.reveal()
+    s.pick(.RenameSymbol, name)
+    s.pending = move name
+    s.hits = move matches
+}
+
+fn Workbench.rename_in_file(mut s: Workbench, preview: bool = false) {
+    let name = s.prompt.buffer.text()
+    if name == s.pending || !s.has_file() { s.cancel(); return }
+    if !editor.identifier(name) || name.len() > 1024 {
+        s.status = "Enter a valid identifier."
+        return
+    }
+    if s.hits.is_empty() {
+        s.cancel()
+        s.ls.new_name = name.clone()
+        if !s.request_language(.RenameSymbol) { s.notice("The language server is not ready.") }
+        return
+    }
+    let i = s.active
+    let edits: Vec<editor.Edit> = []
+    let caret = s.tabs[i].model.caret()
+    let dest: u64 = 0
+    for hit in s.hits {
+        if s.tabs[i].model.buffer.slice(hit.lo(), hit.hi()) != s.pending || s.tabs[i].readonly {
+            s.cancel()
+            s.notice("The document changed. Start Rename again.")
+            return
+        }
+        if caret >= hit.lo() && caret <= hit.hi() {
+            dest = hit.lo() - edits.len() * s.pending.len() + (edits.len() + 1) * name.len()
+        }
+        edits.push(editor.Edit { lo: hit.lo(), hi: hit.hi(), text: name.clone() })
+    }
+    s.cancel()
+    if preview {
+        let id = s.doc_key(i)
+        let target = revision(s.tabs[i], move edits)
+        target.document = id
+        target.display = s.tabs[i].name.clone()
+        s.review = [move target]
+        s.review_title = "Rename to ‘$name’"
+        s.show_refactor()
+        return
+    }
+    if s.tabs[i].model.apply(move edits) {
+        s.tabs[i].model.finish_edit(editor.Selection.at(dest))
+        s.changed()
+    }
+}
+
+fn Workbench.references_in_file(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = s.active
+    let tab = s.tabs[i]
+    let name = tab.word(tab.model.caret())
+    let matches = tab.occurrences(name)
+    let entries: Vec<Choice> = []
+    for hit in matches {
+        let pos = tab.model.buffer.position(hit.lo())
+        let source = tab.model.buffer.line(pos.line)
+        let (preview, _) = excerpt(source, hit.lo() - tab.model.buffer.start(pos.line), 124)
+        entries.push(Choice {
+            title: move preview, detail: "${tab.name}:${pos.line}:${pos.column}", pos, length: name.len()
+        })
+    }
+    if entries.is_empty() { s.notice("No references found in this file."); return }
+    s.begin_peek(move entries, "References")
+}
+
+fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = s.active
+    let at = s.tabs[i].model.caret()
+    let name = s.tabs[i].word(at)
+    if name.is_empty() { return }
+    if tip {
+        let hint = script_tip(s.tabs[i], at)
+        if !hint.is_empty() {
+            let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
+            s.assist = Assist { anchor, tip: move hint }
+            return
+        }
+    }
+    if s.member_definition(at) is .Some(member) {
+        if tip {
+            let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
+            s.assist = Assist { anchor, tip: member.title.clone() }
+        } else if peek { s.begin_peek([member.clone()], "Definitions") }
+        else { let entry = member.clone(); entry.length = 0; s.jump(entry) }
+        return
+    }
+    s.sync_symbols()
+    for entry in s.symbols {
+        if entry.title == name || entry.title.ends_with(".$name") {
+            if tip {
+                let signature = s.tabs[i].model.buffer.line(entry.pos.line)
+                let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
+                s.assist = Assist { anchor, tip: signature.trim().clone() }
+            } else {
+                let pick = entry.clone()
+                if peek { s.begin_peek([move pick], "Definitions") } else { s.jump(pick) }
+            }
+            return
+        }
+    }
+    if s.imported_definition(name) is .Some(found) {
+        if tip {
+            let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
+            s.assist = Assist { anchor, tip: found.title.clone() }
+        } else if peek { s.begin_peek([found.clone()], "Definitions") }
+        else { let entry = found.clone(); entry.length = 0; s.jump(entry) }
+        return
+    }
+    s.notice("No definition found in this file or its relative imports.")
+}
+
+fn rename_box(s: Workbench, l: Layout) -> ui.Rect {
+    let i = s.active
+    let anchor = s.tabs[i].model.buffer.identifier_at(s.tabs[i].model.caret()).lo()
+    let box = cursor_popup(s, l, anchor, 210.0, 51.0, false)
+    box.x += 2.0
+    box.y -= 2.0
+    box
+}
+
+fn draw_rename(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.has_file() { return }
+    let r = rename_box(s, l)
+    let t = p.t
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    shadow(mut p, r)
+    draw_field(mut p, rect(r.x + 5.0, r.y + 5.0, r.w - 10.0, 27.0), s.prompt, "New name", "", true, !s.status.is_empty(), 0, 0.0, true)
+    let note = if !s.status.is_empty() { s.status.clone() } else if s.hits.is_empty() { "Enter to Preview Rename" }
+        else { "Enter to Rename, Ctrl+Enter to Preview" }
+    p.text(rect(r.x + 5.0, r.y + 32.0, r.w - 10.0, 18.0), note, if s.status.is_empty() { t.secondary } else { t.error }, 11.0)
+}

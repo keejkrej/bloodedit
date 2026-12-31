@@ -1,0 +1,140 @@
+namespace bloodedit
+
+@derive(Copy)
+struct SelectionDrag {
+    document: u64 = 0
+    version: u64 = 0
+    selection: editor.Selection = editor.Selection {}
+    start: u64 = 0
+    target: Option<u64> = .None
+    moved: bool = false
+    copy: bool = false
+    other: bool = false
+}
+
+fn Tab.editable_source(tab: Tab) -> bool {
+    !tab.readonly && tab.markdown.is_none() && tab.picture.is_none() && tab.comparison.is_none() &&
+        tab.preferences.is_none() && tab.extension.is_none() && tab.search_page.is_none()
+}
+
+fn Workbench.reset_text_drag(mut s: Workbench) {
+    s.drag = .None
+    s.text_drag = SelectionDrag {}
+}
+
+fn Workbench.start_text_drag(mut s: Workbench, at: u64, x: f32, y: f32, copy: bool) -> bool {
+    let i = s.active
+    if !s.active_options().editor.drag_drop || s.active_options().editor.column_select || !s.tabs[i].editable_source() ||
+        s.tabs[i].model.selections.len() != 1 { return false }
+    let sel = s.tabs[i].model.primary()
+    if sel.empty() || at < sel.lo() || at > sel.hi() { return false }
+    let doc = s.doc_key(i)
+    s.anchor_x = x
+    s.anchor_y = y
+    s.drag = .TextMove
+    s.text_drag = SelectionDrag { document: doc, version: s.tabs[i].model.version, selection: sel, start: at, copy }
+    true
+}
+
+fn Workbench.valid_text_drag(s: Workbench) -> bool {
+    if !s.has_file() || s.mode != .Normal { return false }
+    let tab = s.tabs[s.active]
+    tab.document_id == s.text_drag.document && tab.editable_source() && tab.model.version == s.text_drag.version &&
+        tab.model.selections.len() == 1 && tab.model.primary() == s.text_drag.selection
+}
+
+fn Workbench.point_text_drag(mut s: Workbench, x: f32, y: f32) {
+    if !s.valid_text_drag() { s.reset_text_drag(); return }
+    let dx = x - s.anchor_x
+    let dy = y - s.anchor_y
+    if !s.text_drag.moved && dx * dx + dy * dy < 16.0 { return }
+    s.text_drag.moved = true
+    s.text_drag.target = .None
+    let l = s.dimensions()
+    let other = s.split.is_some() && inside(l.other, x, y)
+    s.text_drag.other = other
+    let area = if other { s.inactive_layout(l) } else { l }
+    if x < area.area.x || x >= area.content.x + area.content.w || y < area.content.y || y >= area.content.y + area.content.h { return }
+    let i = if other { s.split ?? return } else { s.active }
+    if i >= s.tabs.len() || !s.tabs[i].editable_source() { return }
+    let view = if other { s.other } else { s.tabs[i].view() }
+    let at = hit_view(s.tabs[i], view, area, s.wrapped(s.tabs[i]), x, y)
+    s.text_drag.target = .Some(at)
+}
+
+fn Workbench.auto_scroll_drag(s: Workbench) -> bool {
+    if !s.has_file() || s.render || s.drag != .TextMove && s.drag != .Edit && s.drag != .Gutter && s.drag != .ColumnDrag { return false }
+    if s.drag == .TextMove && !s.text_drag.moved { return false }
+    let l = s.dimensions()
+    let r = if s.drag == .TextMove && s.text_drag.other { s.inactive_layout(l).content } else { l.content }
+    s.mouse_y < r.y + 4.0 || s.mouse_y > r.y + r.h - 4.0
+}
+
+fn Workbench.scroll_drag(mut s: Workbench) {
+    if !s.auto_scroll_drag() { return }
+    let l = s.dimensions()
+    let n = if s.mouse_y < l.content.y + 4.0 { -1.0f32 } else { 1.0f32 }
+    let (x, y) = (s.mouse_x, s.mouse_y)
+    if s.drag == .TextMove {
+        let other = s.text_drag.other
+        s.scroll_editor(n, other)
+        s.point_text_drag(x, y)
+    } else {
+        if y >= l.content.y && y <= l.content.y + l.content.h { s.scroll_editor(n, false) }
+        s.drag_to(x, y)
+    }
+}
+
+fn Workbench.finish_text_drag(mut s: Workbench, x: f32, y: f32, action: Action, copy: bool)
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    s.point_text_drag(x, y)
+    if s.drag != .TextMove { return }
+    let d = s.text_drag
+    s.reset_text_drag()
+    let i = s.active
+    if !d.moved {
+        s.tabs[i].model.select(editor.Selection.at(d.start))
+        if copy && !s.active_options().editor.ctrl_cursors { s.command(.GoDefinition) }
+        return
+    }
+    if action != .Edit && action != .Gutter && action != .OtherEdit && action != .OtherGutter { return }
+    let target = d.target ?? return
+    let dest = if d.other { s.split ?? return } else { i }
+    if i == dest {
+        if !s.tabs[i].model.drop_selection(target, copy) { return }
+        if d.other {
+            let inserted = s.tabs[i].model.primary()
+            s.other_group()
+            s.tabs[i].model.select(inserted)
+        }
+    } else {
+        let text = s.tabs[i].model.selected()
+        let end = target + text.len()
+        s.tabs[dest].model.end_snippet()
+        if !s.tabs[dest].model.replace(target, target, text) { return }
+        s.tabs[dest].model.finish_edit(editor.Selection { anchor: target, caret: end })
+        if !copy {
+            if !s.tabs[i].model.insert("") { let _ = s.tabs[dest].model.undo(); return }
+            s.tabs[i].diagnose()
+            s.tabs[i].preview = false
+            s.link_history([i, dest], "Move Selection")
+        }
+        s.other_group()
+    }
+    s.changed()
+    s.refresh_other()
+}
+
+fn paint_drop(s: Workbench, tab: Tab, l: Layout, row: ViewRow, y: f32, mut p: Surface) {
+    let at = s.text_drag.target ?? return
+    if tab.document_id == s.text_drag.document && !s.text_drag.selection.can_drop(at, s.text_drag.copy) { return }
+    if tab.model.buffer.line_at(at) != row.line { return }
+    let col = tab.model.visual(at)
+    if !col_in_band(row.band, col, l.columns) { return }
+    let x = tab.column_x(l, row, col)
+    if x < l.content.x || x >= l.content.x + l.content.w { return }
+    for i in 0..(l.line_h / 3.0).to_u64() {
+        p.box(rect(x, y + 3.0 * i.to_f32(), 1.5, 2.0), p.t.active)
+    }
+    if s.text_drag.copy { p.icon(rect(x + 2.0, y - 6.0, 13.0, 13.0), "add", p.t.active, 12.0) }
+}

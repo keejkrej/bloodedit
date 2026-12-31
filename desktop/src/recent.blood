@@ -1,0 +1,89 @@
+namespace bloodedit
+
+// Folder and workspace history is independent of files and Ctrl+Tab. Keep
+// the path visible so similarly named workspaces can be distinguished.
+fn Workbench.remember_project(mut s: Workbench, path: str) {
+    if path.is_empty() { return }
+    let list: Vec<str> = [path.clone()]
+    for previous in s.recent_projects {
+        if list.len() >= 30 { break }
+        if !same_path(path, previous) { list.push(previous.clone()) }
+    }
+    s.recent_projects = move list
+}
+
+fn Workbench.recent_items(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    let n = s.recent_projects.len()
+    let workspaces = false
+    for path in s.recent_projects { if path.ends_with(".code-workspace") { workspaces = true; break } }
+    for i in 0..n + s.recent.len() {
+        let project = i < n
+        let path = if project { s.recent_projects[i].clone() } else { s.recent[i - n].clone() }
+        let name = base(path)
+        if project && name.ends_with(".code-workspace") && name.len() > 15 { name = name[..name.len() - 15].clone() }
+        let label = if project && i == 0 { if workspaces { "folders & workspaces" } else { "folders" } } else if !project && i == n { "files" } else { "" }
+        list.push(Choice { title: move name, detail: parent(path), group: label, path: move path, action: .OpenLocation(i) })
+    }
+    move list
+}
+
+fn Workbench.recent_window(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.choices.len() { return }
+    let path = s.choices[index].path.clone()
+    if !(std.sys.Fs.exists(path) ?? false) { s.notice("Cannot open $path"); return }
+    s.window_path = move path
+    s.new_window = true
+    s.cancel()
+}
+
+fn Workbench.open_location(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let n = s.recent_projects.len()
+    if index >= n + s.recent.len() { return }
+    let path = if index < n { s.recent_projects[index].clone() } else { s.recent[index - n].clone() }
+    s.cancel()
+    if !(std.sys.Fs.exists(path) ?? false) { s.notice("Cannot open $path"); return }
+    s.path_choice(path)
+    if index < n && !s.has_file() && !s.home.is_empty() { s.restore(load_profile(s.home)) }
+}
+
+fn Workbench.forget_location(mut s: Workbench, index: u64) {
+    let n = s.recent_projects.len()
+    if index < n { let _ = s.recent_projects.try_remove(index) }
+    else if index < n + s.recent.len() { let _ = s.recent.try_remove(index - n) }
+    s.profile_dirty = true
+    if s.mode == .OpenRecent { s.filter_choices(false) }
+}
+
+test "recent picker keeps project history apart from files and dispatches filtered indices" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-recent")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone() }
+        let a = join(home, "First")
+        let b = join(home, "Second")
+        std.sys.Fs.create_dir(a)?
+        std.sys.Fs.create_dir(b)?
+        let f = join(a, "test.md")
+        std.sys.Fs.write(f, std.bytes.of_str("hello"))?
+        s.folder(a)
+        s.folder(b)
+        s.folder(a)
+        s.remember_recent(f)
+        assert s.recent_projects.len() == 2 && same_path(s.recent_projects[0], a) && s.recent.len() == 1
+        s.on_key(.Char { ch: 114 }, ui.Mods { cmd: true })
+        assert s.mode == .OpenRecent && s.choices.len() == 3 && s.choices[0].group == "folders" && s.selected == 1
+        s.on_text("second")
+        assert s.choices.len() == 1 && s.choices[0].action == .OpenLocation(1)
+        s.accept(0)
+        assert same_path(s.tree.root, b) && s.mode == .Normal && same_path(s.recent_projects[0], b)
+        s.pick(.OpenRecent, "test.md")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.new_window && same_path(s.window_path, f)
+        s.open_location(2)
+        assert s.has_file() && same_path(s.tabs[s.active].path, f)
+        s.forget_location(0)
+        assert s.recent_projects.len() == 1 && s.recent.len() == 1
+        assert s.write_profile() && load_profile(home).projects.len() == 1
+    }
+}

@@ -1,0 +1,90 @@
+// Partial acceptance adapted from vs/editor/contrib/inlineCompletions/browser/model/inlineCompletionsModel.ts.
+// Copyright (c) Microsoft Corporation. Licensed under MIT, see docs/licenses/vscode.txt.
+namespace editor
+
+priv fn inline_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// Accept the current word, or the separators up to the next word. A run
+/// of whitespace terminates the step even when more punctuation follows.
+pub fn next_inline_word(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let word = word_byte(text.byte(0))
+    let i = 0u64
+    while i < text.len() && word_byte(text.byte(i)) == word {
+        if inline_space(text.byte(i)) {
+            while i < text.len() && inline_space(text.byte(i)) { i += 1 }
+            break
+        }
+        let cluster = std.text.cluster_in(text, i, text.len())
+        i = cluster.end
+    }
+    i
+}
+
+pub fn next_inline_line(text: str) -> u64 {
+    let n = text.find("\n") ?? return text.len()
+    n + 1
+}
+
+/// A bounded local provider for explicit requests. Prefer previously typed
+/// lines with the same prefix and indentation-independent matching.
+pub fn Model.inline_candidates(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = m.caret()
+    let row = m.buffer.line_at(pos)
+    let start = m.buffer.start(row)
+    if pos != m.buffer.end(row) || pos - start > 4096 { return move out }
+    let line = m.buffer.slice(start, pos)
+    let prefix = line.trim_start()
+    if prefix.is_empty() { return move out }
+    let lo = start.saturating_sub(262144)
+    let seen = Set.new<str>()
+    for n in 1..std.num.min(row, 4097u64) {
+        let target = row - n
+        let first = m.buffer.start(target)
+        if first < lo { break }
+        let last = m.buffer.end(target)
+        if last - first > 8192 || last - first <= prefix.len() { continue }
+        let candidate = m.buffer.slice(first, last)
+        let text = candidate.trim_start()
+        if text.len() <= prefix.len() || !text.starts_with(prefix) { continue }
+        let suffix = text[prefix.len()..]
+        if suffix.trim().is_empty() || !seen.insert(suffix.clone()) { continue }
+        out.push(suffix.clone())
+        if out.len() == 12 { break }
+    }
+    if out.is_empty() {
+        let stem = m.completion_prefix()
+        if !stem.is_empty() {
+            for word in m.words(stem, 12) {
+                if word.starts_with(stem) && word.len() > stem.len() { out.push(word[stem.len()..].clone()) }
+            }
+        }
+    }
+    move out
+}
+
+test "accept inline words, separators, lines and multibyte grapheme clusters" {
+    let text = "oups = new Map<string, Note[]>();\n\tend"
+    let pos = 0u64
+    for part in ["oups", " ", "= ", "new", " ", "Map", "<", "string", ", ", "Note", "[]>();\n\t", "end"] {
+        let stop = pos + next_inline_word(text[pos..])
+        assert text[pos..stop] == part
+        pos = stop
+    }
+    assert next_inline_word("e\u{301}tat 2") == 6
+    assert next_inline_line("😀\nline") == 5 && next_inline_line("last") == 4
+    assert next_inline_word("") == 0
+}
+
+test "local inline proposals use nearby repeated lines then word completions" {
+    let m = Model.new("\tconst groups = [];\n  const green = 5\nconst green = 5\nconst gr")
+    m.select(Selection.at(m.buffer.len()))
+    let items = m.inline_candidates()
+    assert items.len() == 2 && items[0] == "een = 5" && items[1] == "oups = [];"
+    assert m.insert("\n  grou")
+    let words = m.inline_candidates()
+    assert words.len() == 1 && words[0] == "ps"
+    m.select(Selection.at(4))
+    assert m.inline_candidates().is_empty()
+}

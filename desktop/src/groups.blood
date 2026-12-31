@@ -1,0 +1,258 @@
+namespace bloodedit
+
+// A file has exactly one model. In a split it can be open in either or both
+// groups. The model's primary caret belongs to the last group to focus that
+// file. Its tracked selection follows changes made from the opposite view.
+@derive(Copy)
+struct TabViews {
+    assigned: bool = false
+    right: bool = false
+    shared: bool = false
+    spare: ViewState = ViewState {}
+}
+
+fn Tab.assign_group(mut tab: Tab, right: bool) {
+    tab.views = TabViews { assigned: true, right }
+    tab.model.tracked = .None
+}
+
+fn Tab.view_for(tab: Tab, right: bool) -> ViewState {
+    if !tab.views.shared || tab.views.right == right { return tab.view() }
+    let view = tab.views.spare
+    view.sel = tab.model.tracked ?? view.sel
+    view.top = std.num.clamp(view.top, 1u64, tab.model.buffer.lines())
+    view
+}
+
+fn Tab.focus_view(mut tab: Tab, right: bool) {
+    if !tab.views.assigned { tab.assign_group(right); return }
+    if tab.views.right == right { return }
+    let next = tab.view_for(right)
+    let previous = tab.view()
+    tab.views = TabViews { assigned: true, right, shared: true, spare: previous }
+    tab.model.tracked = .Some(previous.sel)
+    tab.set_view(next, true)
+    tab.preview = false
+}
+
+fn Workbench.in_group(s: Workbench, index: u64, right: bool) -> bool {
+    if index >= s.tabs.len() { return false }
+    if s.split.is_none() { return true }
+    let v = s.tabs[index].views
+    if !v.assigned { return right == s.right }
+    v.shared || v.right == right
+}
+
+fn Workbench.group_members(s: Workbench, right: bool) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..s.tabs.len() { if s.in_group(i, right) { list.push(i) } }
+    move list
+}
+
+fn Workbench.group_neighbor(s: Workbench, index: u64, right: bool) -> Option<u64> {
+    let prior: Option<u64> = .None
+    for i in 0..s.tabs.len() {
+        if i == index || !s.in_group(i, right) { continue }
+        if i > index { return .Some(i) }
+        prior = .Some(i)
+    }
+    prior
+}
+
+fn Workbench.refresh_other(mut s: Workbench) {
+    let .Some(index) = s.split else { return }
+    if index < s.tabs.len() { s.other = s.tabs[index].view_for(!s.right) }
+}
+
+fn Workbench.scroll_other(mut s: Workbench, view: ViewState) {
+    let .Some(index) = s.split else { return }
+    if index >= s.tabs.len() { return }
+    s.other = view
+    if s.tabs[index].views.shared && s.tabs[index].views.right == s.right { s.tabs[index].views.spare = view }
+    else { s.tabs[index].set_view(view) }
+}
+
+fn Workbench.join_groups(mut s: Workbench) {
+    if s.split.is_none() { return }
+    for i in 0..s.tabs.len() {
+        s.tabs[i].views = TabViews {}
+        s.tabs[i].model.tracked = .None
+    }
+    s.split = .None
+    s.right = false
+    s.tab_start = .None
+    s.other_start = .None
+    s.profile_dirty = true
+}
+
+// When dragging a tab, only that editor moves to the new group. A split
+// command instead opens a second view of the existing editor.
+fn Workbench.create_group(mut s: Workbench, other: u64, right: bool) {
+    if !s.has_file() || other >= s.tabs.len() || s.in_merge() || s.tabs[other].merge.is_some() { return }
+    for i in 0..s.tabs.len() { s.tabs[i].assign_group(!right) }
+    s.split = .Some(other)
+    s.right = right
+    let i = s.active
+    if i == other { s.tabs[i].focus_view(right) }
+    else { s.tabs[i].assign_group(right) }
+    s.tabs[i].preview = false
+    s.mark_used()
+    s.refresh_other()
+    s.tab_start = .None
+    s.other_start = .None
+    s.profile_dirty = true
+}
+
+fn Workbench.split_editor(mut s: Workbench) {
+    if !s.has_file() || s.welcome { return }
+    let index = s.active
+    if s.split.is_some() {
+        s.split = .Some(index)
+        s.right = !s.right
+        s.tabs[index].focus_view(s.right)
+        s.refresh_other()
+        s.tab_start = .None
+        s.other_start = .None
+    } else { s.create_group(index, true) }
+    s.mark_used()
+    s.reveal()
+}
+
+fn Workbench.other_group(mut s: Workbench) needs { std.sys.Fs } {
+    let .Some(index) = s.split else { s.split_editor(); return }
+    if index >= s.tabs.len() || !s.has_file() { return }
+    s.split = .Some(s.active)
+    s.right = !s.right
+    s.other_start = s.tab_start
+    s.activate(index)
+}
+
+fn Workbench.focus_group(mut s: Workbench, right: bool) needs { std.sys.Fs } {
+    s.cancel()
+    s.focus_tree = false
+    s.console.focus = false
+    if s.right != right { s.other_group() }
+}
+
+fn Workbench.transfer_editor(mut s: Workbench, right: bool) {
+    if !s.has_file() || s.welcome || s.in_diff() { return }
+    let index = s.active
+    if s.split.is_none() {
+        let other = s.group_neighbor(index, s.right) ?? return
+        s.create_group(other, right)
+    } else if s.right != right {
+        let replacement = s.group_neighbor(index, s.right)
+        if replacement is .Some(next) {
+            s.tabs[index].assign_group(right)
+            s.tabs[index].preview = false
+            s.split = .Some(next)
+            s.right = right
+            s.refresh_other()
+            s.tab_start = .None
+            s.other_start = .None
+        } else { s.join_groups() }
+    }
+    s.profile_dirty = true
+    s.reveal()
+}
+
+fn Workbench.close_editor(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.tabs.len() { return }
+    if !s.in_group(index, s.right) { s.other_group() }
+    if s.split is .Some(other) && s.tabs[index].views.shared {
+        // Closing one view cannot discard edits still open in the other.
+        let next = s.group_neighbor(index, s.right)
+        s.tabs[index].focus_view(!s.right)
+        s.tabs[index].assign_group(!s.right)
+        if next is .Some(neighbor) {
+            if index == s.active { s.activate(neighbor) } else { s.refresh_other() }
+        } else {
+            s.join_groups()
+            s.activate(other)
+        }
+        s.profile_dirty = true
+        return
+    }
+    s.close_tab(index, false)
+}
+
+// Called after the underlying tab was removed. Its index has already
+// disappeared from the shared model array, including from the other strip.
+fn Workbench.after_remove(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if s.tabs.is_empty() {
+        s.join_groups()
+        s.active = 0
+        s.welcome = false
+        s.tree.selected = ""
+        s.symbols.clear()
+        return
+    }
+    let active = if index < s.active { s.active - 1 } else { std.num.min(s.active, s.tabs.len() - 1) }
+    if s.split is .Some(old) {
+        let other = old.saturating_sub(if old > index { 1u64 } else { 0u64 })
+        let left = s.group_members(s.right)
+        let right = s.group_members(!s.right)
+        if left.is_empty() || right.is_empty() {
+            if left.is_empty() { active = std.num.min(other, s.tabs.len() - 1) }
+            s.join_groups()
+        } else {
+            if !left.contains(active) { active = pick_neighbor(left.view_of(), index) }
+            s.split = .Some(if old != index && right.contains(other) { other } else { pick_neighbor(right.view_of(), index) })
+        }
+    }
+    s.activate(active)
+}
+
+priv fn pick_neighbor(items: [u64], removed: u64) -> u64 {
+    for index in items { if index >= removed { return index } }
+    items[items.len - 1]
+}
+
+fn Workbench.close_passive(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if s.split.is_none() || !s.in_group(index, !s.right) { return }
+    if s.tabs[index].views.shared {
+        let next = s.group_neighbor(index, !s.right)
+        s.tabs[index].focus_view(s.right)
+        s.tabs[index].assign_group(s.right)
+        if s.split == .Some(index) {
+            if next.is_none() { s.join_groups() }
+            else { s.split = next; s.refresh_other() }
+        }
+        s.profile_dirty = true
+    } else {
+        if s.tabs[index].model.dirty() { s.other_group() }
+        s.close_tab(index, false)
+    }
+}
+
+fn Workbench.restore_groups(mut s: Workbench, profile: Profile) {
+    if !s.has_file() || profile.other.is_empty() || !same_path(s.tabs[s.active].path, profile.active) { return }
+    let other = for i in 0..s.tabs.len() {
+        if same_path(s.tabs[i].path, profile.other) { break i }
+    } else { return }
+    s.split = .Some(other)
+    s.right = profile.right
+    for i in 0..s.tabs.len() {
+        for saved in profile.files {
+            if !same_path(s.tabs[i].path, saved.path) { continue }
+            s.tabs[i].assign_group(saved.right)
+            if saved.shared is .Some(v) {
+                let anchor = s.tabs[i].model.buffer.offset(v.anchor)
+                let caret = s.tabs[i].model.buffer.offset(v.caret)
+                let selection = editor.Selection { anchor, caret }
+                s.tabs[i].views.shared = true
+                s.tabs[i].views.spare = ViewState {
+                    top: std.num.clamp(v.top, 1u64, s.tabs[i].model.buffer.lines())
+                    left: std.num.min(v.left, 200000u64)
+                    sel: selection
+                }
+                s.tabs[i].model.tracked = .Some(selection)
+            }
+            break
+        }
+    }
+    if !s.in_group(s.active, s.right) || !s.in_group(other, !s.right) { s.join_groups(); return }
+    s.tabs[s.active].focus_view(s.right)
+    s.ratio = std.num.clamp(profile.divider, 100u64, 900u64).to_f32() / 1000.0
+    s.refresh_other()
+}

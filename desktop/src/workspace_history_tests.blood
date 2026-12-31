@@ -1,0 +1,107 @@
+namespace bloodedit
+
+fn linked_replacements() -> Workbench needs { std.sys.Fs } {
+    let s = Workbench {}
+    for value in ["old name", "old alias"] {
+        s.new_file()
+        let i = s.active
+        let key = s.doc_key(i)
+        let _ = s.tabs[i].model.insert(value)
+        s.tabs[i].model.mark_saved()
+        s.review.push(Revision { path: "", document: key, before: value.clone(),
+            edits: [editor.Edit { lo: 0, hi: 3, text: "new" }] })
+    }
+    s.review_title = "Replace old with new"
+    s.mode = .Review
+    s.apply_review()
+    s
+}
+
+test "linked replacements undo all, redo from the other document and split on explicit choice" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = linked_replacements()
+        assert s.tabs.len() == 2 && s.active == 1
+        assert s.tabs[0].model.buffer.text() == "new name" && s.tabs[1].model.buffer.text() == "new alias"
+        s.command(.ChooseUndo)
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert s.mode == .ConfirmUndo && p.hit(l.w * 0.5 - 90.0, l.h * 0.5 + 44.0) == .UndoAll
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && s.tabs[0].model.dirty() && s.tabs[1].model.dirty()
+        s.command(.Undo)
+        assert !s.tabs[0].model.dirty() && !s.tabs[1].model.dirty()
+        assert s.tabs[0].model.buffer.text() == "old name" && s.tabs[1].model.buffer.text() == "old alias"
+        s.activate(0)
+        s.command(.Redo)
+        assert s.tabs[0].model.dirty() && s.tabs[1].model.dirty()
+        s.command(.ChooseUndo)
+        s.on_key(.Tab, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && !s.tabs[0].model.dirty() && s.tabs[1].model.dirty()
+        s.activate(1)
+        s.command(.Undo)
+        assert s.mode == .Normal && !s.tabs[1].model.dirty()
+        s.command(.Redo)
+        assert !s.tabs[0].model.dirty() && s.tabs[1].model.dirty()
+    }
+}
+
+test "linked replacements validate all stack tops before and after the undo prompt" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = linked_replacements()
+        s.command(.ChooseUndo)
+        assert s.mode == .ConfirmUndo
+        let _ = s.tabs[0].model.insert("!")
+        s.command(.UndoAll)
+        assert s.tabs[0].model.buffer.text() == "new name!" && s.tabs[1].model.buffer.text() == "new alias"
+        s.activate(0)
+        s.command(.Undo)
+        s.command(.ChooseUndo)
+        assert s.mode == .ConfirmUndo
+        s.command(.UndoAll)
+        let _ = s.tabs[1].model.insert("?")
+        s.command(.Redo)
+        assert s.tabs[0].model.buffer.text() == "new name" && s.tabs[1].model.buffer.text() == "old alias?"
+        assert s.transactions.items.is_empty()
+        let other = linked_replacements()
+        other.close_tab(0, true)
+        other.command(.Undo)
+        assert other.mode == .Normal && other.tabs.len() == 1 && !other.tabs[0].model.dirty()
+    }
+}
+
+test "nested search results return after grouped undo and vanish again on redo" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-edit-search")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let sub = join(root, "src")
+        std.sys.Fs.create_dir(sub)?
+        std.sys.Fs.write(join(root, "readme.md"), std.bytes.of_str("Note"))?
+        std.sys.Fs.write(join(sub, "index.ts"), std.bytes.of_str("Note and Note"))?
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.ReplaceFiles)
+        s.on_text("Note")
+        for _ in 0..10u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 3 && !s.index_busy()
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("Card")
+        s.command(.PreviewReplace)
+        assert s.review_compact
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.w * 0.5 + 122.0, l.h * 0.5 + 29.0) == .ApplyReview
+        assert p.hit(l.w * 0.5 - 140.0, l.h * 0.5 + 29.0) == .ReviewDetails
+        s.on_key(.Tab, ui.Mods {})
+        assert !s.review_compact && s.review.len() == 2
+        s.command(.ApplyReview)
+        for _ in 0..10u64 { if s.index_busy() { s.advance_index() } }
+        assert s.tabs.len() == 2 && s.work.results.is_empty()
+        s.command(.Undo)
+        s.refresh_edited_results()
+        assert s.work.results.len() == 3 && s.tabs[0].search_marks.len() + s.tabs[1].search_marks.len() == 3
+        s.command(.Redo)
+        s.refresh_edited_results()
+        assert s.work.results.is_empty()
+    }
+}

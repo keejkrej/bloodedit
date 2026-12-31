@@ -1,0 +1,139 @@
+namespace bloodedit
+
+// Resolve proportional input positions in the native font. Prefixes before
+// the edit are reusable, including after appending to a long search string.
+@derive(Copy)
+struct FieldPoint {
+    byte: u64
+    x: f32
+}
+
+struct FieldWidths {
+    text: str = ""
+    points: Vec<FieldPoint> = []
+}
+
+struct FieldPair {
+    primary: FieldWidths = FieldWidths {}
+    other: FieldWidths = FieldWidths {}
+}
+
+fn FieldWidths.update(mut field: FieldWidths, model: editor.Model, mut meter: TextMeter) -> bool needs { ui.WindowHost } {
+    if model.buffer.len() > 1024 || model.buffer.lines() != 1 { return false }
+    let text = model.buffer.line(1)
+    if text == field.text { return false }
+    let common: u64 = 0
+    while common < field.text.len() && common < text.len() && text.byte(common) == field.text.byte(common) { common += 1 }
+    // Back up over the last grapheme in case a combining mark was added.
+    while !field.points.is_empty() && field.points[field.points.len() - 1].byte >= common {
+        let _ = field.points.pop() ?? break
+    }
+    let i = if field.points.is_empty() { 0u64 } else { field.points[field.points.len() - 1].byte }
+    while i < text.len() {
+        let next = model.buffer.next(i)
+        if next <= i || next > text.len() { field.points.clear(); return false }
+        let x = meter.measure(text[0..next].clone(), 13.0, ui.FACE_REGULAR)
+        field.points.push(FieldPoint { byte: next, x })
+        i = next
+    }
+    field.text = move text
+    true
+}
+
+fn Workbench.measure_fields(mut s: Workbench) -> bool needs { ui.WindowHost } {
+    if s.host == 0 || s.mode == .RenameSymbol || s.mode == .DebugInput { return false }
+    if s.mode == .Normal || s.mode is .Menu(_) || is_dialog(s.mode) {
+        s.inputs = FieldPair {}
+        return false
+    }
+    let meter = TextMeter { host: s.host }
+    let primary = s.inputs.primary.update(s.prompt, mut meter)
+    let other = if s.keymap.condition { s.inputs.other.update(s.keymap.condition_text, mut meter) }
+        else { s.inputs.other.update(s.replacement, mut meter) }
+    primary || other
+}
+
+fn FieldWidths.advance(field: FieldWidths, byte: u64) -> f32 {
+    if byte == 0 { return 0.0 }
+    for p in field.points { if p.byte >= byte { return p.x } }
+    if field.points.is_empty() { 0.0 } else { field.points[field.points.len() - 1].x }
+}
+
+fn FieldWidths.start(field: FieldWidths, caret: u64, width: f32) -> FieldPoint {
+    let edge = field.advance(caret) - std.f32.max(1.0, width - 18.0)
+    if edge > 0.0 { for pt in field.points { if pt.x >= edge { return pt } } }
+    FieldPoint { byte: 0, x: 0.0 }
+}
+
+fn FieldWidths.hit(field: FieldWidths, model: editor.Model, dx: f32, width: f32) -> u64 {
+    if field.points.is_empty() || field.text != model.buffer.line(1) {
+        let col = (std.f32.max(0.0, dx) / 7.15 + 0.5).to_u64()
+        return model.hit(1, col + field_offset(model, width))
+    }
+    let at = field.start(model.caret(), width)
+    let x = at.x + std.f32.max(0.0, dx)
+    let prev = at
+    for pt in field.points {
+        if pt.byte <= at.byte { continue }
+        if x < (pt.x + prev.x) * 0.5 { return prev.byte }
+        prev = pt
+    }
+    prev.byte
+}
+
+fn draw_measured_field(mut p: Surface, at: ui.Rect, m: editor.Model, index: u64, text: str, prefix: str,
+    focused: bool, pad: f32) -> bool {
+    if text.is_empty() || text.len() > 1024 { return false }
+    let field = if index == 1 || index == 3 || index == 6 { p.inputs.other } else { p.inputs.primary }
+    if field.points.is_empty() || text != field.text { return false }
+    let t = p.t
+    let x = at.x + 8.0
+    let offset = prefix.len().to_f32() * 7.15
+    let width = at.w - pad
+    let start = field.start(m.caret(), width - offset)
+    let anchor = field.advance(m.primary().anchor)
+    let caret = field.advance(m.caret())
+    let a = x + offset + std.f32.min(anchor, caret) - start.x
+    let b = x + offset + std.f32.max(anchor, caret) - start.x
+    let selected = !m.primary().empty()
+    if focused && selected {
+        let left = std.f32.max(x + offset, a)
+        let right = std.f32.min(at.x + width - 6.0, b)
+        p.box(rect(left, at.y + 3.0, right - left, at.h - 6.0), t.selection)
+    }
+    if !prefix.is_empty() { p.text(rect(x, at.y, 13.0, at.h), prefix, t.active) }
+    p.owned_text(rect(x + offset, at.y, width - offset - 12.0, at.h), text[start.byte..].clone(), t.text)
+    if focused {
+        let cursor = x + offset + caret - start.x
+        p.box(rect(cursor, at.y + 4.0, 1.0, at.h - 8.0), t.active)
+    }
+    true
+}
+
+test "input fields reuse measured prefixes and keep pointer hits on full graphemes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let field = FieldWidths {}
+        let meter = TextMeter {}
+        let m = editor.Model.new("a😀e")
+        assert field.update(m, mut meter) && field.points.len() == 3
+        assert !field.update(m, mut meter)
+        let end = m.buffer.len()
+        m.select(editor.Selection.at(end))
+        let _ = m.insert("́", true)
+        assert field.update(m, mut meter)
+        assert field.points.len() == 3 && field.points[2].byte == 8
+        assert field.hit(m, 0.0, 100.0) == 0
+        assert field.hit(m, field.points[0].x, 100.0) == 1
+        assert field.hit(m, field.points[1].x, 100.0) == 5
+        assert field.hit(m, 300.0, 100.0) == 8
+        let first = field.start(m.caret(), 26.0)
+        assert first.byte == 5
+        assert field.hit(m, 0.0, 26.0) == 5
+        assert field.hit(m, 24.0, 26.0) == 8
+        m.select_all()
+        let _ = m.insert("x", true)
+        assert field.update(m, mut meter)
+        assert field.points.len() == 1 && field.points[0].byte == 1
+        assert field.update(editor.Model.new(""), mut meter) && field.points.is_empty()
+    }
+}

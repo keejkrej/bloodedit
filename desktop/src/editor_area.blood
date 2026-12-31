@@ -1,0 +1,272 @@
+namespace bloodedit
+
+fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool = true) {
+    if tab.extension is .Some(page) { draw_extension_page(s, l.area, page, mut p, focused); return }
+    if tab.preferences is .Some(page) { draw_preferences_tab(s, l, page, mut p, focused); return }
+    if tab.picture is .Some(pic) { draw_picture(s, tab, pic, l.area, mut p, focused); return }
+    if tab.markdown is .Some(m) {
+        let index = if focused { s.active } else { s.split ?? return }
+        draw_markdown(s, index, m, l.area, mut p)
+        return
+    }
+    if focused && tab.comparison is .Some(d) && !d.inline { draw_comparison(s, tab, d, l, mut p); return }
+    let cfg = s.document_options(tab)
+    let t = p.t
+    t.guides = cfg.editor.guides
+    t.colorize = cfg.editor.brackets
+    let area = l.area
+    let c = l.content
+    let view = if focused { tab.view() } else { s.other }
+    let count = tab.model.buffer.lines()
+    let current = tab.model.buffer.line_at(view.sel.caret)
+    let rows = viewport(tab, view, l, s.wrapped(tab))
+    let offside = t.guides && s.addons.fold_rules(language_id(tab.language_file())).offside
+    let guides = editor.GuideCache.new(tab.model.tab_size, offside)
+    let guide = editor.ActiveGuide {}
+    if t.guides && cfg.editor.active_guides && !rows.is_empty() {
+        let first = rows[0].line
+        let last = rows[rows.len() - 1].line
+        if current + 1 >= first && current <= last + 1 {
+            guide = guides.active(tab.model.buffer, current, first, last)
+        }
+    }
+    let inline_text = focused && s.inline_visible()
+    let inline_space = 0.0f32
+    let zone = if focused { s.location_zone(l) } else { ViewZone {} }
+    let words = focused && cfg.editor.occurrences && s.mode == .Normal && !s.focus_tree && !s.in_terminal()
+    let provider = words && s.provider_highlights(tab)
+    let matches = provider && s.ls.highlights.query.matches(tab)
+    let word = if words && (!provider || matches && s.ls.highlights.query.fallback) { tab.active_word() } else { "" }
+    let pairs = tab.active_pairs()
+    if tab.search_page is .Some(page) { draw_document_header(s, l, page, mut p, focused) }
+    let searching = (tab.search_page.is_some() || (s.side_visible && s.side == .Search)) && !tab.search_marks.is_empty()
+    let light = focused && (s.mode == .Normal || s.mode == .Marker || s.mode == .WorkspaceSearch || s.mode == .Change || s.mode == .References) && !s.focus_tree && !s.in_terminal() && !s.assist.visible() && tab.model.selections.len() == 1 && tab.can_fix()
+    let bulb_row = if light && current < count && tab.model.buffer.end(current + 1) == tab.model.buffer.start(current + 1) {
+        current + 1
+    } else { current }
+    let first = std.num.min(count, view.top)
+    let track = l
+    track.content.y -= l.find_space
+    track.content.h += l.find_space
+    let map_rows = if l.map_w > 0.0 { (track.content.h / 2.0).to_u64() } else { 0u64 }
+    let projection = s.projections[if focused { 0u64 } else { 1u64 }]
+    let total = projection.total(count)
+    let top = std.num.min(total, projection.row(first, view.sub))
+    let start_row = if total > map_rows { 1 + (top - 1) * (total - map_rows) / total } else { 1u64 }
+    let end_row = std.num.min(total, start_row + map_rows - 1)
+    let map_first = projection.location(start_row).top
+    let map_last = projection.location(end_row).top
+    let lexer = syntax.start(language(tab.language_file()))
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let colors = ColorState.new(tab.language_file())
+    let markdown = tab.is_markdown()
+    let markup = MarkdownTokens {}
+    let xml = xml_source(tab.language_file())
+    let tags = XmlTokens {}
+    p.target(rect(area.x, c.y, area.w, c.h), if focused { .Edit } else { .OtherEdit })
+    p.target(rect(area.x, c.y, l.gutter, c.h), if focused { .Gutter } else { .OtherGutter })
+    let from = if map_rows > 0 { std.num.min(first, map_first) } else { first }
+    let last = if rows.is_empty() { first } else { rows[rows.len() - 1].line }
+    let stop = if map_rows > 0 { std.num.max(last, map_last) } else { last }
+    let line = from - std.num.min(100u64, from - 1)
+    let selections = tab.visible_selections(view, focused, first, last)
+    let mark_start: u64 = 0
+    let find_start: u64 = 0
+    let sel_idx: u64 = 0
+    let slot: u64 = 0
+    while line <= stop {
+        if !projection.folds.is_empty() && !projection.contains(line) {
+            let next = projection.location(projection.row(line, count) + 1)
+            if next.top > line + 100 { line = next.top - 100 }
+        }
+        if line > map_last && slot < rows.len() && rows[slot].line > line + 100 { line = rows[slot].line - 100 }
+        let start = tab.model.buffer.start(line)
+        let end = tab.model.buffer.end(line)
+        let long = end - start > editor.LONG_LINE
+        let limit = if long { start + 512 } else { std.num.min(end, start + std.num.max(4096u64, (view.left + l.columns + 1) * 4)) }
+        if !long && s.wrapped(tab) && slot < rows.len() && rows[slot].line == line { limit = end }
+        while limit > start && !tab.model.buffer.boundary(limit) { limit -= 1 }
+        let text = tab.model.buffer.slice(start, limit)
+        spans.clear()
+        let prose = !long && markdown && markup.line(text, mut lexer, mut colors, mut spans)
+        if long { spans.push(syntax.Span { start: 0, end: text.len(), tone: .Plain }) }
+        else if tab.search_page is .Some(page) { search_line_tokens(page, line, text, mut spans) }
+        else if xml { tags.line(text, mut spans) }
+        else if !markdown { syntax.lex_line(mut lexer, text, mut spans) }
+        if map_rows > 0 && line >= map_first && line <= map_last && projection.contains(line) {
+            let row = projection.row(line)
+            let wrapped = projection.row(line, 1) != row
+            if wrapped {
+                let bands = tab.lines_at(line, l, true, 0)
+                for i in 0..bands.len() {
+                    if row + i > end_row { break }
+                    if row + i >= start_row { paint_map_line(mut p, track, text, spans, row + i - start_row, tab.model.tab_size, bands[i]) }
+                }
+            } else if row >= start_row && row <= end_row {
+                paint_map_line(mut p, track, text, spans, row - start_row, tab.model.tab_size)
+            }
+        }
+        if !long && line <= last {
+            if tab.search_page.is_some() && spans.len() == 1 && spans[0].tone == .Info {
+                runs.clear()
+                runs.push(InkSpan { lo: 0, hi: text.len(), ink: if t.light { 0x0451a5 } else { 0x9cdcfe }, kind: .Info })
+            }
+            else if !s.grammars.colored(tab, line, text, t, focused, mut colors, mut runs) {
+                if xml { xml_colors(spans, t, mut runs) }
+                else if prose { markdown_colors(spans, t, mut runs) }
+                else { color_runs(text, spans, t, mut colors, mut runs) }
+            }
+            if cfg.editor.semantic { s.overlay_semantic(tab, line, t, mut runs) }
+            if l.swatch > 0.0 && !tab.colors.entries.is_empty() { tab.inject_colors(line, start, mut runs) }
+            if l.hint_gap > 0.0 && !tab.inlays.hints.is_empty() { tab.inject_inlays(line, start, mut runs) }
+        }
+        while slot < rows.len() && rows[slot].line == line {
+            let row = rows[slot]
+            let y = c.y + slot.to_f32() * l.line_h + row.extra + inline_space - zone.shift
+            slot += 1
+            if inline_space > 0.0 && y + l.line_h > c.y + c.h { continue }
+            if y < c.y { continue }
+            if zone.space > 0.0 && y + l.line_h * 0.5 >= zone.box.y {
+                y += zone.space
+                if y + l.line_h > c.y + c.h { continue }
+            }
+            while sel_idx < selections.len() && selections[sel_idx].hi() < start { sel_idx += 1 }
+            let sel_end = sel_idx
+            let active = false
+            let empty = false
+            while sel_end < selections.len() && selections[sel_end].lo() <= end {
+                let sel = selections[sel_end]
+                if sel.caret >= start && sel.caret <= end && col_in_band(row.band, tab.model.visual(sel.caret), l.columns) {
+                    active = true
+                    if sel.empty() { empty = true }
+                }
+                sel_end += 1
+            }
+            if focused && s.preview_jump.line == line { p.box(rect(c.x, y, c.w, l.line_h), if t.light { 0xf0f0f0u32 } else { 0x222324u32 }) }
+            else if tab.merge.is_none() && cfg.editor.highlight && (empty || (active && is_find(s.mode))) { p.box(rect(c.x, y, c.w, l.line_h), t.current) }
+            if cfg.numbers && tab.search_page.is_none() && row.sub == 0 {
+                p.text(rect(area.x + 3.0, y, l.gutter - 28.0, l.line_h), line_label(line, current, cfg.editor.line_style),
+                    if active { t.code } else { t.line_number }, l.font, l.face, .Right)
+            }
+            if row.sub == 0 && cfg.editor.fold_highlight && tab.is_folded(line) {
+                let fill = if active && cfg.editor.highlight && empty { t.folded_active } else { t.folded }
+                p.box(rect(c.x, y, c.w, l.line_h), fill)
+            }
+            if row.sub == 0 && focused && line < count && cfg.editor.folding && cfg.editor.fold_controls != 2 {
+                let folded = tab.is_folded(line)
+                let arrow = rect(c.x - 20.0, y, 17.0, l.line_h)
+                if folded || tab.can_fold(line, text) {
+                    p.target(arrow, .Fold(line))
+                    if folded || cfg.editor.fold_controls == 1 || s.hover == .Gutter || s.hover is .Fold(_) {
+                        p.icon(arrow, if folded { "chevron-right" } else { "chevron-down" }, t.secondary, 14.0)
+                    }
+                }
+            }
+            if tab.merge.is_some() { paint_merge_result(tab, row, l, y, mut p) }
+            else {
+                if row.lens > 0.0 { paint_code_lens(tab, row, text, l, y, focused, true, mut p) }
+                paint_conflict(s, tab, row, text, l, y, focused, mut p)
+            }
+            paint_changes(tab, row, l, y, focused, mut p)
+            if searching {
+                while mark_start < tab.search_marks.len() && tab.search_marks[mark_start].selection.hi() < start { mark_start += 1 }
+                let index = mark_start
+                while index < tab.search_marks.len() && tab.search_marks[index].line <= line {
+                    let hit = tab.search_marks[index].selection
+                    let ink = if t.light { 0xb9dbefu32 } else if active { 0x264654u32 } else { 0x1d3d4bu32 }
+                    highlight(mut p, l, tab, row, y, hit, ink)
+                    index += 1
+                }
+            }
+            if focused {
+                draw_debug_gutter(s, l, tab, row, y, mut p)
+                if s.mode == .References { s.paint_references(tab, l, row, y, mut p) }
+                if matches && !s.ls.highlights.query.uses.is_empty() {
+                    s.ls.highlights.query.paint(mut p, l, tab, row, y, active && empty && cfg.editor.highlight)
+                } else if text.len() <= 16384 { draw_word(mut p, l, tab, row, y, text, word) }
+                for found in pairs { draw_pair(mut p, l, tab, row, y, found) }
+                if s.find_scope is .Some(scope) { highlight(mut p, l, tab, row, y, scope, t.word) }
+                while find_start < s.hits.len() && s.hits[find_start].hi() < start { find_start += 1 }
+                for k in find_start..s.hits.len() {
+                    let hit = s.hits[k]
+                    if hit.lo() > end { break }
+                    let matched = if !is_find(s.mode) { t.focus } else if t.light { 0xb9dbefu32 } else { 0x1d3d4bu32 }
+                    highlight(mut p, l, tab, row, y, hit, matched)
+                }
+                for idx in sel_idx..sel_end {
+                    let sel = selections[idx]
+                    if is_find(s.mode) && s.selected < s.hits.len() && sel == s.hits[s.selected] {
+                        highlight(mut p, l, tab, row, y, sel, if t.light { t.selection } else { 0x285669 }, if t.light { t.focus } else { 0x3994bc })
+                    } else { highlight(mut p, l, tab, row, y, sel, t.selection) }
+                }
+            } else if tab.model.buffer.boundary(view.sel.lo()) && tab.model.buffer.boundary(view.sel.hi()) {
+                highlight(mut p, l, tab, row, y, view.sel, t.selected)
+            }
+            if long { draw_long_line(mut p, l, tab, row, y, l.font, cfg.whitespace, focused) }
+            else {
+                let info = LineGuides {}
+                if t.guides {
+                    info.depth = guides.level(tab.model.buffer, line)
+                    if line >= guide.first && line <= guide.last { info.active = guide.level }
+                }
+                paint_line(mut p, l, tab, text, runs, row, y, l.font, cfg.whitespace, focused, 0, .Some(info))
+            }
+            if inline_text && line == current && row.band.final_row { inline_space = draw_inline(s, tab, l, row, y, mut p) }
+            draw_squiggles(tab, row, l, y, mut p)
+            if light && row.line == bulb_row && row.sub == 0 {
+                let x = if bulb_row != current { c.x } else { c.x - 19.0 }
+                let bulb = rect(x, y, 17.0, l.line_h)
+                if p.hover == .QuickFix { p.box(bulb, t.hover, 4.0) }
+                p.icon(bulb, "lightbulb", if t.light { 0x8a6700 } else { 0xffcc00 }, 16.0)
+                p.target(bulb, .QuickFix)
+            }
+            if s.drag == .TextMove && s.text_drag.moved && focused != s.text_drag.other {
+                paint_drop(s, tab, l, row, y, mut p)
+            } else if focused && (!cfg.editor.blink || !s.cursor_hidden || s.mode != .Normal || s.render) && !s.in_terminal() && !s.focus_tree && (s.mode == .Normal || is_find(s.mode)) {
+                for idx in sel_idx..sel_end { paint_caret(mut p, l, row, tab, y, selections[idx].caret, s.mark, l.font, cfg.editor.cursor) }
+            }
+        }
+        line += 1
+    }
+    if l.map_w > 0.0 { p.target(rect(c.x + c.w, track.content.y, l.map_w, track.content.h), if focused { .Minimap } else { .OtherMap }) }
+    draw_sticky(s, tab, l, view, focused, mut p)
+    if focused && is_find(s.mode) { paint_result_marks(tab, s.find_marks, track, projection, start_row, end_row, mut p) }
+    else if searching { paint_result_marks(tab, tab.search_marks, track, projection, start_row, end_row, mut p) }
+    draw_scrollbars(s, tab, view, track, rows, focused, mut p)
+    paint_change_ruler(tab, l, projection, mut p)
+    if cfg.editor.merge_colors { paint_conflict_ruler(tab, l, projection, mut p) }
+    if focused {
+        if tab.merge.is_some() { draw_merge_editor(s, tab, l, mut p) }
+        else { draw_merge_button(s, tab, l, mut p) }
+    }
+    let map_hit: Action = if focused { .Minimap } else { .OtherMap }
+    if total > l.rows && l.map_w > 0.0 && (s.hover == map_hit || s.drag == map_hit) {
+        p.box(rect(c.x + c.w, c.y + (top - start_row).to_f32() * 2.0, l.map_w, l.rows.to_f32() * 2.0), t.secondary, 0.0, 0, 0.25)
+    }
+}
+
+fn draw_split(s: Workbench, l: Layout, mut p: Surface) {
+    let .Some(index) = s.split else { return }
+    if index >= s.tabs.len() || l.other.w == 0.0 { return }
+    let t = p.t
+    let tab = s.tabs[index]
+    let r = l.other
+    p.target(r, .SwitchGroup)
+    p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, TABS - 1.0), t.tabstrip, 6.0)
+    p.box(rect(r.x + 1.0, r.y + 9.0, r.w - 2.0, TABS - 9.0), t.tabstrip)
+    draw_group_tabs(s, l, true, mut p)
+    p.button(rect(r.x + r.w - 28.0, r.y + 5.0, 23.0, 24.0), "ellipsis", .Menu(17))
+    if tab.lang == "welcome" {
+        draw_welcome(s, s.inactive_layout(l), mut p)
+        p.target(rect(r.x, r.y + TABS, r.w, r.h - TABS), .SwitchGroup)
+    } else {
+        if tab.search_page.is_none() && tab.preferences.is_none() && tab.extension.is_none() { draw_crumbs(s, tab, r, mut p, false) }
+        draw_editor(s, tab, s.inactive_layout(l), mut p, false)
+    }
+    let divider = std.f32.max(r.x, l.area.x) + 1.0
+    p.box(rect(divider, r.y + 1.0, 1.0, r.h - 2.0), t.edge)
+    let gap = rect(divider - GAP * 0.5, r.y + 2.0, GAP, r.h - 4.0)
+    if s.drag == .ResizeGroup || s.hover == .ResizeGroup { p.box(gap, t.focus, 2.0) }
+    p.target(gap, .ResizeGroup)
+}

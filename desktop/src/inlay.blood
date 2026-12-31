@@ -1,0 +1,122 @@
+namespace bloodedit
+
+// The inlay is attached to a validated UTF-16 position, but lives entirely
+// outside the buffer. Its width is measured in cells plus optional padding.
+struct InlayHint {
+    offset: u64
+    line: u64
+    column: u64
+    label: str
+    kind: u64 = 0
+    before: bool = false
+    after: bool = false
+    tooltip: str = ""
+    edits: Vec<editor.Edit> = []
+    cells: u64 = 0
+    order: u64 = 0
+}
+
+struct InlayPage {
+    serial: u64 = 0
+    version: u64 = 0
+    hints: Vec<InlayHint> = []
+}
+
+fn InlayPage.first(page: InlayPage, line: u64) -> u64 {
+    let lo = 0u64
+    let hi = page.hints.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if page.hints[mid].line < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn inlay_order(a: InlayHint, b: InlayHint) -> Ordering {
+    if a.offset == b.offset { return a.order.cmp(b.order) }
+    a.offset.cmp(b.offset)
+}
+
+fn hint_label(label: std.json.Value, mut tooltip: str) -> str {
+    if label.is_str() { return label.as_str() ?? "" }
+    if !label.is_array() || label.len() > 256 { return "" }
+    let text = ""
+    for i in 0..label.len() {
+        let .Some(part) = label.at_view(i) else { continue }
+        if tooltip.is_empty() { tooltip = wire_text(field(part, "tooltip")) }
+        text.push(string_field(part, "value"))
+        if text.len() > 4096 { return "" }
+    }
+    text
+}
+
+fn parse_inlays(model: editor.Model, list: std.json.Value, first: u64, last: u64, maximum: u64) -> Vec<InlayHint> {
+    let hints: Vec<InlayHint> = []
+    if !list.is_array() || list.len() > 8192 { return move hints }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(pos) = parse_wire_position(field(item, "position")) else { continue }
+        if pos.line < first || pos.line > last || pos.line > model.buffer.lines() ||
+            model.buffer.end(pos.line) - model.buffer.start(pos.line) > 8192 { continue }
+        let offset = model.buffer.offset(pos)
+        if model.buffer.position(offset) != pos { continue }
+        let column = model.visual(offset)
+        if model.hit(pos.line, column) != offset { continue }
+        let tip = wire_text(field(item, "tooltip"))
+        let label = hint_label(field(item, "label"), mut tip)
+        if label.is_empty() || label.len() > 4096 || label.contains("\n") || label.contains("\r") || label.contains("\x00") { continue }
+        let edits: Vec<editor.Edit> = []
+        if item.get_view("textEdits") is .Some(changes) && changes.len() <= 64 {
+            edits = language_edits(model, changes) ?? []
+        }
+        hints.push(InlayHint {
+            offset, column, line: pos.line, order: i, kind: number_field(item, "kind") ?? 0
+            before: read_bool(item, "paddingLeft", false), after: read_bool(item, "paddingRight", false)
+            label: label.replace("\t", " "), tooltip: limited(tip, 1024), edits: move edits
+        })
+    }
+    hints.sort_by(inlay_order)
+    // Match Code OSS inlayHintsController.ts (Microsoft, MIT). The length
+    // budget applies to all labels on a logical line, including label parts.
+    let used = 0u64
+    let line = 0u64
+    let rendered: Vec<InlayHint> = []
+    for hint in move hints {
+        if line != hint.line { line = hint.line; used = 0 }
+        if maximum != 0 && used > maximum { continue }
+        let count = editor.utf16_len(hint.label)
+        if maximum != 0 && count + used > maximum {
+            let at = editor.column_byte(hint.label, maximum + 1 - used)
+            if hint.tooltip.is_empty() { hint.tooltip = hint.label.clone() }
+            hint.label = "${hint.label[0..at]}…"
+        }
+        used += count
+        hint.cells = editor.display_width(hint.label, model.tab_size)
+        if hint.cells > 0 { rendered.push(move hint) }
+    }
+    move rendered
+}
+
+fn Workbench.inlay_tip(s: Workbench, index: u64) -> str {
+    if !s.has_file() || index >= s.tabs[s.active].inlays.hints.len() { return "" }
+    let hint = s.tabs[s.active].inlays.hints[index]
+    let text = if !hint.tooltip.is_empty() { single_line(hint.tooltip) } else { hint.label.clone() }
+    if !hint.edits.is_empty() { text.push("   ·   Double-click to insert") }
+    text
+}
+
+fn Workbench.accept_inlay(mut s: Workbench, index: u64) {
+    if !s.has_file() || !s.active_options().editor.inlay { return }
+    let i = s.active
+    if !s.tabs[i].editable_source() || s.tabs[i].model.version != s.tabs[i].inlays.version ||
+        index >= s.tabs[i].inlays.hints.len() { return }
+    let edits = s.tabs[i].inlays.hints[index].edits.clone()
+    if edits.is_empty() { return }
+    if s.tabs[i].model.apply(move edits) {
+        let sel = s.tabs[i].model.primary()
+        s.tabs[i].model.finish_edit(sel)
+        s.hover = .None
+        s.tooltip = ""
+        s.changed()
+    }
+}

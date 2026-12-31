@@ -1,0 +1,86 @@
+namespace editor
+
+test "add cursors to edges clamps short lines and keeps the primary line" {
+    let m = Model.new("a\nab💡d\nabcd\n")
+    m.select(Selection { anchor: 4, caret: 8 })
+    assert m.cursors_to_edge(false)
+    assert m.selections.len() == 2 && m.selected() == "💡"
+    assert m.selections[1] == Selection.at(1)
+    assert m.cursors_to_edge(true)
+    assert m.selections.len() == 3 && m.selections[2] == Selection.at(m.buffer.len())
+    assert m.insert("!")
+    assert m.buffer.text() == "a\nab!d\nab!\n!"
+    assert m.undo() && m.selected() == "💡" && m.selections.len() == 3
+}
+
+test "line-end selections include a partial last line but skip the empty tail" {
+    let m = Model.new("ab\n\n1234\nlast")
+    assert !m.cursors_at_line_ends()
+    m.select(Selection { anchor: 6, caret: 1 })
+    assert m.cursors_at_line_ends() && m.selections.len() == 3
+    assert m.insert("!")
+    assert m.buffer.text() == "ab!\n!\n12!34\nlast"
+    assert m.undo()
+    m.select(Selection { anchor: 0, caret: 9 })
+    assert m.cursors_at_line_ends() && m.selections.len() == 3
+    assert m.selections[2].caret == 8
+}
+
+test "column selection respects tabs, wide glyphs, short rows and reverse drags" {
+    let m = Model.new("    aa\n\t💡\nx\n    bb")
+    assert m.column_select(4, 6, 1, 4)
+    assert m.selections.len() == 3 && m.selected() == "bb"
+    assert m.insert("!")
+    assert m.buffer.text() == "    !\n\t!\nx\n    !"
+    assert m.undo()
+    assert m.column_select(1, 4, 4, 4)
+    assert m.selections.len() == 3 && m.primary().empty()
+}
+
+test "previous occurrence wraps around while skip moves just the last cursor" {
+    let m = Model.new("red + red + red")
+    assert m.previous_occurrence() && m.previous_occurrence()
+    assert m.selections[1].lo() == 12 && m.skip_occurrence(true)
+    assert m.selections.len() == 2 && m.selections[1].lo() == 6
+    assert m.skip_occurrence(false) && m.selections[1].lo() == 12
+    assert m.insert("青") && m.buffer.text() == "青 + red + 青"
+}
+
+test "comment, indent and redo preserve distinct cursors when two share a line" {
+    let m = Model.new("a + b\nkeep me\n\tc")
+    assert m.add_cursor(Selection.at(4))
+    assert m.add_cursor(Selection.at(15))
+    let original = m.selections.clone()
+    assert m.line_comment("//", .Add)
+    assert m.buffer.text() == "// a + b\nkeep me\n\t// c"
+    assert m.selections == [Selection.at(3), Selection.at(7), Selection.at(21)]
+    let commented = m.selections.clone()
+    assert m.undo() && m.selections == original
+    assert m.redo() && m.selections == commented
+    assert m.line_comment("//", .Remove) && m.selections == original
+    assert !m.line_comment("//", .Remove)
+    assert m.indent_lines(false) && m.buffer.text() == "    a + b\nkeep me\n    \tc"
+    assert m.indent_lines(true) && m.selections == original
+}
+
+test "selected lines share the minimum indent and the final line at column 1 stays out" {
+    let m = Model.new("    if (ok)\n        fire()\n\n    return\nend")
+    let at = m.buffer.start(5)
+    m.select(Selection { anchor: at, caret: 0 })
+    assert m.toggle_comment("//")
+    assert m.buffer.text() == "    // if (ok)\n    //     fire()\n\n    // return\nend"
+    assert m.primary().anchor == m.buffer.start(5) && m.primary().caret == 0
+    assert m.toggle_comment("//")
+    assert m.buffer.text() == "    if (ok)\n        fire()\n\n    return\nend"
+    assert m.primary() == Selection { anchor: at, caret: 0 }
+}
+
+test "toggle removes a second cursor and duplicate selects the inserted copy" {
+    let m = Model.new("plain\n🌍")
+    assert m.toggle_cursor(6) && m.toggle_cursor(6) && m.selections.len() == 1
+    assert !m.toggle_cursor(0) && m.duplicate()
+    assert m.buffer.text() == "plain\nplain\n🌍" && m.caret() == 6
+    m.select(Selection { anchor: 12, caret: 16 })
+    assert m.duplicate() && m.selected() == "🌍" && m.primary().lo() == 16
+    assert m.undo() && m.primary().lo() == 12 && m.redo() && m.primary().lo() == 16
+}

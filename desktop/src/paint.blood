@@ -1,0 +1,182 @@
+namespace bloodedit
+
+/// Values are from extensions/theme-defaults/themes/2026-{dark,light}.json.
+/// Overlays have a separate group so their background covers previous text.
+@derive(Copy)
+struct Theme {
+    chrome: u32 = 0x191a1b
+    editor: u32 = 0x121314
+    border: u32 = 0x2a2b2c
+    edge: u32 = 0x242526
+    text: u32 = 0xbfbfbf
+    code: u32 = 0xbbbebf
+    secondary: u32 = 0x8c8c8c
+    line_number: u32 = 0x858889
+    focus: u32 = 0x377794
+    hover: u32 = 0x2c2d2e
+    selected: u32 = 0x313233
+    active: u32 = 0xededed
+    selection: u32 = 0x245b73
+    word: u32 = 0x19303b
+    read_use: u32 = 0x182d35
+    read_active: u32 = 0x243942
+    write_use: u32 = 0x1d3d4b
+    write_active: u32 = 0x264654
+    text_use: u32 = 0x182d35
+    text_active: u32 = 0x243942
+    suggest: u32 = 0x414243
+    guide: u32 = 0x343536
+    active_guide: u32 = 0x838485
+    folded: u32 = 0x1d292f
+    folded_active: u32 = 0x2a363d
+    tabstrip: u32 = 0x202122
+    current: u32 = 0x242526
+    popup: u32 = 0x202122
+    accent: u32 = 0x297aa0
+    link: u32 = 0x48a0c7
+    error: u32 = 0xf48771
+    marker_error: u32 = 0xd55953
+    marker_warning: u32 = 0xcca700
+    marker_info: u32 = 0x3794ff
+    key: u32 = 0x333536
+    light: bool = false
+    guides: bool = true
+    colorize: bool = true
+    tokens: TokenPalette = TokenPalette {}
+    debug_status: u32 = 0x3994bc
+    debug_text: u32 = 0xffffff
+    hint: u32 = 0x969696
+    hint_bg: u32 = UNSET_RGB
+    type_hint: u32 = 0x969696
+    type_hint_bg: u32 = UNSET_RGB
+    parameter_hint: u32 = 0x969696
+    parameter_hint_bg: u32 = UNSET_RGB
+    added_line: u32 = UNSET_RGB
+    added_text: u32 = UNSET_RGB
+    removed_line: u32 = UNSET_RGB
+    removed_text: u32 = UNSET_RGB
+    current_added_line: u32 = UNSET_RGB
+    current_removed_line: u32 = UNSET_RGB
+    current_added_text: u32 = UNSET_RGB
+    current_removed_text: u32 = UNSET_RGB
+}
+
+fn theme(light: bool) -> Theme {
+    if !light { return Theme {} }
+    Theme {
+        light: true, chrome: 0xfafafd, editor: 0xffffff, border: 0xf0f1f2, edge: 0xe2e2e5
+        marker_error: 0xe51400, marker_warning: 0x855f00, marker_info: 0x1a75ff
+        text: 0x202020, code: 0x202020, secondary: 0x606060, line_number: 0x606060
+        focus: 0x0069cc, hover: 0xe7e7e8, selected: 0xd6d6d6, active: 0x202020
+        selection: 0xbfd9f2, word: 0xd9e9f7, suggest: 0xd6d6d8, guide: 0xf6f6f7
+        read_use: 0xd9e9f7, read_active: 0xd5e4f3, write_use: 0xd9e9f7, write_active: 0xd5e4f3
+        text_use: 0xd9e9f7, text_active: 0xd5e4f3
+        active_guide: 0xadaeb0, folded: 0xe7f2fa, folded_active: 0xddeaef
+        current: 0xfafafa, popup: 0xfafafd, tabstrip: 0xf0f0f3
+        accent: 0x0069cc, link: 0x0069cc, error: 0xad0707, key: 0xe2e2e5
+    }
+}
+
+struct Run { text: str, mark: ui.PaintText }
+struct PictureMark { at: ui.Rect, id: ui.ImageId, name: str }
+struct Layer { images: Vec<PictureMark> = [], boxes: Vec<ui.PaintRect> = [], runs: Vec<Run> = [] }
+@derive(Copy)
+struct Target { at: ui.Rect, action: Action }
+
+struct Surface {
+    inputs: FieldPair = FieldPair {}
+    t: Theme
+    hover: Action
+    layers: Vec<Layer> = [Layer {}]
+    targets: Vec<Target> = []
+}
+
+fn Surface.next(mut p: Surface) { p.layers.push(Layer {}) }
+fn Surface.box(mut p: Surface, at: ui.Rect, fill: u32, radius: f32 = 0.0, edge: u32 = 0, alpha: f32 = 1.0) {
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    let i = p.layers.len() - 1
+    p.layers[i].boxes.push(ui.PaintRect {
+        at, fill: ui.Color.from_rgb(fill, alpha), radius
+        border_w: if edge != 0 { 1.0 } else { 0.0 }
+        border_color: if edge != 0 { ui.Color.from_rgb(edge, 1.0) } else { ui.Color.clear() }
+    })
+}
+
+fn Surface.text(mut p: Surface, at: ui.Rect, value: str, ink: u32, size: f32 = 13.0,
+    face: u8 = ui.FACE_REGULAR, align: ui.TextAlign = .Left) {
+    if value.is_empty() || at.w <= 0.0 || at.h <= 0.0 { return }
+    p.owned_text(at, value.clone(), ink, size, face, align)
+}
+
+// Substrings are views. Move their owned copy directly into the paint run.
+fn Surface.owned_text(mut p: Surface, at: ui.Rect, move value: str, ink: u32, size: f32 = 13.0,
+    face: u8 = ui.FACE_REGULAR, align: ui.TextAlign = .Left) {
+    if value.is_empty() || at.w <= 0.0 || at.h <= 0.0 { return }
+    let i = p.layers.len() - 1
+    let font = ui.Font.aligned(size, face, align)
+    p.layers[i].runs.push(Run { text: move value, mark: ui.PaintText {
+        at: rect(at.x, at.y + std.f32.max(0.0, (at.h - size * 1.36) * 0.5), at.w, std.f32.min(at.h, size * 1.36)),
+        font, color: ui.Color.from_rgb(ink, 1.0)
+    } })
+}
+
+fn Surface.target(mut p: Surface, at: ui.Rect, action: Action) {
+    if action != .None { p.targets.push(Target { at, action }) }
+}
+
+fn Surface.hit(p: Surface, x: f32, y: f32) -> Action {
+    for k in 0..p.targets.len() {
+        let target = p.targets[p.targets.len() - 1 - k]
+        if inside(target.at, x, y) { return target.action }
+    }
+    .None
+}
+
+fn glyph(code: u32) -> str {
+    let value = ""
+    if std.text.Char.check(code) is .Some(c) { value.push_char(c) }
+    move value
+}
+
+fn Surface.icon(mut p: Surface, at: ui.Rect, name: str, color: u32, size: f32 = 16.0) {
+    p.text(at, glyph(codicon(name)), color, size, CODICON, .Center)
+}
+
+fn Surface.button(mut p: Surface, at: ui.Rect, name: str, action: Action, size: f32 = 16.0) {
+    let hovered = p.hover == action
+    let t = p.t
+    if hovered { p.box(at, t.hover, 4.0) }
+    p.icon(at, name, if hovered { t.active } else { t.secondary }, size)
+    p.target(at, action)
+}
+
+fn Surface.file(mut p: Surface, x: f32, y: f32, h: f32, name: str, language: str = "") {
+    let (cp, ink) = seti(name)
+    if !language.is_empty() {
+        let (default_glyph, _) = seti_language("")
+        if cp == default_glyph {
+            let (glyph_id, color) = seti_language(language)
+            cp = glyph_id
+            ink = color
+        }
+    }
+    if ext(name) == "blood" || language == "blood" { p.icon(rect(x, y, 18.0, h), "flame", 0xf26c74, 15.0) }
+    else { p.text(rect(x - 4.0, y, 26.0, h), glyph(cp), ink, 19.5, SETI, .Center) }
+}
+
+fn Surface.show(p: Surface, mut v: ui.View<Msg>) {
+    for i in 0..p.layers.len() {
+        v.stack_ix(i, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for mark in p.layers[i].boxes { let _ = v.paint_rect(mark) }
+            for run in p.layers[i].runs { let _ = v.paint_text(run.text, run.mark) }
+            for j in 0..p.layers[i].images.len() {
+                let pic = p.layers[i].images[j]
+                let pad = ui.Insets { left: pic.at.x, top: pic.at.y }
+                v.stack_ix(j, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                    v.image("photo", ui.Size { w: pic.at.w, h: pic.at.h }, pic.id)
+                    v.describe_image(pic.name)
+                }
+            }
+        }
+    }
+}

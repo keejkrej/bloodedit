@@ -1,0 +1,120 @@
+namespace bloodedit
+
+fn Workbench.allow_recycle(s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    if !s.tree.contains(path) || !workspace_dir(parent(path), s.tree.root_for(path)) { return false }
+    if !s.home.is_empty() && (same_path(s.home, path) || in_folder(s.home, path) || in_folder(path, s.home)) { return false }
+    for tab in s.tabs {
+        if (same_path(tab.path, path) || in_folder(tab.path, path)) && tab.model.dirty() { return false }
+    }
+    file_stamp(path).is_some()
+}
+
+fn Workbench.ask_recycle(mut s: Workbench) needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) { s.notice("Move to Recycle Bin is available on Windows."); return }
+    let paths = s.tree.selected_files(true)
+    let batch = CutItem.capture(paths) ?? { s.notice("Select up to 100 regular files or folders in the workspace."); return }
+    for path in paths {
+        if !s.allow_recycle(path) { s.notice("Select workspace items and save their open editors first."); return }
+    }
+    s.pending = paths[0].clone()
+    s.recycle_files = move batch
+    s.mode = .ConfirmTrash
+}
+
+fn Workbench.recycle_ready(s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.recycle_files.items.is_empty() { return false }
+    for entry in s.recycle_files.items {
+        if !s.allow_recycle(entry.path) || file_stamp(entry.path) != .Some(entry.stamp) { return false }
+    }
+    true
+}
+
+fn Workbench.after_recycle(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    let count = s.tabs.len()
+    for k in 0..count {
+        let i = count - k - 1
+        if same_path(s.tabs[i].path, path) || in_folder(s.tabs[i].path, path) {
+            if s.tabs[i].model.dirty() { s.tabs[i].external = true }
+            else { s.close_tab(i, true) }
+        }
+    }
+    let _ = s.tree.expanded.remove(path)
+    s.refresh_files(parent(path))
+    s.profile_dirty = true
+    s.focus_tree = true
+}
+
+fn Workbench.shell_files(mut s: Workbench) -> bool needs { Caption, std.sys.Fs } {
+    if s.render || s.host == 0 { return false }
+    if std.os.target() is .Windows {
+        let hwnd = Caption.hwnd(s.host)
+        if hwnd == 0 { return false }
+        if s.recycle {
+            s.recycle = false
+            let valid = s.mode == .ConfirmTrash && s.recycle_ready()
+            let batch = std.mem.replace(mut s.recycle_files, CutItem {})
+            s.cancel()
+            if !valid {
+                s.notice("The selection changed. Check the files before trying again.")
+                return true
+            }
+            let files = ""
+            for entry in batch.items {
+                if !files.is_empty() { files.push("\x00") }
+                files.push(entry.path)
+            }
+            let status = Caption.recycle(hwnd, std.bytes.of_str(files))
+            for entry in batch.items {
+                if !(std.sys.Fs.exists(entry.path) ?? true) { s.after_recycle(entry.path) }
+            }
+            if status == 0 { s.notice("Windows could not move all selected items to the Recycle Bin.") }
+            return true
+        }
+        if is_dialog(s.mode) { return false }
+        let changed = false
+        for _ in 0..8u64 {
+            let cap = Caption.drop_pending(hwnd)
+            if cap == 0 || cap > 98304 { break }
+            let raw = std.bytes.Bytes.zeroed(cap)
+            let dst: [u8] = raw.slice_mut(0, cap)
+            let n = Caption.drop_path(hwnd, mut dst)
+            if n == 0 || n > cap { continue }
+            let file = raw.to_str_range(0, n) ?? continue
+            if !changed { s.cancel() }
+            changed = true
+            s.path_choice(file)
+            if is_dialog(s.mode) { break }
+        }
+        return changed
+    }
+    false
+}
+
+test "recycle request is scoped to the visible workspace and never drops an unsaved child" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-bin")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let dir = join(root, "docs")
+        std.sys.Fs.create_dir(dir)?
+        let file = join(dir, "notes.txt")
+        std.sys.Fs.write(file, b"saved")?
+        let s = Workbench {}
+        s.folder(root)
+        assert !s.allow_recycle(root)
+        assert !s.allow_recycle(parent(root))
+        assert s.open_file(file)
+        assert s.allow_recycle(dir) && s.allow_recycle(file)
+        s.on_text("un")
+        assert !s.allow_recycle(dir) && !s.allow_recycle(file)
+        s.command(.Undo)
+        s.tree.selected = dir.clone()
+        if std.os.target() is .Windows {
+            s.command(.Trash)
+            assert s.mode == .ConfirmTrash
+            s.on_key(.Escape, ui.Mods {})
+            assert !s.recycle && std.sys.Fs.exists(file)?
+        }
+        s.after_recycle(dir)
+        assert s.tabs.is_empty()
+    }
+}

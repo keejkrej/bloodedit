@@ -1,0 +1,265 @@
+namespace bloodedit
+
+// One replaceable, self-contained file per window. The sibling lock lives
+// in main, so the OS releases it even after an unclean shutdown.
+const RECOVERY_BYTES: u64 = 100663296
+const RECOVERY_SLOTS: u64 = 64
+
+@derive(std.Json)
+struct Unsaved {
+    path: str
+    name: str
+    existing: bool
+    base64: str
+    text: str
+    eol: str
+    encoding: str
+    line: u64
+    column: u64
+    top: u64
+    left: u64
+    tab_size: u64
+    spaces: bool
+    lang: str
+}
+
+@derive(std.Json)
+struct Backup {
+    folder: str
+    tabs: Vec<Unsaved> = []
+    serial: u64 = 0
+}
+
+struct Recovery {
+    path: str = ""
+    written: bool = false
+    signature: str = ""
+    failed: bool = false
+    urgent: bool = false
+}
+
+fn release_backup(move slot: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if move slot is .Some(guard) { guard.release() }
+}
+
+fn Unsaved.capture(tab: Tab) -> Unsaved {
+    let pos = tab.model.position()
+    let name = if tab.merge is .Some(m) { "Merged-${base(m.path)}" } else { tab.name.clone() }
+    Unsaved {
+        path: tab.path.clone(), name: move name, existing: tab.existed
+        base64: std.enc.base64_str(tab.original.view_of(), .Standard)
+        text: tab.model.buffer.text(), eol: tab.model.eol.label(), encoding: tab.model.encoding.label()
+        line: pos.line, column: pos.column, top: tab.top, left: tab.left
+        tab_size: tab.model.tab_size, spaces: tab.model.spaces, lang: tab.lang.clone()
+    }
+}
+
+fn Unsaved.reopen(draft: Unsaved) -> Option<Tab> needs { std.sys.Fs } {
+    if draft.name.is_empty() || draft.path.contains("\x00") || (draft.existing && draft.path.is_empty()) { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(draft.base64), .Standard) ?? return .None
+    let m = editor.Model.open(bytes, default_eol()) ?? return .None
+    let _ = m.replace(0, m.buffer.len(), draft.text)
+    m.eol = if draft.eol == "CRLF" { .CRLF } else { .LF }
+    m.encoding = match draft.encoding {
+        "UTF-8" => .Utf8, "UTF-8 with BOM" => .Utf8Bom, "UTF-16 LE" => .Utf16LE, "UTF-16 BE" => .Utf16BE
+        _ => return .None
+    }
+    m.tab_size = std.num.clamp(draft.tab_size, 1u64, 16u64)
+    m.spaces = draft.spaces
+    m.goto(editor.Position { line: draft.line, column: draft.column })
+    let last = m.buffer.lines()
+    let tab = Tab {
+        name: draft.name.clone(), path: draft.path.clone(), model: move m, lang: draft.lang.clone()
+        existed: draft.existing, original: move bytes
+        top: std.num.clamp(draft.top, 1u64, last), left: std.num.min(draft.left, 200000u64)
+    }
+    if !draft.path.is_empty() {
+        tab.stamp = file_stamp(draft.path)
+        let disk = (try std.sys.Fs.read_regular_bounded_nofollow(draft.path, MAX_FILE)).ok()
+        if disk is .Some(file) {
+            if file.view_of() == tab.model.bytes().view_of() {
+                tab.original = std.bytes.Bytes.into_vec(file.clone())
+                tab.existed = true
+                tab.model.mark_saved()
+            } else { tab.external = !tab.existed || file.view_of() != tab.original.view_of() }
+        } else { tab.external = tab.existed }
+    }
+    tab.diagnose()
+    .Some(move tab)
+}
+
+fn Workbench.recover_file(mut s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, RECOVERY_BYTES) ?? return false
+    let backup = std.json.decode_bytes<Backup>(data.view_of()) ?? return false
+    if !s.tree.root.is_empty() && !same_path(backup.folder, s.tree.identity()) { return false }
+    let editors: Vec<Tab> = []
+    for draft in backup.tabs {
+        let tab = draft.reopen() ?? return false
+        editors.push(move tab)
+    }
+    if s.tree.root.is_empty() && !backup.folder.is_empty() {
+        if ext(backup.folder) == "code-workspace" { let _ = s.open_workspace(backup.folder) }
+        else { s.folder(backup.folder) }
+    }
+    s.serial = std.num.max(s.serial, backup.serial)
+    let index = s.active
+    let total: u64 = 0
+    while !editors.is_empty() {
+        let tab = editors.pop() ?? break
+        if !tab.model.dirty() { continue }
+        index = s.tabs.len()
+        if !tab.path.is_empty() {
+            for j in 0..s.tabs.len() { if same_path(tab.path, s.tabs[j].path) { index = j; break } }
+        }
+        if index < s.tabs.len() { s.tabs[index] = move tab } else { s.tabs.push(move tab) }
+        total += 1
+    }
+    s.recovery.written = true
+    if total > 0 {
+        s.activate(index)
+        s.reveal()
+        s.notice(if total == 1 { "Restored one unsaved editor." } else { "Restored $total unsaved editors." })
+    }
+    true
+}
+
+fn Workbench.begin_recovery(mut s: Workbench) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    if s.home.is_empty() || s.render { return .None }
+    if !(std.sys.Fs.exists(s.home) ?? false) { std.sys.Fs.create_dir_mode(s.home, 448) ?? return .None }
+    let dir = join(s.home, "backups")
+    if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.create_dir_mode(dir, 448) ?? return .None }
+    // Look for a compatible, abandoned session before claiming an empty slot.
+    for existing in [true, false] {
+        if existing && !s.prefs.backup { continue }
+        for i in 0..RECOVERY_SLOTS {
+            let path = join(dir, "unsaved-$i.json")
+            if (std.sys.Fs.exists(path) ?? true) != existing { continue }
+            let .Some(guard) = std.sys.Fs.try_lock_path(path) ?? continue else { continue }
+            if (std.sys.Fs.exists(path) ?? true) == existing && (!existing || s.recover_file(path)) {
+                s.recovery.path = move path
+                return .Some(move guard)
+            }
+            guard.release()
+        }
+    }
+    s.notice("Cannot reserve a crash recovery file for this window.")
+    .None
+}
+
+fn Workbench.snapshot(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    s.recovery.urgent = false
+    if s.recovery.path.is_empty() || s.render { return true }
+    let sig = ""
+    let bytes: u64 = 0
+    if s.prefs.backup {
+        for tab in s.tabs {
+            if tab.readonly || !tab.model.dirty() { continue }
+            bytes += tab.original.len() + tab.model.buffer.len()
+            if bytes > 50331648 { return false }
+            sig.push("${tab.path.len()}:${tab.path}:${tab.name}:${tab.model.version}:${tab.model.eol.label()}:${tab.model.encoding.label()}\n")
+        }
+    }
+    if sig.is_empty() {
+        if s.recovery.written && (std.sys.Fs.exists(s.recovery.path) ?? true) {
+            std.sys.Fs.remove(s.recovery.path) ?? return false
+        }
+        s.recovery.written = false
+    } else {
+        sig.push(s.tree.identity())
+        if sig == s.recovery.signature { return true }
+        let backup = Backup { folder: s.tree.identity(), serial: s.serial }
+        for tab in s.tabs {
+            if !tab.readonly && tab.model.dirty() { backup.tabs.push(Unsaved.capture(tab)) }
+        }
+        let data = std.json.encode(backup)
+        if data.len() > RECOVERY_BYTES { return false }
+        std.sys.Fs.write(s.recovery.path, std.bytes.of_str(data)) ?? return false
+        s.recovery.written = true
+    }
+    s.recovery.signature = move sig
+    s.recovery.failed = false
+    true
+}
+
+fn Workbench.protect_edits(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.snapshot() || s.recovery.failed { return false }
+    s.recovery.failed = true
+    s.notice("Cannot update the recovery file. Save your changes to disk.")
+    true
+}
+
+test "window recovery locks exclude live sessions and preserve conflict checks across a restart" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-recovery")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "project")
+        std.sys.Fs.create_dir(root)?
+        let path = join(root, "thing.txt")
+        std.sys.Fs.write(path, editor.encode("first\nsecond", .CRLF, .Utf16BE))?
+        let before = Workbench { home: home.clone() }
+        before.folder(root)
+        assert before.open_file(path)
+        let slot = before.begin_recovery()
+        assert !before.recovery.path.is_empty()
+        before.on_text("Ω")
+        before.new_file()
+        before.on_text("未保存\nscratch")
+        before.tabs[1].model.encoding = .Utf8Bom
+        before.tabs[1].model.eol = .LF
+        assert before.snapshot()
+        assert (std.sys.Fs.exists(before.recovery.path) ?? false)
+        let other = Workbench { home: home.clone() }
+        other.folder(root)
+        let separate = other.begin_recovery()
+        defer release_backup(move separate)
+        assert other.recovery.path != before.recovery.path && !other.has_file()
+        release_backup(move slot)
+        std.sys.Fs.write(path, std.bytes.of_str("external"))?
+        let s = Workbench { home: home.clone() }
+        s.folder(root)
+        assert s.open_file(path)
+        let restored = s.begin_recovery()
+        defer release_backup(move restored)
+        assert s.recovery.path == before.recovery.path && s.tabs.len() == 2
+        assert s.tabs[1].model.buffer.text() == "未保存\nscratch" && s.tabs[1].model.dirty()
+        assert s.tabs[1].model.encoding == .Utf8Bom && s.tabs[1].model.eol == .LF
+        assert s.tabs[1].model.position().line == 2 && s.tabs[1].model.position().column == 8
+        assert s.tabs[0].model.buffer.text() == "Ωfirst\nsecond" && s.tabs[0].external
+        assert s.tabs[0].model.encoding == .Utf16BE && s.tabs[0].model.eol == .CRLF
+        assert !s.save_to(0, path, false) && s.mode == .Conflict
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 100)?.to_str()? == "external"
+        s.cancel()
+        s.close_tab(1, true)
+        s.close_tab(0, true)
+        assert s.snapshot() && !std.sys.Fs.exists(s.recovery.path)?
+    }
+}
+
+test "recovery leaves unrelated workspaces alone and removes its file after save" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-backup")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let before = Workbench { home: dir.clone() }
+        let slot = before.begin_recovery()
+        before.new_file()
+        before.on_text("draft")
+        assert before.snapshot() && before.recovery.written
+        release_backup(move slot)
+        let second = Workbench { home: dir.clone() }
+        second.folder(dir)
+        let held = second.begin_recovery()
+        defer release_backup(move held)
+        assert second.recovery.path != before.recovery.path && second.tabs.is_empty()
+        let resume = Workbench { home: dir.clone() }
+        let picked = resume.begin_recovery()
+        defer release_backup(move picked)
+        assert resume.tabs.len() == 1 && resume.tabs[0].model.dirty()
+        let file = join(dir, "note.txt")
+        assert resume.save_to(0, file, false)
+        assert resume.snapshot() && !std.sys.Fs.exists(resume.recovery.path)?
+        assert std.sys.Fs.read_regular_bounded_nofollow(file, 100)?.to_str()? == "draft"
+        resume.command(.ToggleBackup)
+        resume.on_text("!")
+        assert resume.snapshot() && !std.sys.Fs.exists(resume.recovery.path)?
+    }
+}

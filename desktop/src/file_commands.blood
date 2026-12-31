@@ -1,0 +1,261 @@
+namespace bloodedit
+
+fn Workbench.directory(s: Workbench) -> Option<str> {
+    if !s.tree.root.is_empty() { return .Some(s.resource_root()) }
+    if s.has_file() && !s.tabs[s.active].path.is_empty() { return .Some(parent(s.tabs[s.active].path)) }
+    .None
+}
+
+fn Workbench.browse(mut s: Workbench, folder: bool) needs { std.sys.Fs, ui.desktop.Host } {
+    let title = if folder { "Open Folder" } else { "Open File" }
+    let chosen = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(title), directory: s.directory()
+        can_choose_files: !folder, can_choose_directories: folder, allows_multiple: !folder
+    }) ?? { s.notice("The system file picker is unavailable."); return }
+    let .Some(paths) = chosen else { return }
+    for path in paths {
+        if folder { s.folder(path) }
+        else if ext(path) == "vsix" { s.preview_vsix(path); break }
+        else { s.remember(); let _ = s.open_file(path) }
+    }
+}
+
+fn Workbench.save(mut s: Workbench, i: u64, save_as: bool, format: bool = true) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if i >= s.tabs.len() || s.tabs[i].lang == "welcome" { return false }
+    if s.tabs[i].merge.is_some() {
+        if save_as { return s.save_merge_copy(i) }
+        if i != s.active { s.activate(i) }
+        s.ask_merge()
+        return false
+    }
+    if s.tabs[i].readonly && !save_as { s.notice("Use Save As to save a copy."); return false }
+    let dest = s.tabs[i].path.clone()
+    if save_as || dest.is_empty() {
+        let start: Option<str> = if dest.is_empty() { s.directory() } else { .Some(parent(dest)) }
+        let result = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: .Some("Save As"), directory: start, default_name: .Some(s.tabs[i].name.clone())
+        }) ?? { s.notice("The system save dialog is unavailable."); return false }
+        let .Some(path) = result else { return false }
+        dest = path.clone()
+    }
+    let fresh = !s.tabs[i].existed || !same_path(s.tabs[i].path, dest)
+    if format && !s.tabs[i].readonly { let before = s.tabs[i].model.version; s.cleanup_save(i, true, before) }
+    if !s.save_to(i, dest, false) { return false }
+    s.tabs[i].readonly = s.tabs[i].picture is .Some(pic) && !pic.vector
+    if fresh { s.refresh_index() }
+    true
+}
+
+fn Workbench.close_remaining(mut s: Workbench) needs { std.sys.Fs } {
+    // Ask about one file at a time. Leave the other editors open if the
+    // user cancels this prompt or dismisses the system Save As dialog.
+    for i in 0..s.tabs.len() {
+        if s.keep_other && (i == s.keep_index || s.only_right && i < s.keep_index || !s.in_group(i, s.right) || s.tabs[i].views.shared) { continue }
+        if s.tabs[i].model.dirty() {
+            s.activate(i)
+            s.mode = .Unsaved
+            return
+        }
+    }
+    if s.closing { s.quit = true; return }
+    if s.closing_all {
+        let n = s.tabs.len()
+        for k in 0..n {
+            let i = n - k - 1
+            if !s.keep_other { s.close_tab(i, true) }
+            else if i != s.keep_index && (!s.only_right || i > s.keep_index) && s.in_group(i, s.right) { s.close_editor(i) }
+        }
+        s.closing_all = false
+        s.keep_other = false
+        s.only_right = false
+    }
+}
+
+fn Workbench.finish_close(mut s: Workbench) needs { std.sys.Fs } {
+    let i = s.active
+    if s.keep_other && i < s.keep_index { s.keep_index -= 1 }
+    s.close_tab(i, true)
+    s.after_save_close = false
+    if s.closing || s.closing_all { s.close_remaining() }
+}
+
+fn Workbench.reload(mut s: Workbench, confirm: bool) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = s.active
+    if !s.tabs[i].existed { return }
+    if !confirm && s.tabs[i].model.dirty() { s.mode = .ConfirmReload; return }
+    let loaded = Tab.load_editor(s.tabs[i].path) ?? { s.notice("Cannot reopen this file from disk."); return }
+    s.cancel()
+    s.replace_disk(i, move loaded)
+}
+
+fn Workbench.selected_path(s: Workbench) -> str {
+    if s.focus_tree && !s.tree.selected.is_empty() { return s.tree.selected.clone() }
+    if s.has_file() { return s.tabs[s.active].path.clone() }
+    s.tree.root.clone()
+}
+
+fn Explorer.destination(tree: Explorer) -> str {
+    if !tree.selected.is_empty() {
+        for entry in tree.rows {
+            if same_path(entry.path, tree.selected) { return if entry.dir { entry.path.clone() } else { parent(entry.path) } }
+        }
+    }
+    tree.root.clone()
+}
+
+fn Explorer.contains(tree: Explorer, path: str) -> bool {
+    if tree.guards_root(path) || !tree.in_workspace(path) { return false }
+    for entry in tree.rows { if same_path(entry.path, path) { return true } }
+    false
+}
+
+fn Workbench.name_prompt(mut s: Workbench, mode: Mode) needs { std.sys.Fs } {
+    if s.tree.root.is_empty() {
+        if mode == .NewFile { s.new_file() } else { s.notice("Open a folder first.") }
+        return
+    }
+    let selected = s.tree.selected.clone()
+    if mode == .Rename && !s.tree.contains(selected) { s.notice("Select a file or folder first."); return }
+    s.side = .Explorer
+    s.side_visible = true
+    s.zen = false
+    s.pending = if mode == .Rename { selected.clone() } else { s.tree.destination() }
+    s.return_tree = s.focus_tree
+    s.pending_mark = file_stamp(s.pending)
+    s.tree.collapsed = false
+    if mode != .Rename && (s.tree.grouped() || !same_path(s.pending, s.tree.root)) { let _ = s.tree.expanded.insert(s.pending.clone()) }
+    s.tree.refresh()
+    s.pick(mode, if mode == .Rename { base(selected) } else { "" })
+    let row = s.name_row()
+    if mode == .Rename && row.dir { s.prompt.select_all() }
+    let l = s.dimensions()
+    let count = std.num.max(1u64, (std.f32.max(1.0, s.explorer_bottom(l) - l.sidebar.y - 61.0) / ROW).to_u64())
+    if row.index < s.tree.top || row.index >= s.tree.top + count {
+        s.tree.top = row.index - std.num.min(row.index, count / 2)
+    }
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(" ") || name.ends_with(".") { return false }
+    if name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains(":") { return false }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == 34 || c == 42 || c == 60 || c == 62 || c == 63 || c == 124 { return false }
+    }
+    if std.os.target() is .Windows {
+        let stem = std.text.lower(name.split(".")[0].trim())
+        if stem == "con" || stem == "nul" || stem == "prn" || stem == "aux" { return false }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= 48 && stem.byte(3) <= 57 { return false }
+    }
+    true
+}
+
+fn moved_path(path: str, old: str, dest: str) -> str {
+    if same_path(path, old) { return dest.clone() }
+    if path.len() > old.len() && path.is_char_boundary(old.len()) &&
+        (path.byte(old.len()) == 47 || path.byte(old.len()) == 92) && same_path(path[0..old.len()], old) {
+        return "$dest${path[old.len()..]}"
+    }
+    path.clone()
+}
+
+fn Workbench.retarget(mut s: Workbench, old: str, dest: str) {
+    for i in 0..s.tabs.len() {
+        let changed = moved_path(s.tabs[i].path, old, dest)
+        if changed != s.tabs[i].path {
+            s.tabs[i].name = base(changed)
+            s.tabs[i].path = move changed
+            s.detect_mode(i)
+            s.configure_document(i, true)
+            s.tabs[i].diagnose()
+        }
+    }
+    for i in 0..s.breaks.len() { s.breaks[i].path = moved_path(s.breaks[i].path, old, dest) }
+    for i in 0..s.recent.len() { s.recent[i] = moved_path(s.recent[i], old, dest) }
+    for i in 0..s.closed.len() { s.closed[i] = moved_path(s.closed[i], old, dest) }
+    for i in 0..s.location.len() { s.location[i].path = moved_path(s.location[i].path, old, dest) }
+    for i in 0..s.future.len() { s.future[i].path = moved_path(s.future[i].path, old, dest) }
+    for e in s.tree.rows {
+        if !e.open { continue }
+        let path = moved_path(e.path, old, dest)
+        if path != e.path { let _ = s.tree.expanded.remove(e.path); let _ = s.tree.expanded.insert(path) }
+    }
+    s.profile_dirty = true
+    s.recovery.urgent = true
+    s.sync_symbols()
+}
+
+fn Workbench.refresh_files(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    s.refresh_index()
+    s.tree.refresh()
+    if same_path(s.tree.root, path) { s.tree.select_one("") } else { s.tree.reveal(path) }
+    if s.repo.ready { s.repo.pending = .Status }
+}
+
+// Validate the whole relative name before creating the first directory. Do
+// not traverse a link, junction or an existing file in a nested name.
+fn Workbench.commit_name(mut s: Workbench) needs { std.sys.Fs, FileMoves } {
+    let name = s.prompt.buffer.text().replace("\\", "/")
+    let mode = s.mode
+    let parts = name.split("/")
+    if parts.is_empty() || parts.len() > 64 || (mode == .Rename && parts.len() > 1) {
+        s.status = "Enter a valid file or folder name."
+        return
+    }
+    for part in parts {
+        if !valid_name(part) { s.status = "Enter a valid file or folder name."; return }
+    }
+    let dir = if mode == .Rename { parent(s.pending) } else { s.pending.clone() }
+    let root = s.tree.root_for(dir)
+    if root.is_empty() || !workspace_dir(dir, root) { s.status = "The destination is no longer available."; return }
+    for i in 0..parts.len() - 1 {
+        let next = join(dir, parts[i])
+        if !(try std.sys.Fs.lstat(next)).is_ok() { std.sys.Fs.create_dir(next) ?? { s.status = "Cannot create the parent folder."; return } }
+        if !workspace_dir(next, root) { s.status = "The parent must be a regular folder."; return }
+        dir = move next
+    }
+    let path = join(dir, parts[parts.len() - 1])
+    if mode == .Rename && path == s.pending { s.cancel(); return }
+    if (try std.sys.Fs.lstat(path)).is_ok() { s.status = "That name is already in use."; return }
+    match mode {
+        .NewFile => {
+            let fd = std.sys.Fs.open(path, .CreateNew) ?? { s.status = "Could not create the file."; return }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .NewFolder => std.sys.Fs.create_dir(path) ?? { s.status = "Could not create the folder."; return }
+        .Rename => {
+            let old = s.pending.clone()
+            if s.pending_mark.is_none() || file_stamp(old) != s.pending_mark { s.status = "The item changed. Start rename again."; return }
+            if !move_new(old, path) { s.status = "Could not rename this item."; return }
+            s.retarget(old, path)
+        }
+        _ => return
+    }
+    s.cancel()
+    s.refresh_files(path)
+    if mode == .NewFile { let _ = s.open_file(path) }
+    else { s.focus_tree = mode == .NewFolder || s.return_tree }
+}
+
+fn workspace_dir(dir: str, root: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || (!same_path(dir, root) && !in_folder(dir, root)) { return false }
+    let st = std.sys.Fs.lstat(dir) ?? return false
+    if st.kind != .Dir { return false }
+    let resolved = std.sys.Fs.resolve(dir) ?? return false
+    same_path(resolved, dir)
+}
+
+fn Workbench.remember_recent(mut s: Workbench, path: str) {
+    if path.is_empty() { return }
+    let name = base(path)
+    if name == "COMMIT_EDITMSG" || name == "MERGE_MSG" || name == "git-rebase-todo" { return }
+    for i in 0..s.recent.len() {
+        if same_path(path, s.recent[i]) { let _ = s.recent.try_remove(i); break }
+    }
+    let list: Vec<str> = [path.clone()]
+    for p in s.recent {
+        if list.len() >= 30 { break }
+        list.push(p.clone())
+    }
+    s.recent = move list
+}

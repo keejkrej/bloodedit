@@ -1,0 +1,164 @@
+namespace editor
+
+pub fn Model.all_matches(mut m: Model) -> bool {
+    let pick = if m.primary().empty() { m.buffer.word_at(m.caret()) } else { m.primary() }
+    let text = m.buffer.slice(pick.lo(), pick.hi())
+    let .Some(q) = Query.compile(text, FindOptions { sensitive: true, word: m.primary().empty() }) else { return false }
+    let all = q.collect(m.buffer.text(), CURSOR_LIMIT + 1)
+    if all.is_empty() || all.len() > CURSOR_LIMIT { return false }
+    m.selections = move all
+    m.goal = .None
+    true
+}
+
+pub fn Model.insert_line(mut m: Model, after: bool) -> bool {
+    let row = m.position().line
+    let at = if after { m.buffer.end(row) } else { m.buffer.start(row) }
+    m.select(Selection.at(at))
+    if after { return m.newline() }
+    let line = m.buffer.line(row)
+    let indent = line[0..indentation(line)].clone()
+    let edits: Vec<Edit> = [Edit {
+        lo: at, hi: at, text: "$indent\n", select: .Some(Selection.at(indent.len()))
+    }]
+    m.apply(move edits)
+}
+
+pub fn Model.trim_trailing(mut m: Model) -> bool {
+    let edits: Vec<Edit> = []
+    let pos = m.position()
+    for i in 0..m.buffer.lines() {
+        let line = m.buffer.line(i + 1)
+        let j = line.len()
+        while j > 0 && (line.byte(j - 1) == 32 || line.byte(j - 1) == 9) { j -= 1 }
+        if j != line.len() {
+            let at = m.buffer.start(i + 1)
+            edits.push(Edit { lo: at + j, hi: at + line.len(), text: "" })
+        }
+    }
+    if !m.apply(move edits) { return false }
+    m.goto(pos)
+    m.past[m.past.len() - 1].after = m.selections.clone()
+    true
+}
+
+pub fn Model.sort_lines(mut m: Model) -> bool {
+    let (a, z) = m.line_bounds()
+    if a == z { return false }
+    let lines: Vec<str> = []
+    for i in a..z + 1 { lines.push(m.buffer.line(i)) }
+    lines.sort_by(|x: str, y: str| -> Ordering { x.cmp(y) })
+    let text = ""
+    for i in 0..lines.len() {
+        if i > 0 { text.push("\n") }
+        text.push(lines[i])
+    }
+    let edits: Vec<Edit> = [Edit {
+        lo: m.buffer.start(a), hi: m.buffer.end(z), select: .Some(Selection { caret: text.len() }), text: move text
+    }]
+    m.apply(move edits)
+}
+
+pub fn Model.clip_text(m: Model) -> (str, bool) {
+    if m.primary().empty() && m.selections.len() == 1 {
+        let line = m.buffer.line(m.position().line)
+        return ("$line\n", true)
+    }
+    let text = ""
+    for i in 0..m.selections.len() {
+        let sel = m.selections[i]
+        if i > 0 { text.push("\n") }
+        text.push(m.buffer.slice(sel.lo(), sel.hi()))
+    }
+    (move text, false)
+}
+
+pub fn Model.paste(mut m: Model, value: str, line: bool) -> bool {
+    let text = normalized(value)
+    if m.selections.len() > 1 {
+        let pieces = text.split("\n")
+        if pieces.len() == m.selections.len() {
+            let edits: Vec<Edit> = []
+            for i in 0..pieces.len() {
+                let sel = m.selections[i]
+                edits.push(Edit { lo: sel.lo(), hi: sel.hi(), text: pieces[i].clone() })
+            }
+            return m.apply(move edits)
+        }
+    }
+    if line && m.primary().empty() && m.selections.len() == 1 {
+        let row = m.position().line
+        let at = m.buffer.start(row)
+        let saved = m.caret()
+        if !m.replace(at, at, text) { return false }
+        m.select(Selection.at(saved + text.len()))
+        m.past[m.past.len() - 1].after = m.selections.clone()
+        return true
+    }
+    m.insert(text)
+}
+
+priv fn bracket_pair(ch: u8) -> Option<(u8, bool)> {
+    match ch {
+        40 => .Some((41, true)), 41 => .Some((40, false)),
+        91 => .Some((93, true)), 93 => .Some((91, false)),
+        123 => .Some((125, true)), 125 => .Some((123, false)),
+        _ => .None
+    }
+}
+
+pub fn Model.match_bracket(m: Model) -> Option<(u64, u64)> {
+    let start = m.caret()
+    if start >= m.buffer.len() || bracket_pair(m.buffer.slice(start, m.buffer.next(start)).byte(0)).is_none() {
+        if start == 0 { return .None }
+        start = m.buffer.previous(start)
+    }
+    let ch = m.buffer.slice(start, m.buffer.next(start)).byte(0)
+    let .Some((other, forward)) = bracket_pair(ch) else { return .None }
+    let lo = if forward { start } else { start - std.num.min(start, 524288u64) }
+    let hi = if forward { std.num.min(start + 524288, m.buffer.len()) } else { start + 1 }
+    while lo > 0 && !m.buffer.boundary(lo) { lo -= 1 }
+    while hi < m.buffer.len() && !m.buffer.boundary(hi) { hi += 1 }
+    let text = m.buffer.slice(lo, hi)
+    let depth: u64 = 1
+    for i in 1..text.len() {
+        let at = if forward { i } else { text.len() - 1 - i }
+        if text.byte(at) == ch { depth += 1 }
+        if text.byte(at) == other {
+            depth -= 1
+            if depth == 0 { return .Some((start, lo + at)) }
+        }
+    }
+    .None
+}
+
+test "edit commands preserve a single undo step and paste per cursor" {
+    let m = Model.new("zed   \nalpha\t\napple")
+    assert m.trim_trailing()
+    assert m.buffer.text() == "zed\nalpha\napple"
+    assert m.undo()
+    assert m.buffer.text() == "zed   \nalpha\t\napple"
+    assert m.redo()
+    m.select_all()
+    assert m.sort_lines()
+    assert m.buffer.text() == "alpha\napple\nzed"
+    m.select(Selection.at(0))
+    assert m.add_vertical(true)
+    assert m.paste("1\r\n2", false)
+    assert m.buffer.text() == "1alpha\n2apple\nzed"
+    assert m.undo()
+    m.select(Selection.at(2))
+    let (text, line) = m.clip_text()
+    assert line && m.paste(text, line)
+    assert m.buffer.text() == "alpha\nalpha\napple\nzed"
+    assert m.caret() == 8
+}
+
+test "bracket pair in both directions across a Unicode line" {
+    let m = Model.new("{(😺)\n{{n}}}")
+    let .Some((a, b)) = m.match_bracket() else { assert false; return }
+    assert a == 0 && b == m.buffer.len() - 1
+    m.select(Selection.at(b + 1))
+    let .Some((c, d)) = m.match_bracket() else { assert false; return }
+    assert c == b && d == a
+}

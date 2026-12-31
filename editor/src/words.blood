@@ -1,0 +1,75 @@
+namespace editor
+
+pub fn word_byte(b: u8) -> bool {
+    b >= 128 || b == 95 || b == 36 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn identifier(name: str) -> bool {
+    if name.is_empty() || (name.byte(0) >= 48 && name.byte(0) <= 57) { return false }
+    for i in 0..name.len() { if !word_byte(name.byte(i)) { return false } }
+    true
+}
+
+pub fn Buffer.identifier_at(b: Buffer, at: u64) -> Selection {
+    let row = b.line_at(at)
+    let line = b.line(row)
+    let base = b.start(row)
+    let left = std.num.min(at - base, line.len())
+    let right = left
+    while left > 0 && word_byte(line.byte(left - 1)) { left -= 1 }
+    while right < line.len() && word_byte(line.byte(right)) { right += 1 }
+    Selection { anchor: base + left, caret: base + right }
+}
+
+pub fn Model.completion_prefix(m: Model) -> str {
+    let sel = m.buffer.identifier_at(m.caret())
+    m.buffer.slice(sel.anchor, m.caret())
+}
+
+// Word-based suggestions are local, ordered by proximity to the cursor.
+// Keep the provider bounded when invoked on generated or minified files.
+pub fn Model.words(m: Model, prefix: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let name = std.text.lower(prefix)
+    let at = m.caret()
+    let start = at - std.num.min(at, 65536u64)
+    let end = std.num.min(at + 65536, m.buffer.len())
+    while !m.buffer.boundary(start) { start += 1 }
+    while !m.buffer.boundary(end) { end -= 1 }
+    let text = m.buffer.slice(start, end)
+    let i: u64 = 0
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    while i < text.len() {
+        if !word_byte(text.byte(i)) { i += 1; continue }
+        let lo = i
+        while i < text.len() && word_byte(text.byte(i)) { i += 1 }
+        if (start + lo <= at && at <= start + i) || i - lo > 100 || i - lo < 2 { continue }
+        let word = text[lo..i]
+        if word == prefix || !identifier(word) || !std.text.lower(word).starts_with(name) { continue }
+        if start + lo < at { before.push(word.clone()) } else { after.push(word.clone()) }
+    }
+    for j in 0..before.len() {
+        let word = before[before.len() - 1 - j]
+        if out.len() >= limit { break }
+        if seen.insert(word.clone()) { out.push(word.clone()) }
+    }
+    for word in after {
+        if out.len() >= limit { break }
+        if seen.insert(word.clone()) { out.push(word.clone()) }
+    }
+    move out
+}
+
+test "word completion uses UTF-8 boundaries and omits the word under the cursor" {
+    let m = Model.new("let caféText = 1\nlet caféCount = café")
+    m.navigate(.Bottom, false)
+    assert m.completion_prefix() == "café"
+    let words = m.words("CaF", 5)
+    assert words.len() == 2 && words[0] == "caféCount" && words[1] == "caféText"
+    assert !identifier("42alpha") && identifier("$λ")
+    m.goto(Position { line: 2, column: 7 })
+    assert m.completion_prefix() == "ca"
+    assert m.words("ca", 10).len() == 2
+}

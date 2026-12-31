@@ -1,0 +1,210 @@
+namespace bloodedit
+
+fn Workbench.peek_capacity(s: Workbench, l: Layout) -> u64 {
+    std.num.clamp(s.peek_lines, 1u64, std.num.max(1u64, l.rows.saturating_sub(5)))
+}
+
+fn Workbench.place_peek(mut s: Workbench) {
+    let l = s.dimensions()
+    let anchor = s.peek.anchor
+    let count = s.peek_capacity(l)
+    s.place_zone(l, anchor, count)
+}
+
+fn Workbench.peek_divider(s: Workbench, box: ui.Rect) -> f32 {
+    box.x + std.f32.round(box.w * (1.0 - s.peek_ratio))
+}
+
+fn peek_span(b: editor.Buffer, pick: Choice) -> editor.Selection {
+    let start = b.offset(pick.pos)
+    let end = start
+    if pick.highlight > 0 {
+        end = b.offset(editor.Position { line: pick.pos.line, column: pick.pos.column + pick.highlight })
+    } else if pick.length > 0 {
+        end = std.num.min(start + pick.length, b.len())
+        while end > start && !b.boundary(end) { end -= 1 }
+    } else {
+        let word = b.identifier_at(start)
+        if word.lo() == start { end = word.hi() }
+    }
+    editor.Selection { anchor: start, caret: end }
+}
+
+fn paint_location(s: Workbench, tab: Tab, area: ui.Rect, l: Layout, mut p: Surface) {
+    let t = p.t
+    let pick = s.choices[s.selected]
+    let sub = l
+    let total = tab.model.buffer.lines()
+    let first = std.num.min(total, s.peek.first)
+    let rows = s.peek_capacity(l)
+    let end = std.num.min(total, first + rows - 1)
+    let gutter = if area.w > 260.0 { 68.0f32 } else { 37.0f32 }
+    sub.content = rect(area.x + gutter, area.y, area.w - gutter - 12.0, area.h)
+    sub.columns = std.num.max(1u64, (sub.content.w / l.cell).to_u64())
+    let dy = std.f32.round((area.h - rows.to_f32() * l.line_h) * 0.5)
+    let lexer = syntax.start(language(tab.language_file()))
+    let spans: Vec<syntax.Span> = []
+    let runs: Vec<InkSpan> = []
+    let colors = ColorState.new(tab.language_file())
+    let left = s.peek.left
+    let extra = 0.0f32
+    for line in (first - std.num.min(100u64, first - 1))..=end {
+        let start = tab.model.buffer.start(line)
+        let limit = std.num.min(tab.model.buffer.end(line), start + std.num.min(65536u64, (left + sub.columns + 1024) * 4))
+        while limit > start && !tab.model.buffer.boundary(limit) { limit -= 1 }
+        let text = tab.model.buffer.slice(start, limit)
+        spans.clear()
+        syntax.lex_line(mut lexer, text, mut spans)
+        if !s.grammars.colored(tab, line, text, t, true, mut colors, mut runs) {
+            color_runs(text, spans, t, mut colors, mut runs)
+        }
+        s.overlay_semantic(tab, line, t, mut runs)
+        if line < first { continue }
+        let lens = if tab.has_code_lenses() && tab.lenses.has_line(line) { l.lens_h } else { 0.0f32 }
+        extra += lens
+        let y = area.y + std.f32.max(0.0, dy) + (line - first).to_f32() * l.line_h + extra
+        if y + l.line_h > area.y + area.h { break }
+        let current = line == pick.pos.line
+        let band = editor.Band { left, right: left + sub.columns, final_row: true }
+        let row = ViewRow { line, sub: 0, band, lens }
+        if lens > 0.0 { paint_code_lens(tab, row, text, sub, y, true, false, mut p) }
+        if current {
+            p.box(rect(sub.content.x, y, sub.content.w + 12.0, l.line_h), t.current)
+        }
+        s.paint_references(tab, sub, row, y, mut p, true)
+        p.text(rect(area.x + 1.0, y, gutter - if gutter > 40.0 { 27.0f32 } else { 6.0f32 }, l.line_h),
+            "$line", if current { t.text } else { t.line_number }, l.font, l.face, .Right)
+        paint_line(mut p, sub, tab, text, runs, row, y, l.font, s.whitespace)
+        p.target(rect(area.x, y, area.w, l.line_h), .PeekSource(line))
+    }
+    if total > rows && p.hover is .PeekSource(_) {
+        let h = area.h * rows.to_f32() / (total + rows / 2).to_f32()
+        let y = (area.h - h) * (first - 1).to_f32() / std.num.max(1u64, total - 1).to_f32()
+        p.box(rect(area.x + area.w - 14.0, area.y + y, 14.0, h), t.secondary, 3.0, 0, 0.6)
+    }
+}
+
+fn paint_peek_label(s: Workbench, pick: Choice, at: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let (preview, start, end) = if s.peek_tab(pick.path) is .Some(i) {
+        peek_excerpt(s.tabs[i].model.buffer, pick)
+    } else if s.peek.display is .Some(tab) && same_path(tab.path, pick.path) {
+        peek_excerpt(tab.model.buffer, pick)
+    } else { (pick.title.clone(), 0u64, 0u64) }
+    if end > start && end <= preview.len() {
+        let x = editor.display_width(preview[0..start], 4).to_f32() * 6.1
+        let w = editor.display_width(preview[start..end], 4).to_f32() * 6.2
+        if x < at.w { p.box(rect(at.x + x, at.y + 3.0, std.f32.min(at.w - x, w), ROW - 6.0), t.selection, 1.0) }
+    }
+    p.text(at, preview, t.text, 12.5)
+}
+
+fn peek_excerpt(b: editor.Buffer, pick: Choice) -> (str, u64, u64) {
+    let line = pick.pos.line
+    if line > b.lines() || b.end(line) - b.start(line) > 32768 { return (pick.title.clone(), 0, 0) }
+    let sel = peek_span(b, pick)
+    let text = b.line(line)
+    let from = sel.lo() - b.start(line)
+    // Code OSS FilePreview.preview starts eight UTF-16 columns before the
+    // occurrence and extends back to the beginning of that word.
+    let column = std.num.max(1u64, pick.pos.column.saturating_sub(8))
+    let point = b.offset(editor.Position { line, column })
+    let start = std.num.min(from, b.identifier_at(point).lo().saturating_sub(b.start(line)))
+    start += editor.indentation(text[start..from])
+    let until = std.num.min(std.num.max(text.trim_end().len(), sel.hi() - b.start(line)), start + 160)
+    while until > start && !text.is_char_boundary(until) { until -= 1 }
+    (text[start..until].clone(), from - start, from - start + sel.hi() - sel.lo())
+}
+
+fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.has_file() || s.selected >= s.choices.len() || s.peek.selected_group >= s.peek.groups.len() { return }
+    let t = p.t
+    let selected = s.choices[s.selected]
+    let path = if selected.path.is_empty() { s.tabs[s.active].path.clone() } else { selected.path.clone() }
+    let name = if path.is_empty() { s.tabs[s.active].name.clone() } else { base(path) }
+    let zone = s.location_zone(l)
+    let r = zone.box
+    let hh = zone.header
+    let split = s.peek_divider(r)
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    p.target(r, .Separator)
+    p.box(rect(r.x, r.y - 7.0, r.w, 7.0), 0x000000, 0.0, 0, 0.06)
+    p.box(rect(r.x, r.y + r.h, r.w, 8.0), 0x000000, 0.0, 0, 0.09)
+    p.box(r, t.chrome, 0.0, t.border)
+    p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, hh - 2.0), t.current)
+    p.box(rect(r.x, r.y + hh - 1.0, r.w, 1.0), t.border)
+    let x = r.x + 20.0
+    let current = s.peek.groups[s.peek.selected_group]
+    let name_width = if current.name_width > 0.0 { current.name_width } else { editor.display_width(name, 4).to_f32() * 6.4 }
+    let title_w = std.f32.min(r.w * 0.42, 6.0 + name_width)
+    p.text(rect(x, r.y, title_w, hh), name, t.text)
+    let count = s.choices.len()
+    let heading = " - ${s.peek.heading} ($count)"
+    let remaining = r.w - title_w - 48.0
+    let suffix = std.f32.min(remaining, 6.4 * heading.len().to_f32())
+    let parent_path = if path.is_empty() { "" } else { parent(path) }
+    let measured = if current.folder_width > 0.0 { current.folder_width } else { editor.display_width(parent_path, 4).to_f32() * 5.9 }
+    let path_w = std.f32.min(remaining - suffix, measured + 2.0)
+    p.text(rect(x + title_w, r.y, path_w, hh), parent_path, t.secondary, 11.7)
+    p.text(rect(x + title_w + path_w, r.y, suffix, hh), heading, t.text, 13.0)
+    p.target(rect(r.x, r.y, r.w - 27.0, hh - 1.0), .PeekOpen)
+    p.button(rect(r.x + r.w - 24.0, r.y + 1.0, 22.0, hh - 2.0), "close", .Dismiss)
+    let area = rect(r.x, r.y + hh, split - r.x, r.h - hh - 1.0)
+    if s.peek_tab(selected.path) is .Some(i) { paint_location(s, s.tabs[i], area, l, mut p) }
+    else if s.peek.display is .Some(tab) { paint_location(s, tab, area, l, mut p) }
+    else { p.text(rect(area.x + 15.0, area.y + 8.0, area.w - 30.0, ROW), s.peek.error, t.secondary) }
+    let y = area.y + 1.0
+    for j in s.peek.scroll..s.peek.rows.len() {
+        if y + ROW > area.y + area.h { break }
+        let row = s.peek.rows[j]
+        let at = rect(split, y, r.x + r.w - split - 1.0, ROW)
+        let action = Action.PeekRow(j)
+        if j == s.peek.cursor { p.box(at, if t.light { 0xd9ecff } else { 0x1d2b31 }, 4.0, t.focus) }
+        else if p.hover == action { p.box(at, t.hover, 4.0) }
+        if row.folder {
+            let group = s.peek.groups[row.group]
+            p.icon(rect(split + 9.0, y, 16.0, ROW), if group.open { "chevron-down" } else { "chevron-right" }, t.text, 14.0)
+            let label = base(group.file)
+            let text_w = if group.name_width > 0.0 { group.name_width } else { editor.display_width(label, 4).to_f32() * 6.4 }
+            let width = std.f32.min(text_w + 3.0, at.w - 69.0)
+            p.text(rect(split + 30.0, y, width, ROW), label, t.text)
+            let count = "${group.count}"
+            let bw = std.f32.max(19.0, 10.0 + 6.2 * count.len().to_f32())
+            let badge = rect(at.x + at.w - bw - 11.0, y + 2.0, bw, 19.0)
+            let detail_x = split + 34.0 + width
+            if badge.x > detail_x + 20.0 {
+                p.text(rect(detail_x, y, badge.x - detail_x - 8.0, ROW), s.tree.quick_folder(group.file), t.secondary, 11.7)
+            }
+            p.box(badge, if t.light { t.accent } else { 0x507d9c }, 9.5)
+            p.text(badge, count, 0xffffff, 11.0, ui.FACE_REGULAR, .Center)
+        } else {
+            let pad = if s.peek.groups.len() > 1 { 37.0f32 } else { 30.0f32 }
+            paint_peek_label(s, s.choices[row.index], rect(split + pad, y, at.w - pad, ROW), mut p)
+        }
+        p.target(at, action)
+        y += ROW
+    }
+    p.box(rect(split, area.y, 1.0, area.h), if s.drag == .PeekDivider { t.focus } else { t.edge })
+    p.target(rect(split - 3.0, area.y, 7.0, area.h), .PeekDivider)
+    p.target(rect(r.x, r.y + r.h - 3.0, r.w, 7.0), .PeekHeight)
+}
+
+fn Workbench.paint_references(s: Workbench, tab: Tab, l: Layout, row: ViewRow, y: f32, mut p: Surface, preview: bool = false) {
+    let n = if preview { s.peek.selected_group } else { s.peek.active_group ?? return }
+    if n >= s.peek.groups.len() { return }
+    let group = s.peek.groups[n]
+    let i = group.start
+    let end = std.num.min(s.choices.len(), group.start + group.count)
+    let hi = end
+    while i < hi {
+        let mid = i + (hi - i) / 2
+        if s.choices[mid].pos.line < row.line { i = mid + 1 } else { hi = mid }
+    }
+    while i < end && s.choices[i].pos.line == row.line {
+        let span = peek_span(tab.model.buffer, s.choices[i])
+        let ink = if p.t.light { p.t.selection } else if preview { 0x234d5e } else if i == s.selected { 0x243942 } else { 0x1d3d4b }
+        highlight(mut p, l, tab, row, y, span, ink)
+        i += 1
+    }
+}

@@ -1,0 +1,76 @@
+namespace bloodedit
+
+// The native renderer handles geometric SVGs. Never load scripts, fonts,
+// external resources or style sheets from a vector image.
+const SVG_BYTES: u64 = 1048576
+const SVG_PIXELS: u64 = 4194304
+
+fn svg_picture(text: str, version: u64 = 0) -> Option<Picture> {
+    if text.len() > SVG_BYTES || !text.contains("<svg") { return .None }
+    let viewport = svg.probe_svg_viewport(std.bytes.of_str(text), 0, 0) ?? return .None
+    let w = viewport.width
+    let h = viewport.height
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > SVG_PIXELS { return .None }
+    .Some(Picture { width: w, height: h, vector: true, source_revision: version, alpha: true })
+}
+
+fn Picture.render_scale(pic: Picture, area: ui.Rect) -> u64 {
+    if !pic.vector { return 1 }
+    let factor = std.num.clamp((pic.scale(area) * 2.0 + 0.99).to_u64(), 1u64, 16u64)
+    while factor > 1 && pic.width * pic.height * factor * factor > SVG_PIXELS { factor -= 1 }
+    factor
+}
+
+fn vector_pixels(pic: Picture, text: str, scale: u64, mut pixels: Vec<u8>) -> bool {
+    if text.len() > SVG_BYTES || scale == 0 || scale > 16 || pic.width * pic.height * scale * scale > SVG_PIXELS { return false }
+    let img = svg.render(std.bytes.of_str(text), pic.width * scale, pic.height * scale) ?? return false
+    if img.width != pic.width * scale || img.height != pic.height * scale { return false }
+    pixels = move img.pixels
+    true
+}
+
+fn Tab.decode_picture(tab: Tab, pic: Picture, scale: u64, mut pixels: Vec<u8>) -> bool {
+    if pic.vector { return vector_pixels(pic, tab.model.buffer.text(), scale, mut pixels) }
+    let info = image.decode_into(tab.original.view_of(), picture_caps(), mut pixels) ?? return false
+    info.w.to_u64() == pic.width && info.h.to_u64() == pic.height && pixels.len() == pic.width * pic.height * 4
+}
+
+fn Tab.is_svg(tab: Tab) -> bool { ext(tab.path) == "svg" && !tab.readonly }
+
+fn Tab.open_vector(mut tab: Tab) -> bool {
+    if !tab.is_svg() || tab.model.buffer.len() > SVG_BYTES { return false }
+    let .Some(pic) = svg_picture(tab.model.buffer.text(), tab.model.version) else { return false }
+    tab.picture = .Some(pic)
+    true
+}
+
+fn Tab.vector_source(mut tab: Tab) {
+    if tab.picture is .Some(pic) && pic.vector { tab.picture = .None }
+}
+
+fn Workbench.show_vector(mut s: Workbench, preview: bool) {
+    if !s.has_file() || !s.tabs[s.active].is_svg() { return }
+    let i = s.active
+    s.cancel()
+    if preview {
+        if !s.tabs[i].open_vector() { s.notice("Cannot preview this SVG. Check the markup, dimensions and 1 MiB source limit.") }
+    } else {
+        s.tabs[i].vector_source()
+        s.detect_mode(i)
+        s.reveal()
+    }
+    s.assist = Assist {}
+}
+
+fn Workbench.update_vector(mut s: Workbench, index: u64) {
+    let .Some(old) = s.tabs[index].picture else { return }
+    if !old.vector || old.source_revision == s.tabs[index].model.version { return }
+    if !s.tabs[index].open_vector() { s.tabs[index].vector_source(); return }
+    if s.tabs[index].picture is .Some(ready) {
+        let pic = ready
+        pic.zoom = old.zoom
+        pic.cx = old.cx
+        pic.cy = old.cy
+        s.tabs[index].picture = .Some(pic)
+    }
+}

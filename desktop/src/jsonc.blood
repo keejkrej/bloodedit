@@ -1,0 +1,149 @@
+namespace bloodedit
+
+// Byte ranges for top-level values in a JSONC object. Callers edit only the
+// requested values, leaving unrelated fields and user comments in place.
+struct Property {
+    key: str
+    lo: u64
+    hi: u64
+}
+
+struct PropertyList {
+    open: u64
+    fields: Vec<Property> = []
+}
+
+priv fn jsonc_gap(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i < text.len() {
+        if text.byte(i) <= 32 { i += 1; continue }
+        if text.byte(i) != 47 || i + 1 >= text.len() { break }
+        let b = text.byte(i + 1)
+        if b == 47 {
+            while i < text.len() && text.byte(i) != 10 && text.byte(i) != 13 { i += 1 }
+        } else if b == 42 {
+            i += 2
+            while i + 1 < text.len() && (text.byte(i) != 42 || text.byte(i + 1) != 47) { i += 1 }
+            i += 2
+        } else { break }
+    }
+    i
+}
+
+priv fn jsonc_string(text: str, offset: u64) -> Option<u64> {
+    let i = offset + 1
+    while i < text.len() {
+        if text.byte(i) == 34 { return .Some(i + 1) }
+        i += if text.byte(i) == 92 { 2u64 } else { 1u64 }
+    }
+    .None
+}
+
+priv fn jsonc_end(text: str, offset: u64) -> Option<u64> {
+    let i = offset
+    let level = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34 { i = jsonc_string(text, i) ?? return .None; if level == 0 { break }; continue }
+        if c == 91 || c == 123 { level += 1 }
+        else if c == 93 || c == 125 {
+            if level == 0 { break }
+            level -= 1
+            if level == 0 { i += 1; break }
+        } else if level == 0 && (c <= 32 || c == 44 || c == 47) { break }
+        else if c == 47 {
+            let next = jsonc_gap(text, i)
+            if next <= i { return .None }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    if level != 0 || i <= offset || i > text.len() { .None } else { .Some(i) }
+}
+
+fn object_properties(text: str) -> Option<PropertyList> {
+    let start = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let open = jsonc_gap(text, start)
+    if open >= text.len() || text.byte(open) != 123 { return .None }
+    let list = PropertyList { open }
+    let i = jsonc_gap(text, open + 1)
+    let keys: Set<str> = Set.new()
+    while i < text.len() {
+        if text.byte(i) == 125 { return .Some(move list) }
+        if text.byte(i) != 34 || list.fields.len() >= 16384 { return .None }
+        let end = jsonc_string(text, i) ?? return .None
+        let key = std.json.decode<str>(text[i..end].clone()) ?? return .None
+        if !keys.insert(key.clone()) { return .None }
+        i = jsonc_gap(text, end)
+        if i >= text.len() || text.byte(i) != 58 { return .None }
+        let lo = jsonc_gap(text, i + 1)
+        let hi = jsonc_end(text, lo) ?? return .None
+        list.fields.push(Property { key: move key, lo, hi })
+        i = jsonc_gap(text, hi)
+        if i < text.len() && text.byte(i) == 44 { i = jsonc_gap(text, i + 1) }
+        else if i >= text.len() || text.byte(i) != 125 { return .None }
+    }
+    .None
+}
+
+fn PropertyList.find_key(list: PropertyList, name: str) -> Option<u64> {
+    for i in 0..list.fields.len() { if list.fields[i].key == name { return .Some(i) } }
+    .None
+}
+
+// Both snapshots come from Preferences.settings_json in stable field order.
+// The actual document can put keys in any order, use JSON escapes or CRLF,
+// and contain unsupported settings that must survive each update.
+fn patch_settings(source: str, before: str, after: str) -> Option<str> {
+    let .Some(document) = jsonc(source) else { return .None }
+    if !document.is_object() { return .None }
+    let list = object_properties(source) ?? return .None
+    let old = object_properties(before) ?? return .None
+    let next = object_properties(after) ?? return .None
+    let changes: Map<str, str> = Map.new()
+    let fresh: Vec<str> = []
+    for field in next.fields {
+        let value = after[field.lo..field.hi]
+        if old.find_key(field.key) is .Some(i) && before[old.fields[i].lo..old.fields[i].hi] == value { continue }
+        if list.find_key(field.key).is_some() { changes.insert(field.key.clone(), value.clone()) }
+        else { fresh.push("${std.json.encode(field.key)}: $value") }
+    }
+    let output = ""
+    let offset = 0u64
+    if !fresh.is_empty() {
+        let eol = if source.contains("\r\n") { "\r\n" } else { "\n" }
+        offset = list.open + 1
+        output.push(source[..offset])
+        for i in 0..fresh.len() {
+            output.push(eol)
+            output.push("    ")
+            output.push(fresh[i])
+            if i + 1 < fresh.len() || !list.fields.is_empty() { output.push(",") }
+        }
+        if offset < source.len() && source.byte(offset) != 13 && source.byte(offset) != 10 { output.push(eol) }
+    }
+    for field in list.fields {
+        if changes.lookup(field.key) is .Some(value) {
+            output.push(source[offset..field.lo])
+            output.push(value)
+            offset = field.hi
+        }
+    }
+    output.push(source[offset..])
+    if output.len() > SEARCH_BYTES || jsonc(output).is_none() { return .None }
+    .Some(move output)
+}
+
+test "settings JSONC edits preserve comments, nested objects, escaped keys, CRLF and trailing commas" {
+    let source = "\u{feff}// profile\r\n{\r\n  /* keep */ \"edi\\u0074or.fontSize\": 12 /* px */,\r\n  \"misc\": [{\"x\":\"} // \\\"\"}, /* c */ 4],\r\n}\r\n"
+    let before = "{\"editor.fontSize\":12,\"editor.insertSpaces\":false}"
+    let after = "{\"editor.fontSize\":18,\"editor.insertSpaces\":true}"
+    let result = patch_settings(source, before, after) ?? ""
+    assert result.contains("/* keep */ \"edi\\u0074or.fontSize\": 18 /* px */,")
+    assert result.contains("\"misc\": [{\"x\":\"} // \\\"\"}, /* c */ 4],\r\n}\r\n")
+    assert result.starts_with("\u{feff}// profile\r\n{\r\n    \"editor.insertSpaces\": true,\r\n")
+    assert patch_settings(result, after, after) == .Some(result.clone())
+    assert patch_settings("{\"x\":1,\"x\":2}", before, after).is_none()
+    assert patch_settings("{ /* broken }", before, after).is_none()
+}

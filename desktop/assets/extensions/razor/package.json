@@ -1,0 +1,36 @@
+{
+  "name": "razor",
+  "displayName": "Razor Language Basics",
+  "description": "Provides syntax highlighting, bracket matching and folding in Razor files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "razor",
+        "scopeName": "text.html.cshtml",
+        "path": "./syntaxes/cshtml.tmLanguage.json",
+        "embeddedLanguages": {
+          "section.embedded.source.cshtml": "csharp",
+          "source.css": "css",
+          "source.js": "javascript"
+        }
+      }
+    ],
+    "languages": [
+      {
+        "id": "razor",
+        "aliases": [
+          "Razor",
+          "razor"
+        ],
+        "extensions": [
+          ".cshtml",
+          ".razor"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

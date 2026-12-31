@@ -1,0 +1,204 @@
+namespace bloodedit
+
+// md is Blood's streaming CommonMark/GFM reader. The callback only collects
+// data. Local image paths are resolved separately against the document.
+const MARKDOWN_LIMIT: u64 = 524288
+
+@derive(Copy, Eq)
+enum BlockType { Paragraph, Heading(u64), Code, Quote, Table, Rule }
+
+struct MdRun {
+    text: str
+    image_url: str = ""
+    embedded: Option<MdEmbedded> = .None
+    strong: bool = false
+    italic: bool = false
+    strike: bool = false
+    code: bool = false
+    link: str = ""
+}
+
+struct MdCell {
+    runs: Vec<MdRun> = []
+}
+
+struct MdBlock {
+    kind: BlockType = .Paragraph
+    at: u64 = 0
+    end: u64 = 0
+    depth: u64 = 0
+    quote: u64 = 0
+    marker: str = ""
+    tight: bool = false
+    runs: Vec<MdRun> = []
+    code: str = ""
+    language: str = ""
+    cells: Vec<MdCell> = []
+    columns: Vec<md.Align> = []
+}
+
+struct MdWalk {
+    quote: u64 = 0
+    depth: u64 = 0
+    pending: str = ""
+}
+
+struct MdInline {
+    strong: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    link: str = ""
+    image: u64 = 0
+    src: str = ""
+    alt: str = ""
+}
+
+priv fn MdInline.emit(mut state: MdInline, mut runs: Vec<MdRun>, move text: str, code: bool = false) {
+    if text.is_empty() || runs.len() >= 32768 { return }
+    if state.image > 0 { state.alt.push(text); return }
+    runs.push(MdRun { text: move text, strong: state.strong > 0, italic: state.italic > 0,
+        strike: state.strike > 0, code, link: if state.image == 0 { state.link.clone() } else { "" } })
+}
+
+priv fn MdInline.read(mut state: MdInline, mut runs: Vec<MdRun>, ev: md.Inline) {
+    match ev {
+        .Open { tag } => match tag {
+            .Em => state.italic += 1
+            .Strong => state.strong += 1
+            .Del => state.strike += 1
+        }
+        .Close { tag } => match tag {
+            .Em => state.italic = state.italic.saturating_sub(1)
+            .Strong => state.strong = state.strong.saturating_sub(1)
+            .Del => state.strike = state.strike.saturating_sub(1)
+        }
+        .Text { text } | .Html { text } => state.emit(mut runs, std.text.from_utf8_lossy(text))
+        .Code { text } => state.emit(mut runs, std.text.from_utf8_lossy(text), true)
+        .Break { kind } => state.emit(mut runs, if kind == .Hard { "\n" } else { " " })
+        .Link { safe, dest, .. } => state.link = if safe && dest.len <= 2048 { std.text.from_utf8_lossy(dest) } else { "" }
+        .EndLink => state.link = ""
+        .Image { dest, safe, .. } => {
+            if state.image == 0 {
+                state.src = if safe && dest.len <= 2048 { std.text.from_utf8_lossy(dest) } else { "" }
+                state.alt = ""
+            }
+            state.image += 1
+        }
+        .EndImage => {
+            state.image = state.image.saturating_sub(1)
+            if state.image == 0 && runs.len() < 32768 {
+                let url = std.mem.replace(mut state.src, "")
+                runs.push(MdRun { text: "[Image: ${state.alt}]", image_url: move url, link: state.link.clone() })
+                state.alt = ""
+            }
+        }
+        .Autolink { kind, text, safe } => {
+            let value = std.text.from_utf8_lossy(text)
+            if safe && value.len() <= 2048 {
+                state.link = if kind is .Www { "https://$value" } else if kind is .Email { "mailto:$value" } else { value.clone() }
+            }
+            state.emit(mut runs, move value)
+            state.link = ""
+        }
+    }
+}
+
+priv fn md_cell(mut inlines: md.Inlines, bytes: [u8]) -> MdCell {
+    let state = MdInline {}
+    let cell = MdCell {}
+    inlines.parse_cell(bytes) { ev => state.read(mut cell.runs, ev) }
+    move cell
+}
+
+priv fn MdBlock.table(mut b: MdBlock, batch: md.Batch, mut inlines: md.Inlines, text: md.Span, layout: md.TableLayout) {
+    let data = text.slice(batch.text)
+    if layout.end - layout.start > 64 {
+        b.kind = .Code
+        b.code = std.text.from_utf8_lossy(data)
+        return
+    }
+    for i in layout.start..layout.end {
+        let col = batch.columns[i]
+        b.columns.push(col.align)
+        b.cells.push(md_cell(mut inlines, col.cell.slice(data)))
+    }
+    let count = b.columns.len()
+    let pos = layout.body
+    let spans: Vec<md.Span> = []
+    while pos < data.len && count > 0 && b.cells.len() + count <= 16384 {
+        let end = pos
+        while end < data.len && data[end] != 10 { end += 1 }
+        if end > pos {
+            spans.clear()
+            md.split_table_row(data[pos..end], mut spans)
+            for i in 0..count {
+                if i < spans.len() { b.cells.push(md_cell(mut inlines, spans[i].slice(data[pos..end]))) }
+                else { b.cells.push(MdCell {}) }
+            }
+        }
+        pos = end + 1
+    }
+}
+
+priv fn md_block(batch: md.Batch, i: u64, mut inlines: md.Inlines, mut state: MdWalk, mut blocks: Vec<MdBlock>) {
+    if blocks.len() >= 24000 { return }
+    let source = batch.sources[i]
+    let b = MdBlock { at: source.start, end: source.end, depth: state.depth, quote: state.quote }
+    match batch.events[i] {
+        .Quote { count } => { state.quote += count; return }
+        .EndQuote { count } => { state.quote = state.quote.saturating_sub(count); return }
+        .Item { kind, position, task } => {
+            if position is .First { .. } { state.depth += 1 }
+            state.pending = match kind { .Ordered { start } => "$start.", .Bullet => "•" }
+            if task == .Checked { state.pending.push(" [x]") }
+            if task == .Unchecked { state.pending.push(" [ ]") }
+            return
+        }
+        .EndItem => { state.pending = ""; return }
+        .EndList { count, .. } => { state.depth = state.depth.saturating_sub(count); state.pending = ""; return }
+        .Heading { level, text } => {
+            b.kind = .Heading(level)
+            let run = MdInline {}
+            inlines.parse(text.slice(batch.text)) { ev => run.read(mut b.runs, ev) }
+        }
+        .Para { text, .. } => {
+            b.tight = md.is_tight_para(batch.events, i)
+            let run = MdInline {}
+            inlines.parse(text.slice(batch.text)) { ev => run.read(mut b.runs, ev) }
+        }
+        .Rule => b.kind = .Rule
+        .Raw { text } => b.runs.push(MdRun { text: std.text.from_utf8_lossy(text.slice(batch.text)) })
+        .Code { info, text } => {
+            b.kind = .Code
+            let raw = std.text.from_utf8_lossy(info.slice(batch.text))
+            b.language = std.text.lower(raw.trim().split(" ")[0])
+            b.code = std.text.from_utf8_lossy(text.slice(batch.text))
+        }
+        .Table { text, layout } => { b.kind = .Table; b.table(batch, mut inlines, text, layout) }
+    }
+    b.marker = std.mem.replace(mut state.pending, "")
+    blocks.push(move b)
+}
+
+fn markdown_blocks(text: str) -> Vec<MdBlock> {
+    let blocks: Vec<MdBlock> = []
+    if text.len() > MARKDOWN_LIMIT { return move blocks }
+    let state = MdWalk {}
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len { md_block(batch, i, mut inlines, mut state, mut blocks) }
+    }
+    move blocks
+}
+
+test "GFM reader exposes source positions, headings, styling, task lists, code, tables and safe links" {
+    let text = "# Notes\n\n> Read **bold** and [more](a.md).\n\n- [x] Task\n\n~~~ts\nconst n = 1;\n~~~\n\n| x | y |\n|---|---:|\n| a | b |\n"
+    let blocks = markdown_blocks(text)
+    assert blocks.len() == 5 && blocks[0].kind == .Heading(1) && blocks[0].runs[0].text == "Notes"
+    assert blocks[1].quote == 1 && blocks[1].runs[1].strong && blocks[1].runs[3].link == "a.md"
+    assert blocks[2].marker == "• [x]" && blocks[2].tight
+    assert blocks[3].language == "ts" && blocks[3].code.contains("const n")
+    assert blocks[4].columns[1] == .Right && blocks[4].cells.len() == 4 && blocks[4].cells[3].runs[0].text == "b"
+    let unsafe = markdown_blocks("[bad](command:open) <script>hello</script> ![label](https://example.test/a.jpg)")
+    assert unsafe.len() == 1
+    for run in unsafe[0].runs { assert run.link.is_empty() }
+}

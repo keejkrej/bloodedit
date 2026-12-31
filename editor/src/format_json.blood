@@ -1,0 +1,68 @@
+namespace editor
+
+// Change whitespace between tokens only. Parsing into a map and re-encoding
+// could change the spelling of numbers, Unicode escapes, and duplicate keys.
+priv fn json_break(mut out: str, depth: u64, indent: str) {
+    out.push("\n")
+    for _ in 0..depth { out.push(indent) }
+}
+
+pub fn format_json(text: str, indent: str) -> Option<str> {
+    if text.len() > 2097152 || indent.len() > 16 { return .None }
+    let _ = std.json.Value.parse(text) ?? return .None
+    let out = ""
+    let i: u64 = 0
+    let depth: u64 = 0
+    let previous: u8 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c <= 32 { i += 1; continue }
+        let close = c == 125 || c == 93
+        let opened = previous == 123 || previous == 91
+        if close { depth -= 1 }
+        if previous == 44 || (opened && !close) || (close && !opened) {
+            json_break(mut out, depth, indent)
+        } else if previous == 58 { out.push(" ") }
+        if c == 123 || c == 91 { depth += 1 }
+        if depth > 256 || out.len() > 16777216 { return .None }
+        let start = i
+        i += 1
+        if c == 34 {
+            while i < text.len() {
+                let b = text.byte(i)
+                i += 1
+                if b == 34 { break }
+                if b == 92 { i += 1 }
+            }
+        }
+        out.push(text[start..i])
+        previous = c
+    }
+    if text.ends_with("\n") { out.push("\n") }
+    .Some(move out)
+}
+
+pub fn Model.format_json(mut m: Model) -> Option<bool> {
+    let source = m.buffer.text()
+    let indent = if m.spaces { " ".repeat(std.num.min(m.tab_size, 16u64)) } else { "\t" }
+    let text = format_json(source, indent) ?? return .None
+    if text == source { return .Some(false) }
+    let n = m.buffer.len()
+    let old = m.position()
+    let changed = m.replace(0, n, text)
+    let caret = m.buffer.offset(old)
+    m.finish_edit(Selection.at(caret))
+    .Some(changed)
+}
+
+test "formatting JSON preserves token text including escapes, exponent and empty containers" {
+    let input = "{\"a\": [1.50e+08, \"}, \\\" \\u0041\"],\"b\": { }, \"c\": [ ] }\n"
+    let output = "{\n  \"a\": [\n    1.50e+08,\n    \"}, \\\" \\u0041\"\n  ],\n  \"b\": {},\n  \"c\": []\n}\n"
+    let m = Model.new(input)
+    m.tab_size = 2
+    assert m.format_json() == .Some(true)
+    assert m.buffer.text() == output
+    assert m.format_json() == .Some(false)
+    assert m.undo() && m.buffer.text() == input
+    assert format_json("{x}", "\t").is_none()
+}

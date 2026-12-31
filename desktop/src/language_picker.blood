@@ -1,0 +1,113 @@
+namespace bloodedit
+
+fn language_picker(mode: Mode) -> bool {
+    mode == .Language || mode == .AssociateLanguage || mode == .SettingsLanguage
+}
+
+// Include enabled local contributions even if the built-in filename table
+// has no entry. The identifier remains stable when the display name changes.
+fn append_language(mut rows: Vec<Choice>, mut seen: Set<str>, id: str, display: str, details: bool, current: str) {
+    if id.is_empty() || id.len() > 128 || display.is_empty() || seen.contains(id) { return }
+    let _ = seen.insert(id.clone())
+    let detail = if !details { "" } else if current == id { "($id) - Configured Language" } else { "($id)" }
+    let suffix = language_suffix(id)
+    rows.push(Choice { title: display.clone(), detail: move detail, path: id.clone(), container: "file.$suffix" })
+}
+
+fn Workbench.language_choices(s: Workbench, filtering: bool) -> Vec<Choice> {
+    let details = s.mode != .AssociateLanguage
+    let current = if s.mode == .Language && s.has_file() { language_id(s.tabs[s.active].language_file()) } else { "" }
+    let languages: Vec<Choice> = []
+    let seen: Set<str> = Set.new()
+    for entry in s.addons.items {
+        if entry.disabled { continue }
+        for lang in entry.languages {
+            append_language(mut languages, mut seen, lang.id, lang.name, details, current)
+        }
+    }
+    for key in LANGUAGES {
+        let id = language_id("file.$key")
+        let name = label("file.$key")
+        if name != "Plain Text" || id == "plaintext" {
+            append_language(mut languages, mut seen, id, name, details, current)
+        }
+    }
+    languages.sort_by(command_order)
+    if s.mode != .Language || filtering { return move languages }
+    let rows: Vec<Choice> = [item("Auto Detect", .DetectLanguage)]
+    if s.has_file() {
+        let tab = s.tabs[s.active]
+        let suffix = association_name(tab)
+        if !suffix.is_empty() { rows.push(item("Configure File Association for '$suffix'...", .AssociateLanguage)) }
+        let name = tab.language_name()
+        rows.push(item("Configure '$name' language based settings...", .SettingsLanguage))
+        if !suffix.is_empty() { rows.push(item("Search Installed Extensions for '$suffix'...", .ExtensionLanguage)) }
+    }
+    for row in move languages { rows.push(move row) }
+    move rows
+}
+
+fn association_name(tab: Tab) -> str {
+    if tab.path.is_empty() { return "" }
+    let suffix = ext(tab.name)
+    if suffix.is_empty() || tab.name == ".$suffix" { tab.name.clone() } else { ".$suffix" }
+}
+
+fn Workbench.language_settings(mut s: Workbench, id: str) {
+    s.settings_workspace = false
+    s.settings_section = 0
+    s.pick(.Settings, "@lang:$id ")
+}
+
+fn Workbench.switch_language(mut s: Workbench, i: u64, id: str) {
+    if i >= s.tabs.len() || s.tabs[i].readonly { return }
+    s.tabs[i].lang = if id.is_empty() { "" } else { language_suffix(id) }
+    s.detect_mode(i)
+    s.tabs[i].wrap_override = .None
+    s.configure_document(i, true)
+    s.tabs[i].server_version = 0
+    s.tabs[i].diagnose()
+    s.sync_symbols()
+    s.reveal()
+}
+
+fn Workbench.choose_language(mut s: Workbench, choice: Choice) needs { std.sys.Fs } {
+    let mode = s.mode
+    let i = s.active
+    s.cancel()
+    if mode == .SettingsLanguage {
+        if !choice.path.is_empty() { s.language_settings(choice.path) }
+        return
+    }
+    if !s.has_file() { return }
+    if mode == .AssociateLanguage {
+        let suffix = association_name(s.tabs[i])
+        if suffix.is_empty() || choice.path.is_empty() { return }
+        let key = if suffix.starts_with(".") && suffix != s.tabs[i].name { "*$suffix" } else { suffix.clone() }
+        let workspace = s.resources.workspace.contains_pattern(key)
+        if s.write_setting(workspace, "files.associations", key, std.json.encode(choice.path)) {
+            s.switch_language(i, "")
+        }
+        return
+    }
+    match choice.action {
+        .DetectLanguage => s.switch_language(i, "")
+        .AssociateLanguage => s.pick(.AssociateLanguage)
+        .SettingsLanguage => {
+            let id = language_id(s.tabs[i].language_file())
+            s.language_settings(if id.is_empty() { "plaintext" } else { id.clone() })
+        }
+        .ExtensionLanguage => {
+            let lang = s.tabs[i].language_name()
+            s.side = .Extensions
+            s.side_visible = true
+            s.pick(.ExtensionFilter, lang)
+        }
+        _ => if !choice.path.is_empty() { s.switch_language(i, choice.path) }
+    }
+}
+
+fn SettingsLayer.contains_pattern(layer: SettingsLayer, pattern: str) -> bool {
+    for entry in layer.associations { if entry.pattern == pattern { return true } }
+    false
+}

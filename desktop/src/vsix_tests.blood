@@ -1,0 +1,96 @@
+namespace bloodedit
+
+fn sample_vsix(version: str, include: str = "../base.json", scope: str = "source.stone") -> Vec<u8> fails { zip.Error } {
+    let source = """
+        {"name":"demo","displayName":"%title%","version":"$version","publisher":"Studio","main":"index.js",
+         "activationEvents":["*"],"contributes":{
+            "commands":[{"command":"neverRun","title":"Run"}],
+            "themes":[{"path":"./themes/stone.json","label":"Stone","uiTheme":"vs-dark"}],
+            "languages":[{"id":"stone","extensions":[".rock"],"configuration":"lang.json"}],
+            "grammars":[{"language":"stone","scopeName":"source.stone","path":"tm.json"}],
+            "snippets":[{"language":"stone","path":"./stone.code-snippets"}]}}
+        """
+    let out = zip.Archive.new()
+    out.put("extension/package.json", std.bytes.of_str(source), .Deflated)?
+    out.put("extension/index.js", std.bytes.of_str("throw Error()"), .Stored)?
+    out.put("extension/package.nls.json", std.bytes.of_str("{\"title\":\"Stone Editor\"}"), .Deflated)?
+    out.put("extension/lang.json", std.bytes.of_str("{\"comments\":{\"lineComment\":\"//\"}}"), .Stored)?
+    out.put("extension/tm.json", std.bytes.of_str("{\"scopeName\":\"$scope\",\"patterns\":[]}"), .Stored)?
+    out.put("extension/base.json", std.bytes.of_str("{\"colors\":{\"editor.background\":\"#222\"}}"), .Deflated)?
+    out.put("extension/themes/stone.json", std.bytes.of_str("{\"include\":\"$include\",\"colors\":{\"editor.foreground\":\"#acf\",}}"), .Deflated)?
+    out.put("extension/stone.code-snippets", std.bytes.of_str("{\"Demo\":{\"prefix\":\"demo\",\"body\":\"test\"}}"), .Deflated)?
+    zip.Archive.to_bytes(out)
+}
+
+test "VSIX filters code and resolves only local bounded JSON contributions" {
+    let data = sample_vsix("1.2.3")?
+    let .Some(plan) = plan_vsix(data.view_of(), "example.vsix") else { assert false; return }
+    assert plan.name == "Stone Editor" && plan.id == "Studio.demo" && plan.has_code && plan.supplied == [1; 4]
+    assert plan.summary() == "1 theme, 1 language, 1 grammar, 1 snippet file"
+    assert plan.files.len() == 6
+    for part in plan.files {
+        assert part.name.ends_with(".json") && !part.name.contains("/") && !part.name.contains("\\")
+        assert !part.data.contains("index.js") && !part.data.contains("activationEvents") && !part.data.contains("neverRun")
+    }
+    assert plan_vsix(std.bytes.of_str("no"), "corrupt.vsix").is_none()
+    for path in ["../../base.json", "stone.json", "z:/base.json", "/base.json", "https://example.com/a.json", "../index.js"] {
+        let broken = sample_vsix("1.0", path)?
+        assert plan_vsix(broken.view_of(), "broken.vsix").is_none()
+    }
+    let code = zip.Archive.new()
+    code.put("extension/package.json", std.bytes.of_str("{\"name\":\"demo\",\"version\":\"2\",\"publisher\":\"Studio\",\"main\":\"index.js\"}"), .Stored)?
+    assert plan_vsix(zip.Archive.to_bytes(code).view_of(), "code.vsix").is_none()
+}
+
+test "VSIX confirmation persists only data, checks updates and archives before removal" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-vsix")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let home = join(dir, "Local")
+        let path = join(dir, "stone.vsix")
+        let target = vsix_target(home, "Studio.demo")
+        let manifest = join(target, "package.json")
+        let s = Workbench { home: home.clone() }
+        let first = sample_vsix("1.0")?
+        std.sys.Fs.write(path, first)?
+        s.path_choice(path)
+        assert s.mode == .ConfirmExtension && s.vsix.is_some() && !std.sys.Fs.exists(home)?
+        s.on_key(.Escape, ui.Mods {})
+        assert s.vsix.is_none() && !std.sys.Fs.exists(home)?
+        s.preview_vsix(path)
+        s.on_key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists(manifest)? && !std.sys.Fs.exists(join(target, "index.js"))?
+        assert s.addons.items.len() == 1 && s.managed(s.addons.items[0])
+        assert s.addons.items[0].languages.len() == 1 && s.addons.grammars.len() == 1 && s.addons.snippets.len() == 1
+        assert s.has_file() && s.tabs[s.active].extension.is_some() && s.use_theme("Stone")
+        let t = s.custom_theme ?? Theme {}
+        assert t.editor == 0x222222 && t.code == 0xaaccff
+        s.extension_toggle(0)
+        assert s.addons.items[0].disabled && s.addons.grammars.is_empty()
+        s.extension_toggle(0)
+        let invalid = sample_vsix("2.0", "../base.json", "source.wrong")?
+        std.sys.Fs.write(path, invalid)?
+        s.preview_vsix(path)
+        s.confirm(.ConfirmVsix)
+        s.discover()
+        assert s.addons.items[0].version == "1.0"
+        let next = sample_vsix("2.0")?
+        std.sys.Fs.write(path, next)?
+        s.preview_vsix(path)
+        s.confirm(.ConfirmVsix)
+        assert s.addons.items[0].version == "2.0"
+        let archive = join(home, "vsix-backups")
+        assert std.sys.Fs.exists(join(join(archive, "ext-studio.demo-0"), "package.json"))?
+        s.command(.UninstallVsix(0))
+        assert s.mode == .ConfirmExtension
+        let .Some(doc) = read_config(manifest) else { assert false; return }
+        std.sys.Fs.write(manifest, std.bytes.of_str("${doc.encode()}  "))?
+        s.on_key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists(manifest)?
+        s.discover()
+        s.command(.UninstallVsix(0))
+        s.on_key(.Enter, ui.Mods {})
+        assert !std.sys.Fs.exists(target)? && s.addons.items.is_empty() && s.tabs.is_empty()
+        assert std.sys.Fs.exists(join(join(archive, "ext-studio.demo-1"), "package.json"))?
+    }
+}

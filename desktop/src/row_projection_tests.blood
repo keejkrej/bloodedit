@@ -1,0 +1,74 @@
+namespace bloodedit
+
+test "wrapped rows and nested folds round trip across editor layout and scroll coordinates" {
+    let tab = Tab.fresh("rows.txt", "")
+    tab.document_id = 1
+    tab.model = editor.Model.new("0123456789\nA\nhidden\nall hidden\nend\n\t🥑text\nlast line")
+    tab.model.folds.push(editor.Fold { first: 3, last: 4 })
+    tab.model.folds.push(editor.Fold { first: 2, last: 5 })
+    let l = layout(Workbench {}, 1000.0, 780.0)
+    l.columns = 4
+    let m = RowProjection {}
+    assert m.update(tab, l, true, true)
+    assert !m.update(tab, l, true, true)
+    assert m.row(1) == 1 && m.row(1, 2) == 3 && m.row(2) == 4
+    assert m.row(5) == 4 && m.row(6) == 5 && !m.contains(3)
+    let rows = viewport(tab, ViewState {}, l, true)
+    assert m.total(7) == rows.len()
+    for i in 0..rows.len() {
+        let v = m.location(i + 1)
+        assert v.top == rows[i].line && v.sub == rows[i].sub
+        assert m.row(v.top, v.sub) == i + 1
+    }
+    assert m.update(tab, l, false, false) && m.total(7) == 4
+    assert m.location(3).top == 6 && m.location(4).top == 7
+    tab.model.folds.clear()
+    assert m.update(tab, l, false, false) && m.total(7) == 7
+    assert !m.update(tab, l, false, false)
+}
+
+test "scrollbar drag can reach a wrapped continuation in one group independently of the adjacent group" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0, wrap: true, ratio: 0.38 }
+        s.new_file()
+        s.on_text("a".repeat(2400))
+        s.tabs[0].model.navigate(.Top, false)
+        s.reveal()
+        s.command(.Split)
+        s.ratio = 0.38
+        assert s.refresh_rows()
+        let l = s.dimensions()
+        let right = s.projections[0].total(1)
+        let left = s.projections[1].total(1)
+        assert right != left && right > 1
+        let bar = s.scrollbar_for(false)
+        assert bar.limit == right - 1
+        s.pointer(.Scroll, bar.thumb.x + 3.0, bar.thumb.y + 2.0, 1, ui.Mods {}, .Left)
+        s.drag_to(bar.track.x, l.h)
+        assert s.tabs[0].top == 1 && s.tabs[0].sub == right - 1
+        assert s.other.top == 1 && s.other.sub == 0
+        s.pointer(.Minimap, l.content.x + l.content.w + 10.0,
+            l.content.y + (l.rows / 2 + 5).to_f32() * 2.0, 1, ui.Mods {}, .Left)
+        assert s.tabs[0].top == 1 && s.tabs[0].sub == 5
+        s.width = 700.0
+        assert s.refresh_rows()
+        assert s.projections[0].total(1) > right
+    }
+}
+
+test "progressive row mapping resumes after a batch and drops stale widths after edits" {
+    let tab = Tab.fresh("rows.txt", "")
+    tab.document_id = 8
+    tab.model = editor.Model.new("abcdef\n".repeat(2300))
+    let l = layout(Workbench {}, 1000.0, 780.0)
+    l.columns = 4
+    let m = RowProjection {}
+    assert m.update(tab, l, true, false) && m.reached == 2048
+    assert m.update(tab, l, true, false) && m.reached == 2301
+    assert m.total(2301) == 4601 && m.location(4600).top == 2300
+    assert !m.update(tab, l, true, false)
+    tab.model.select_all()
+    let _ = tab.model.insert("abc", false)
+    assert m.update(tab, l, true, false)
+    assert m.total(1) == 1 && m.breaks.is_empty()
+}

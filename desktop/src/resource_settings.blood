@@ -1,0 +1,310 @@
+namespace bloodedit
+
+// Keep the window defaults and the resource's effective configuration
+// separate. Two visible groups can have different languages and roots.
+@derive(Copy)
+struct DocumentOptions {
+    editor: Options = Options {}
+    font: f32 = 14.0
+    height: u64 = 0
+    size: u64 = 4
+    spaces: bool = true
+    trim: bool = false
+    auto_save: bool = false
+    eol: editor.Eol = .LF
+    wrap: bool = false
+    numbers: bool = true
+    whitespace: bool = false
+    minimap: bool = true
+    auto_close: bool = true
+}
+
+fn DocumentOptions.read(mut cfg: DocumentOptions, json: std.json.Value) {
+    cfg.editor.read(json)
+    if number_field(json, "editor.fontSize") is .Some(n) { cfg.font = std.num.clamp(n, 8u64, 40u64).to_f32() }
+    if number_field(json, "editor.lineHeight") is .Some(n) && (n == 0 || n >= 8 && n <= 200) { cfg.height = n }
+    if number_field(json, "editor.tabSize") is .Some(n) { cfg.size = std.num.clamp(n, 1u64, 16u64) }
+    cfg.spaces = read_bool(json, "editor.insertSpaces", cfg.spaces)
+    cfg.trim = read_bool(json, "files.trimTrailingWhitespace", cfg.trim)
+    let save = string_field(json, "files.autoSave")
+    if save == "afterDelay" || save == "off" { cfg.auto_save = save == "afterDelay" }
+    cfg.minimap = read_bool(json, "editor.minimap.enabled", cfg.minimap)
+    let wrap = string_field(json, "editor.wordWrap")
+    if !wrap.is_empty() { cfg.wrap = wrap != "off" }
+    let numbers = string_field(json, "editor.lineNumbers")
+    if !numbers.is_empty() { cfg.numbers = numbers != "off" }
+    let whitespace = string_field(json, "editor.renderWhitespace")
+    if !whitespace.is_empty() { cfg.whitespace = whitespace == "all" }
+    let closing = string_field(json, "editor.autoClosingBrackets")
+    if !closing.is_empty() { cfg.auto_close = closing != "never" }
+    let eol = string_field(json, "files.eol")
+    if eol == "\n" { cfg.eol = .LF } else if eol == "\r\n" { cfg.eol = .CRLF }
+}
+
+fn Workbench.document_defaults(s: Workbench) -> DocumentOptions {
+    DocumentOptions { editor: s.editor_options, font: s.font, height: s.line_height, size: s.tab_size, spaces: s.spaces, trim: s.resources.workspace.trim ?? s.prefs.trim, eol: s.eol,
+        auto_save: s.resources.workspace.auto_save ?? s.prefs.auto_save, wrap: s.wrap, numbers: s.numbers, whitespace: s.whitespace, minimap: s.minimap, auto_close: s.auto_close }
+}
+
+fn Workbench.document_options(s: Workbench, tab: Tab) -> DocumentOptions {
+    if tab.options is .Some(o) { return o }
+    let o = s.document_defaults()
+    if tab.is_markdown() { o.wrap = s.markdown_wrap }
+    o
+}
+
+fn Workbench.active_options(s: Workbench) -> DocumentOptions {
+    if s.has_file() { return s.document_options(s.tabs[s.active]) }
+    s.document_defaults()
+}
+
+struct LanguageSection {
+    ids: Vec<str> = []
+    values: std.json.Value = .Null
+}
+
+struct FileAssociation {
+    matcher: walk.Glob
+    pattern: str
+    language: str
+    on_path: bool
+}
+
+struct SettingsLayer {
+    root: str = ""
+    // Only multi-root folders need their own ordinary (non-language) keys.
+    general: std.json.Value = .Null
+    sections: Vec<LanguageSection> = []
+    associations: Vec<FileAssociation> = []
+    trim: Option<bool> = .None
+    auto_save: Option<bool> = .None
+}
+
+struct SettingsWatch {
+    path: str
+    mark: Option<FileMark>
+}
+
+struct ResourceSettings {
+    watched: Vec<SettingsWatch> = []
+    poll: u64 = 0
+    stamp: Option<FileMark> = .None
+    user: SettingsLayer = SettingsLayer {}
+    workspace: SettingsLayer = SettingsLayer {}
+    folders: Vec<SettingsLayer> = []
+}
+
+// Code OSS configurationRegistry.ts and configurationModels.ts (MIT).
+// Combined selectors are ordered, and an exact language section wins over
+// every matching combined selector, even one from a more local scope.
+fn language_selector(key: str) -> Option<Vec<str>> {
+    if key.len() < 3 || key.len() > 1024 || !key.starts_with("[") { return .None }
+    let ids: Vec<str> = []
+    let i = 0u64
+    while i < key.len() {
+        if key.byte(i) != 91 || ids.len() == 32 { return .None }
+        let start = i + 1
+        i = start
+        while i < key.len() && key.byte(i) != 93 {
+            if key.byte(i) == 91 { return .None }
+            i += 1
+        }
+        if i >= key.len() { return .None }
+        let name = key[start..i].trim().clone()
+        if name.is_empty() { return .None }
+        if !ids.contains(name) { ids.push(move name) }
+        i += 1
+    }
+    .Some(move ids)
+}
+
+fn SettingsLayer.read(json: std.json.Value, root: str = "") -> SettingsLayer {
+    let layer = SettingsLayer { root: root.clone() }
+    if !json.is_object() { return move layer }
+    if !root.is_empty() { layer.general = json.clone() }
+    if json.get_view("files.trimTrailingWhitespace") is .Some(v) { layer.trim = v.as_bool() }
+    let save = string_field(json, "files.autoSave")
+    if save == "afterDelay" || save == "off" { layer.auto_save = .Some(save == "afterDelay") }
+    if object_properties(json.encode()) is .Some(fields) {
+        for entry in fields.fields {
+            if layer.sections.len() >= 256 { break }
+            let .Some(ids) = language_selector(entry.key) else { continue }
+            let .Some(values) = json.get_view(entry.key) else { continue }
+            if values.is_object() { layer.sections.push(LanguageSection { ids: move ids, values: values.to_owned() }) }
+        }
+    }
+    let mappings = field(json, "files.associations")
+    if mappings.is_object() && object_properties(mappings.encode()) is .Some(fields) {
+        for entry in fields.fields {
+            if layer.associations.len() >= 256 { break }
+            let pattern = entry.key.replace("\\", "/")
+            let language = string_field(mappings, entry.key)
+            if language.is_empty() || language.len() > 128 || pattern.is_empty() || pattern.len() > 512 ||
+                language.contains("/") || language.contains("\\") || language.contains("\x00") { continue }
+            let on_path = pattern.contains("/")
+            let matcher = walk.Glob.parse_case_insensitive(pattern)
+            layer.associations.push(FileAssociation { pattern: move pattern, matcher: move matcher, language: move language, on_path })
+        }
+    }
+    move layer
+}
+
+fn SettingsLayer.file_language(layer: SettingsLayer, path: str, name: str, mut best: u64, mut id: str) {
+    for entry in layer.associations {
+        if entry.pattern.len() < best { continue }
+        let matches = if entry.on_path { entry.matcher.matches(path, .File) } else { entry.matcher.matches(name, .File) }
+        if matches { best = entry.pattern.len(); id = entry.language.clone() }
+    }
+}
+
+fn ResourceSettings.file_language(rules: ResourceSettings, path: str, name: str, root: str) -> str {
+    if path.is_empty() { return "" }
+    let normalized = path.replace("\\", "/")
+    let best = 0u64
+    let language = ""
+    rules.user.file_language(normalized, name, mut best, mut language)
+    rules.workspace.file_language(normalized, name, mut best, mut language)
+    for folder in rules.folders {
+        if same_path(root, folder.root) { folder.file_language(normalized, name, mut best, mut language); break }
+    }
+    move language
+}
+
+fn Addons.association_by_id(a: Addons, id: str) -> Association {
+    let key = language_suffix(id)
+    let entry = Association { suffix: key.clone(), name: label("file.$key") }
+    for item in a.items {
+        if item.disabled { continue }
+        for lang in item.languages {
+            if id != lang.id { continue }
+            entry.line_comment = lang.line_comment.clone()
+            entry.block_start = lang.block_start.clone()
+            entry.block_end = lang.block_end.clone()
+            if entry.name == "Plain Text" { entry.name = lang.name.clone() }
+            return move entry
+        }
+    }
+    move entry
+}
+
+fn Workbench.resource_language(s: Workbench, tab: Tab) -> Association {
+    let root = s.tree.root_for(tab.path)
+    let id = s.resources.file_language(tab.path, tab.name, root)
+    if !id.is_empty() { return s.addons.association_by_id(id) }
+    s.addons.association(tab.name)
+}
+
+fn Workbench.options_for(s: Workbench, tab: Tab) -> EffectiveSettings {
+    let root = s.tree.root_for(tab.source_path())
+    let defaults = s.document_defaults()
+    if tab.is_markdown() { defaults.wrap = s.markdown_wrap }
+    let id = language_id(tab.language_file())
+    s.resources.resolve(root, if id.is_empty() { "plaintext" } else { id.clone() }, defaults)
+}
+
+fn Tab.indentation(mut tab: Tab, defaults: DocumentOptions, initial: bool) {
+    if tab.readonly || tab.picture.is_some() && !tab.is_svg() { return }
+    let options = tab.options ?? defaults
+    tab.model.tab_size = options.size
+    tab.model.spaces = options.spaces
+    if initial && (!tab.existed || tab.model.buffer.lines() == 1) {
+        tab.model.eol = options.eol
+        tab.model.mark_saved()
+    }
+    if options.editor.detect && tab.existed { tab.model.detect_indentation() }
+}
+
+fn Workbench.prepare_file(s: Workbench, mut tab: Tab) {
+    if !tab.path.is_empty() { tab.detected = s.resource_language(tab) }
+    let effective = s.options_for(tab)
+    tab.options = effective.document()
+    tab.font_override = std.mem.replace(mut effective.family, "")
+    tab.indentation(s.document_defaults(), true)
+}
+
+fn Workbench.configure_document(mut s: Workbench, index: u64, indent: bool) {
+    if index >= s.tabs.len() || s.tabs[index].readonly { return }
+    let options = s.options_for(s.tabs[index])
+    s.tabs[index].font_override = std.mem.replace(mut options.family, "")
+    s.tabs[index].options = options.document()
+    if indent {
+        let defaults = s.document_defaults()
+        s.tabs[index].indentation(defaults, false)
+    }
+}
+
+fn Workbench.refresh_documents(mut s: Workbench, indent: bool, reassociate: bool = false) {
+    for i in 0..s.tabs.len() {
+        if reassociate { s.detect_mode(i) }
+        s.configure_document(i, indent)
+    }
+}
+
+fn Workbench.workspace_layers(mut s: Workbench) needs { std.sys.Fs } {
+    let file = s.workspace_file()
+    s.resources.stamp = if file.is_empty() { .None } else { file_stamp(file) }
+    s.resources.watched.clear()
+    if !file.is_empty() && s.tree.workspace.is_empty() {
+        s.resources.watched.push(SettingsWatch { path: file.clone(), mark: s.resources.stamp })
+    }
+    s.resources.workspace = SettingsLayer {}
+    s.resources.folders.clear()
+    if s.tree.root.is_empty() { return }
+    if !s.tree.grouped() {
+        if read_config(join(s.tree.root, ".vscode/settings.json")) is .Some(settings) {
+            s.resources.workspace = SettingsLayer.read(settings)
+            s.apply_preferences(settings)
+        }
+        return
+    }
+    if !s.tree.source.is_empty() && jsonc(s.tree.source) is .Some(config) && config.get_view("settings") is .Some(settings) {
+        s.resources.workspace = SettingsLayer.read(settings)
+        s.apply_preferences(settings)
+    }
+    let bytes = 0u64
+    for project in s.tree.projects {
+        let file = join(project.path, ".vscode/settings.json")
+        let instant = file_stamp(file)
+        s.resources.watched.push(SettingsWatch { path: file.clone(), mark: instant })
+        let .Some(mark) = instant else { continue }
+        if mark.length > SEARCH_BYTES || bytes + mark.length > 8388608 { continue }
+        bytes += mark.length
+        let .Some(config) = read_config(file) else { continue }
+        if config.is_object() { s.resources.folders.push(SettingsLayer.read(config, project.path)) }
+    }
+}
+
+fn DocumentOptions.line_pixels(o: DocumentOptions) -> f32 {
+    if o.height == 0 { return std.f32.round(o.font * 1.36) }
+    std.f32.max(o.font, o.height.to_f32())
+}
+
+fn choose_family(settings: std.json.Value, mut family: str) {
+    if !settings.is_object() { return }
+    let list = string_field(settings, "editor.fontFamily")
+    if !list.is_empty() && !font_names(list).is_empty() { family = move list }
+}
+
+// Watch a bounded number of folders per tick. Observe newly created settings
+// files as well as updates, keeping the previous values through partial saves.
+fn Workbench.poll_workspace_settings(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    let count = s.resources.watched.len()
+    for _ in 0..std.num.min(4u64, count) {
+        let i = s.resources.poll % count
+        s.resources.poll = i + 1
+        let path = s.resources.watched[i].path.clone()
+        let current = file_stamp(path)
+        if current == s.resources.watched[i].mark { continue }
+        let dirty = for tab in s.tabs {
+            if same_path(tab.path, path) && tab.model.dirty() { break true }
+        } else { false }
+        if dirty { continue }
+        s.resources.watched[i].mark = current
+        if current.is_none() {
+            if (try std.sys.Fs.lstat(path)).is_ok() { continue }
+            s.reapply_settings()
+        } else { s.reload_settings(path) }
+        return true
+    }
+    false
+}

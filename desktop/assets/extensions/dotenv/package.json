@@ -1,0 +1,34 @@
+{
+  "name": "dotenv",
+  "displayName": "Dotenv Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in dotenv files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "dotenv",
+        "scopeName": "source.dotenv",
+        "path": "./syntaxes/dotenv.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "dotenv",
+        "aliases": [
+          "Dotenv"
+        ],
+        "extensions": [
+          ".env"
+        ],
+        "filenames": [
+          ".env",
+          ".flaskenv",
+          "user-dirs.dirs"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

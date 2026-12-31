@@ -1,0 +1,153 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+struct TextColor {
+    first: u64
+    last: u64
+    line: u64
+    column: u64
+    code: u32
+    notation: ColorNotation
+}
+
+struct ColorMarks {
+    entries: Vec<TextColor> = []
+    tab_size: u64 = 0
+    revision: u64 = 0
+}
+
+priv fn literal_color_at(text: str, i: u64) -> Option<(u64, u32, ColorNotation)> {
+    let c = text.byte(i)
+    if c == 35 {
+        let end = i + 1
+        while end < text.len() && end <= i + 8 && hex_nibble(text.byte(end)).is_some() { end += 1 }
+        if end < text.len() && editor.word_byte(text.byte(end)) { return .None }
+        let code = parse_hex_color(text[i..end]) ?? return .None
+        return .Some((end, code, .Hex))
+    }
+    let hsl = c == 104 || c == 72
+    if !hsl && c != 114 && c != 82 { return .None }
+    if i + 6 >= text.len() || (i > 0 && editor.word_byte(text.byte(i - 1))) { return .None }
+    let start = i + 3
+    if text.byte(start) == 97 || text.byte(start) == 65 { start += 1 }
+    if text.byte(start) != 40 { return .None }
+    if std.text.lower(text[i..i + 3]) != (if hsl { "hsl" } else { "rgb" }) { return .None }
+    let close = start + 1
+    while close < text.len() && close <= start + 96 && text.byte(close) != 41 { close += 1 }
+    if close >= text.len() || text.byte(close) != 41 { return .None }
+    let value = parse_css_body(text[start + 1..close], hsl) ?? return .None
+    .Some((close + 1, value, if hsl { .Hsl } else { .Rgb }))
+}
+
+fn ColorMarks.scan(mut colors: ColorMarks, model: editor.Model) {
+    if colors.revision == model.version && colors.tab_size == model.tab_size { return }
+    colors.entries.clear()
+    colors.revision = model.version
+    colors.tab_size = model.tab_size
+    if model.buffer.len() > 524288 { return }
+    let text = model.buffer.text()
+    let i = 0u64
+    let row = 1u64
+    let start = 0u64
+    let num = 0u64
+    while i < text.len() && colors.entries.len() < 500 {
+        let b = text.byte(i)
+        if b == 10 { row += 1; start = i + 1; num = 0 }
+        if (b == 35 || b == 114 || b == 82 || b == 104 || b == 72) && i - start <= 8192 && num < 64 {
+            let end = std.num.min(start + 8300, text.len())
+            while !text.is_char_boundary(end) { end += 1 }
+            let .Some((last, code, notation)) = literal_color_at(text[start..end], i - start) else { i += 1; continue }
+            let hi = start + last
+            if !text[i..hi].contains("\n") {
+                colors.entries.push(TextColor { first: i, last: hi, line: row, column: editor.display_width(text[start..i], model.tab_size), code, notation })
+                num += 1
+                i = hi
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+fn ColorMarks.first(c: ColorMarks, row: u64) -> u64 {
+    let lo = 0u64
+    let hi = c.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.entries[mid].line < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn ColorMarks.count(c: ColorMarks, row: u64, left: u64, col: u64) -> u64 {
+    let n = 0u64
+    for i in c.first(row)..c.entries.len() {
+        let entry = c.entries[i]
+        if entry.line != row || entry.column > col { break }
+        if entry.column >= left { n += 1 }
+    }
+    n
+}
+
+fn Tab.column_x(tab: Tab, l: Layout, row: ViewRow, col: u64) -> f32 {
+    let base = l.content.x + col.saturating_sub(row.band.left).to_f32() * l.cell
+    if !tab.decorated(l) { return base }
+    base + tab.gap_width(l, row.line, row.band.left, col)
+}
+
+fn Tab.column_at_x(tab: Tab, l: Layout, row: ViewRow, x: f32) -> u64 {
+    let dx = x - l.content.x
+    let left = row.band.left
+    if tab.decorated(l) {
+        for gap in tab.line_gaps(l, row.line) {
+            if gap.column < left { continue }
+            let at = (gap.column - left).to_f32() * l.cell
+            if dx < at { break }
+            let width = gap.width * l.cell
+            if dx <= at + width { return gap.column }
+            dx -= width
+        }
+    }
+    left + (std.f32.max(0.0, dx) / l.cell + 0.5).to_u64()
+}
+
+// Overlay the swatch at the start of the literal without inserting text or
+// changing the file's byte/UTF-16 layout. Split only spans that need a gap.
+fn Tab.inject_colors(tab: Tab, line: u64, start: u64, mut runs: Vec<InkSpan>) {
+    let n = tab.colors.first(line)
+    let marks = tab.colors.entries
+    while n < marks.len() && marks[n].first < start { n += 1 }
+    if n == marks.len() || marks[n].line != line { return }
+    let list: Vec<InkSpan> = []
+    for span in runs {
+        let lo = span.lo
+        while n < marks.len() && marks[n].line == line && marks[n].first < start + span.hi {
+            let at = marks[n].first - start
+            if at > lo {
+                let part = span
+                part.lo = lo
+                part.hi = at
+                list.push(part)
+            }
+            list.push(InkSpan { lo: at, hi: at, ink: marks[n].code, kind: .Info, swatch: .Some(n) })
+            n += 1
+            lo = at
+        }
+        let part = span
+        part.lo = lo
+        list.push(part)
+    }
+    runs = move list
+}
+
+fn swatch_box(l: Layout, x: f32, y: f32) -> ui.Rect {
+    let size = l.swatch * 2.0 / 3.0
+    rect(x + (l.swatch - size) * 0.5, y + (l.line_h - size) * 0.5 + 0.5, size, size)
+}
+
+fn draw_swatch(mut p: Surface, at: ui.Rect, code: u32, index: u64, interactive: bool) {
+    let border = if p.t.light { 0x000000u32 } else { 0xeeeeeeu32 }
+    let rgb = mix_rgb(code >> 8u32, p.t.editor, code & 255)
+    p.box(at, rgb, 0.0, border)
+    if interactive { p.target(rect(at.x - 2.0, at.y - 2.0, at.w + 4.0, at.h + 4.0), .Swatch(index)) }
+}

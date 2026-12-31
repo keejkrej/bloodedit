@@ -1,0 +1,88 @@
+namespace bloodedit
+
+@derive(Copy)
+struct Pair { open: u64, close: u64 }
+
+fn Tab.nearby_pair(tab: Tab) -> Option<Pair> {
+    let at = tab.model.caret()
+    if !tab.model.primary().empty() { return .None }
+    let before: Option<Pair> = .None
+    for pair in tab.pairs {
+        if at == pair.open || at == pair.close { return .Some(pair) }
+        if at == pair.open + 1 || at == pair.close + 1 { before = .Some(pair) }
+    }
+    before
+}
+
+fn Tab.active_word(tab: Tab) -> str {
+    if tab.model.selections.len() > 1 { return "" }
+    let range = tab.model.primary()
+    if range.empty() {
+        let row = tab.model.position().line
+        if tab.model.buffer.end(row) - tab.model.buffer.start(row) > 16384 { return "" }
+        return tab.word(range.caret)
+    }
+    if range.hi() - range.lo() > 100 { return "" }
+    let selected = tab.model.selected()
+    if editor.identifier(selected) { move selected } else { "" }
+}
+
+fn draw_word(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, text: str, word: str) {
+    if word.is_empty() || !text.contains(word) { return }
+    let start = tab.model.buffer.start(row.line)
+    let i: u64 = 0
+    let ink = p.t.word
+    while i < text.len() {
+        if !editor.word_byte(text.byte(i)) { i += 1; continue }
+        let lo = i
+        while i < text.len() && editor.word_byte(text.byte(i)) { i += 1 }
+        if i - lo == word.len() && text[lo..i] == word {
+            highlight(mut p, l, tab, row, y, editor.Selection { anchor: start + lo, caret: start + i }, ink)
+        }
+    }
+}
+
+fn draw_pair(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, pair: Pair) {
+    for at in [pair.open, pair.close] {
+        if tab.model.buffer.line_at(at) != row.line { continue }
+        let x = tab.model.visual(at)
+        if !col_in_band(row.band, x, l.columns) { continue }
+        let left = tab.column_x(l, row, x)
+        let box = rect(left, y, l.cell, l.line_h)
+        p.box(box, p.t.word, 1.0, p.t.secondary)
+    }
+}
+
+// Filter once per viewport. Scanning 10,000 cursors for every painted
+// row would do hundreds of thousands of piece-tree lookups per frame.
+fn Tab.visible_selections(tab: Tab, view: ViewState, focused: bool, first: u64, last: u64) -> Vec<editor.Selection> {
+    if !focused { return [view.sel] }
+    let lo = tab.model.buffer.start(first)
+    let hi = tab.model.buffer.end(last)
+    let items: Vec<editor.Selection> = []
+    for sel in tab.model.selections {
+        if sel.hi() >= lo && sel.lo() <= hi { items.push(sel) }
+    }
+    if items.len() > 1 {
+        items.sort_by(|x: editor.Selection, y: editor.Selection| -> Ordering {
+            if x.lo() < y.lo() { .Less } else if x.lo() > y.lo() { .Greater } else { .Equal }
+        })
+    }
+    move items
+}
+
+fn Tab.active_pairs(tab: Tab) -> Vec<Pair> {
+    let result: Vec<Pair> = []
+    if tab.model.selections.len() == 1 {
+        if tab.nearby_pair() is .Some(pair) { result.push(pair) }
+        return move result
+    }
+    if tab.model.selections.len() > 100 { return move result }
+    let offsets: Set<u64> = Set.new()
+    for sel in tab.model.selections { if sel.empty() { let _ = offsets.insert(sel.caret) } }
+    for pair in tab.pairs {
+        if offsets.contains(pair.open) || offsets.contains(pair.close) ||
+            offsets.contains(pair.open + 1) || offsets.contains(pair.close + 1) { result.push(pair) }
+    }
+    move result
+}

@@ -1,0 +1,123 @@
+namespace bloodedit
+
+struct LanguageWork {
+    token: str
+    title: str
+    message: str = ""
+    percent: Option<u64> = .None
+}
+
+fn LanguageClient.progress(mut c: LanguageClient, params: std.json.Value) -> bool {
+    let token = field(params, "token").encode()
+    if token == "null" || token.len() > 1024 { return false }
+    let value = field(params, "value")
+    let kind = string_field(value, "kind")
+    if kind != "begin" && kind != "report" && kind != "end" { return false }
+    let i = for n in 0..c.work.len() { if c.work[n].token == token { break n } } else { c.work.len() }
+    if kind == "end" {
+        if i == c.work.len() { return false }
+        let _ = c.work.try_remove(i)
+        return true
+    }
+    if kind == "begin" {
+        if i == c.work.len() {
+            if i >= 32 { return false }
+            c.work.push(LanguageWork { token: move token, title: "" })
+        }
+        c.work[i].title = single_line(limited(string_field(value, "title"), 100))
+    }
+    if i == c.work.len() { return false }
+    if value.get_view("message").is_some() { c.work[i].message = single_line(limited(string_field(value, "message"), 255)) }
+    if number_field(value, "percentage") is .Some(percent) { c.work[i].percent = .Some(std.num.min(percent, 100u64)) }
+    true
+}
+
+fn server_name(id: str) -> str {
+    match id {
+        "blood" => "Blood", "rust" => "Rust", "typescript" | "typescriptreact" => "TypeScript"
+        "javascript" | "javascriptreact" => "JavaScript", "python" => "Python"
+        _ => id.clone()
+    }
+}
+
+fn LanguageClient.activity(c: LanguageClient) -> str {
+    if !c.running { return "" }
+    if !c.ready { return "Starting ${server_name(c.language)}…" }
+    if c.work.is_empty() {
+        if reading_action(c.pending) && c.retry_delay > 0 { return "Looking up symbol…" }
+        if c.ticks >= 5 && reading_action(c.current) {
+            let name = server_name(c.language)
+            return match c.current {
+                .GoDefinition | .PeekDefinition => "Finding definition with $name…"
+                .References | .PeekReferences => "Finding references with $name…"
+                .Symbols => "Loading $name symbols…"
+                _ => "Looking up $name symbol…"
+            }
+        }
+        return ""
+    }
+    let current = c.work[c.work.len() - 1]
+    let name = if current.title.is_empty() { server_name(c.language) } else { current.title.clone() }
+    if current.percent is .Some(percent) { return "$name ($percent%)" }
+    move name
+}
+
+fn Workbench.current_provider(s: Workbench) -> bool {
+    s.has_file() && s.ls.includes(s.tabs[s.active]) && !s.restricted()
+}
+
+fn Workbench.language_hint(s: Workbench) -> str {
+    if s.restricted() { return "Restricted Mode — Manage Workspace Trust" }
+    if !s.current_provider() { return "Language Server: Start for Current File" }
+    let text = "${server_name(s.ls.language)} Language Server"
+    if !s.ls.provider.is_empty() { text.push("\n${s.ls.provider}") }
+    let info = s.ls.activity()
+    text.push(if info.is_empty() { "\nReady" } else { "\n$info" })
+    if !s.ls.work.is_empty() {
+        let detail = s.ls.work[s.ls.work.len() - 1].message
+        if !detail.is_empty() { text.push("\n$detail") }
+    }
+    text.push("\n${s.ls.root}")
+    move text
+}
+
+fn Workbench.server_menu(s: Workbench) -> Vec<Choice> {
+    let rows: Vec<Choice> = []
+    if s.restricted() {
+        rows.push(item("Manage Workspace Trust...", .ManageTrust))
+        rows.push(item("Configure Language Servers...", .LanguageConfig))
+        return move rows
+    }
+    let current = s.current_provider()
+    if current { rows.push(item("Restart Language Server", .LanguageStart)) }
+    else { rows.push(item("Start for Current File", .LanguageStart)) }
+    if current { rows.push(item("Stop ${server_name(s.ls.language)} Language Server", .LanguageStop)) }
+    if !s.tree.root.is_empty() && !s.home.is_empty() {
+        if s.language_allowed(s.resource_root()) { rows.push(item("Disable Automatic Startup for This Folder", .LanguageAutomatic(false))) }
+        else { rows.push(item("Enable Automatic Startup for This Folder", .LanguageAutomatic(true))) }
+    }
+    if current {
+        if s.can_request(.ShowHover) { rows.push(item("Show Hover", .ShowHover, "Ctrl+K Ctrl+I")) }
+        if s.can_request(.GoDefinition) { rows.push(item("Go to Definition", .GoDefinition, "F12")) }
+        if s.can_request(.References) {
+            rows.push(item("Go to References", .References, "Shift+F12"))
+            rows.push(item("Peek References", .PeekReferences))
+        } else if s.ls.language == "blood" { rows.push(item("Find Text Matches", .References, "Shift+F12")) }
+        if s.can_request(.Symbols) { rows.push(item("Go to Symbol in Editor...", .Symbols, "Ctrl+Shift+O")) }
+    }
+    if s.trust.enabled && !s.tree.root.is_empty() { rows.push(item("Manage Workspace Trust...", .ManageTrust)) }
+    rows.push(item("Configure Language Servers...", .LanguageConfig))
+    move rows
+}
+
+test "language server progress supports string tokens, nested tasks and partial updates" {
+    let c = LanguageClient { language: "rust", running: true, ready: true }
+    assert c.progress(std.json.Value.parse("{\"token\":1,\"value\":{\"kind\":\"begin\",\"title\":\"Loading\"}}")?)
+    assert c.progress(std.json.Value.parse("{\"token\":\"build\",\"value\":{\"kind\":\"begin\",\"title\":\"Roots Scanned\"}}")?)
+    assert c.progress(std.json.Value.parse("{\"token\":\"build\",\"value\":{\"kind\":\"report\",\"percentage\":92}}")?)
+    assert c.activity() == "Roots Scanned (92%)"
+    assert c.progress(std.json.Value.parse("{\"token\":\"build\",\"value\":{\"kind\":\"end\"}}")?)
+    assert c.activity() == "Loading"
+    assert c.progress(std.json.Value.parse("{\"token\":1,\"value\":{\"kind\":\"end\"}}")?)
+    assert c.activity().is_empty()
+}

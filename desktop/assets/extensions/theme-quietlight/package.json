@@ -1,0 +1,18 @@
+{
+  "name": "theme-quietlight",
+  "displayName": "Quiet Light Theme",
+  "description": "Quiet light theme for Visual Studio Code",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "themes": [
+      {
+        "id": "Quiet Light",
+        "label": "Quiet Light",
+        "uiTheme": "vs",
+        "path": "./themes/quietlight-color-theme.json"
+      }
+    ]
+  }
+}

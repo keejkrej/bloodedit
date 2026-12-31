@@ -1,0 +1,140 @@
+namespace bloodedit
+
+struct DocumentationHover {
+    plain: str = ""
+    file: str = ""
+    version: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    keyboard: bool = false
+    blocks: Vec<MdBlock> = []
+    page: MdPage = MdPage {}
+    measured: f32 = 0.0
+    offset: f32 = 0.0
+    font: f32 = 14.0
+}
+
+fn DocumentationHover.collect(mut doc: DocumentationHover, value: std.json.Value, language_hint: str) {
+    let source = if value.is_str() { value.as_str() ?? "" } else { string_field(value, "value") }
+    source = limited(source, 12288)
+    if source.is_empty() { return }
+    let lang = string_field(value, "language")
+    if !lang.is_empty() {
+        doc.blocks.push(MdBlock { kind: .Code, language: limited(lang, 64), code: move source })
+    } else if string_field(value, "kind") == "plaintext" {
+        doc.blocks.push(MdBlock { kind: .Code, language: language_hint.clone(), code: move source })
+    } else {
+        let blocks = markdown_blocks(source)
+        for block in move blocks {
+            if doc.blocks.len() >= 160 { break }
+            doc.blocks.push(move block)
+        }
+    }
+}
+
+fn Workbench.document_hover(mut s: Workbench, contents: std.json.Value, keyboard: bool) {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    let word = tab.model.buffer.identifier_at(s.ls.at)
+    let text = wire_text(contents)
+    if text.is_empty() { return }
+    let doc = DocumentationHover { plain: text.clone(), file: tab.path.clone(), version: tab.model.version,
+        start: word.lo(), end: word.hi(), keyboard }
+    let lang = language_id(tab.language_file())
+    if contents.is_array() {
+        for i in 0..std.num.min(7u64, contents.len()) {
+            if contents.at_view(i) is .Some(entry) { doc.collect(entry, lang) }
+        }
+    } else { doc.collect(contents, lang) }
+    if keyboard { s.assist = Assist { anchor: word.lo(), tip: move text } }
+    else { s.tooltip = move text }
+    s.documentation = move doc
+}
+
+fn Workbench.showing_documentation(s: Workbench) -> bool {
+    if s.documentation.plain.is_empty() || !s.has_file() || s.mode != .Normal || s.drag != .None { return false }
+    let tab = s.tabs[s.active]
+    if tab.path != s.documentation.file || tab.model.version != s.documentation.version { return false }
+    if s.documentation.keyboard { return s.assist.tip == s.documentation.plain && s.assist.anchor == s.documentation.start }
+    s.tooltip == s.documentation.plain && !s.assist.visible() && !s.issue_hover.visible
+}
+
+fn Workbench.measure_documentation(mut s: Workbench) -> bool needs { ui.WindowHost } {
+    if s.documentation.plain.is_empty() { return false }
+    if !s.showing_documentation() { s.documentation = DocumentationHover {}; return true }
+    let width = std.f32.clamp(s.width - 80.0, 96.0, 614.0)
+    if s.documentation.measured == width { return false }
+    s.documentation.page = hover_layout(s.documentation.blocks, width, s.host, s.documentation.font)
+    s.documentation.measured = width
+    s.documentation.offset = 0.0
+    true
+}
+
+fn Workbench.documentation_box(s: Workbench, l: Layout) -> ui.Rect {
+    let page = s.documentation.page
+    let h = std.f32.min(page.height, std.f32.clamp(l.content.h * 0.45, 80.0, 340.0))
+    let r = cursor_popup(s, l, s.documentation.start, page.width + 54.0, h + 10.0, true)
+    r.x += 2.0
+    r
+}
+
+fn Workbench.stay_in_documentation(s: Workbench, a: Action, x: f32, y: f32) -> bool {
+    if !s.showing_documentation() { return false }
+    if a == .DocumentationBody || a == .CopyDocumentation || a is .DocumentationZoom(_) { return true }
+    if a != .Edit || s.documentation.keyboard { return false }
+    let at = s.hit_editor(x, y)
+    at >= s.documentation.start && at < s.documentation.end
+}
+
+fn Workbench.scroll_documentation(mut s: Workbench, dy: f32) {
+    let l = s.dimensions()
+    let h = s.documentation_box(l).h - 10.0
+    s.documentation.offset = std.f32.clamp(s.documentation.offset + dy, 0.0, std.f32.max(0.0, s.documentation.page.height - h))
+}
+
+fn draw_documentation(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let doc = s.documentation
+    let r = s.documentation_box(l)
+    shadow(mut p, r)
+    p.target(rect(r.x, r.y - 3.0, r.w, r.h + 6.0), .DocumentationBody)
+    let top = r.y + 5.0
+    let bottom = r.y + r.h - 5.0
+    let edge = r.x + r.w - 20.0
+    let file = s.tabs[s.active].language_file()
+    p.box(rect(r.x + 23.0, r.y + 1.0, 1.0, r.h - 2.0), t.border)
+    let by = r.y + r.h - 28.0
+    p.button(rect(r.x + 2.0, by, 18.0, 14.0), "add", .DocumentationZoom(true), 13.0)
+    p.button(rect(r.x + 2.0, by + 13.0, 18.0, 14.0), "remove", .DocumentationZoom(false), 13.0)
+    for item in doc.page.items {
+        let box = item.at
+        let y = top + box.y - doc.offset
+        if y >= bottom || y + box.h <= top { continue }
+        let x = r.x + 31.0 + box.x
+        let w = std.f32.min(box.w, edge - x)
+        if w <= 0.0 { continue }
+        let color = markdown_ink(t, item.ink)
+        if item.source {
+            if y + 1.0 >= top && y + box.h <= bottom + 1.0 { draw_signature_line(mut p, rect(x, y, w, box.h), file, item.text, item.size) }
+            continue
+        }
+        if item.text.is_empty() {
+            let from = std.f32.max(top, y)
+            let at = rect(x, from, w, std.f32.min(bottom, y + box.h) - from)
+            if item.ink == .Rule { p.box(rect(r.x + 1.0, from, r.w - 2.0, 1.0), t.border) }
+            else { p.box(at, color, 3.0) }
+        } else if y + 1.0 >= top && y + box.h <= bottom + 1.0 {
+            p.text(rect(x, y, w, box.h), item.text, color, item.size, item.face)
+            if item.strike { p.box(rect(x, y + box.h * 0.55, w, 1.0), color) }
+        }
+    }
+    if s.hover == .DocumentationBody || s.hover == .CopyDocumentation {
+        p.button(rect(r.x + r.w - 27.0, r.y + 4.0, 21.0, 22.0), "copy", .CopyDocumentation, 14.0)
+    }
+    let h = bottom - top
+    if doc.page.height > h {
+        let size = std.f32.max(16.0, h * h / doc.page.height)
+        let at = (h - size) * doc.offset / (doc.page.height - h)
+        p.box(rect(r.x + r.w - 5.0, top + at, 4.0, size), t.secondary, 2.0, 0, 0.62)
+    }
+}

@@ -1,0 +1,103 @@
+namespace bloodedit
+
+test "Search Editor merges adjacent context, preserves all marks, reruns separately and follows Unicode text" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-search-editor")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "märz.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("disk"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(path)
+        s.tabs[0].model.select_all()
+        s.on_text("start\n🙂 match and match\nlast match\ncontext\nhidden\nhidden\nending")
+        s.pick(.WorkspaceSearch, "match")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 3
+        s.command(.SearchEditor)
+        assert s.mode == .SearchDocument && s.in_search_doc() && s.searches.len() == 1
+        handle(mut s, .Index)
+        assert s.searches.is_empty() && s.active == 1
+        let tab = s.tabs[1]
+        assert tab.search_marks.len() == 3
+        assert tab.model.buffer.text() == "3 results - 1 file\n\nmärz.txt:\n  1  start\n  2: 🙂 match and match\n  3: last match\n  4  context\n"
+        assert tab.search_marks[1].line == 5 && tab.search_marks[2].line == 6
+        let at = tab.search_marks[1].selection.lo()
+        assert s.follow_search_link(at, false) && s.active == 0
+        assert s.tabs[0].model.position() == (editor.Position { line: 2, column: 14 })
+        assert s.tabs[0].model.dirty()
+        s.activate(1)
+        s.command(.DocumentSearch(0))
+        s.on_text("ending")
+        s.on_key(.Enter, ui.Mods {})
+        for _ in 0..15u64 { s.pump_searches() }
+        assert s.tabs[1].model.buffer.text().contains("  7: ending")
+        assert s.tabs[1].search_marks.len() == 1 && s.work.results.len() == 3 && s.work.needle == "match"
+        s.command(.DocumentContext)
+        for _ in 0..15u64 { s.pump_searches() }
+        assert !s.tabs[1].model.buffer.text().contains("hidden")
+        s.pick(.WorkspaceSearch, "start")
+        assert s.tabs[1].search_marks.len() == 1
+        assert std.sys.Fs.read(path)? == std.bytes.of_str("disk")
+    }
+}
+
+test "Search jobs do not overwrite reused tabs or survive changing workspace" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-cancel-search")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "sample.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("abc"))?
+        let s = Workbench {}
+        s.folder(home)
+        assert s.open_file(path)
+        s.pick(.WorkspaceSearch, "abc")
+        s.command(.SearchEditor)
+        assert s.searches.len() == 1
+        s.close_tab(1, true)
+        s.new_file()
+        s.on_text("personal copy")
+        s.pump_searches()
+        assert s.tabs[1].model.buffer.text() == "personal copy" && s.searches.is_empty()
+        s.pick(.WorkspaceSearch, "abc")
+        s.command(.SearchEditor)
+        let other = join(home, "empty")
+        std.sys.Fs.create_dir_mode(other, 448)?
+        s.folder(other)
+        s.pump_searches()
+        assert s.tabs[2].model.buffer.len() == 0 && s.searches.is_empty()
+    }
+}
+
+test "Search Editor preserves multiline hits across shared rows and maps each segment to the dirty buffer" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-multiline-search")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "multi.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("disk\r\n"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(path)
+        s.tabs[0].model.select_all()
+        s.on_text("other\n🙂é\nβ\nσ then é\nβ\nσ end\nextra")
+        s.work.opts.regexp = true
+        s.pick(.WorkspaceSearch, "é\\nβ\\nσ")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 2
+        assert s.tabs[0].search_marks[0].last == 4 && s.tabs[0].search_marks[1].last == 6
+        s.command(.SearchEditor)
+        handle(mut s, .Index)
+        assert s.tabs[1].model.buffer.text().contains("  7  extra")
+        s.command(.DocumentContext)
+        for _ in 0..15u64 { s.pump_searches() }
+        let tab = s.tabs[1]
+        assert tab.model.buffer.text() == "2 results - 1 file\n\nmulti.txt:\n  2: 🙂é\n  3: β\n  4: σ then é\n  5: β\n  6: σ end\n"
+        assert tab.search_marks.len() == 6
+        assert tab.search_marks[2].line == 6 && tab.search_marks[3].line == 6
+        let hit = tab.search_marks[4].selection
+        assert tab.model.buffer.slice(hit.lo(), hit.hi()) == "β"
+        assert s.follow_search_link(hit.lo(), false) && s.active == 0
+        assert s.tabs[0].model.position() == (editor.Position { line: 5, column: 1 })
+        assert std.sys.Fs.read(path)? == std.bytes.of_str("disk\r\n")
+    }
+}

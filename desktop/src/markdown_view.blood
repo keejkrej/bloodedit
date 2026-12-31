@@ -1,0 +1,65 @@
+namespace bloodedit
+
+fn markdown_ink(t: Theme, ink: MdInk) -> u32 {
+    match ink {
+        .Body | .Header => t.text
+        .Muted => t.secondary
+        .Link => if t.light { t.link } else { 0x4daafc }
+        .Keyword => if t.light { 0x0000ff } else { 0x569cd6 }
+        .StringLit => if t.light { 0xa31515 } else { 0xce9178 }
+        .Number => if t.light { 0x098658 } else { 0xb5cea8 }
+        .Comment => if t.light { 0x008000 } else { 0x6a9955 }
+        .Inline | .Rule => t.guide
+        .Quote | .Background => t.current
+        .Border => t.border
+    }
+}
+
+fn draw_markdown(s: Workbench, index: u64, m: Markdown, r: ui.Rect, mut p: Surface) {
+    let area = md_area(r, m.side)
+    let bottom = area.y + area.h
+    let edge = area.x + area.w - 16.0
+    let t = p.t
+    p.target(area, .MdBody(index))
+    for k in 0..m.page.items.len() {
+        let item = m.page.items[k]
+        let box = item.at
+        let y = area.y + box.y - m.offset
+        if y >= bottom || y + box.h <= area.y { continue }
+        let x = area.x + box.x
+        let w = std.f32.min(box.w, edge - x)
+        if w <= 0.0 { continue }
+        if item.embedded.is_some() {
+            let from_y = std.f32.max(y, area.y)
+            let clipped = rect(x, from_y, w, std.f32.min(y + box.h, bottom) - from_y)
+            markdown_picture(s, index, k, item, clipped, mut p)
+            continue
+        }
+        let ink = markdown_ink(t, item.ink)
+        if item.text.is_empty() {
+            let from_y = std.f32.max(y, area.y)
+            let clipped = rect(x, from_y, w, std.f32.min(y + box.h, bottom) - from_y)
+            if item.ink == .Background { p.box(clipped, ink, 3.0, t.border) }
+            else if item.ink == .Inline || item.ink == .Quote { p.box(clipped, ink, 3.0) }
+            else { p.box(clipped, ink) }
+        } else if y + 1.0 >= area.y && y + box.h <= bottom + 1.0 {
+            let at = rect(x, y, w, box.h)
+            p.text(at, item.text, ink, item.size, item.face)
+            if item.strike { p.box(rect(x, y + box.h * 0.55, w, 1.0), ink) }
+            if !item.link.is_empty() {
+                let action = Action.MdLink(index, k)
+                if s.hover == action { p.box(rect(x, y + box.h * 0.87, w, 1.0), ink) }
+                p.target(at, action)
+            }
+        }
+    }
+    let bar = m.bar(r)
+    if bar.limit == 0 { return }
+    let hover = s.hover == .MdScroll(index) || s.drag == .MdScroll(index)
+    let thumb = bar.thumb
+    p.box(rect(thumb.x + 1.5, thumb.y + 1.0, thumb.w - 3.0, thumb.h - 2.0), t.secondary, 5.0, 0,
+        if hover { 0.82 } else { 0.62 })
+    p.icon(rect(bar.track.x, area.y, 14.0, 17.0), "triangle-up", t.secondary, 11.0)
+    p.icon(rect(bar.track.x, bottom - 17.0, 14.0, 17.0), "triangle-down", t.secondary, 11.0)
+    p.target(rect(bar.track.x, area.y, 14.0, area.h), .MdScroll(index))
+}

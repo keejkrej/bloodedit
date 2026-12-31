@@ -1,0 +1,392 @@
+namespace bloodedit
+
+// Keep menu entries, command palette labels and shortcut help together.
+fn item(title: str, action: Action, shortcut: str = "") -> Choice {
+    Choice { title: title.clone(), action, shortcut: shortcut.clone() }
+}
+
+fn menu_items(index: u64) -> Vec<Choice> {
+    match index {
+        0 => [
+            item("New Text File", .New, "Ctrl+N"),
+            item("New File...", .NewFile), item("New Folder...", .NewFolder),
+            item("New Window", .NewWindow, "Ctrl+Shift+N"),
+            item("Open File...", .Open, "Ctrl+O"),
+            item("Open Folder...", .Folder, "Ctrl+K Ctrl+O"),
+            item("Open Workspace from File...", .OpenWorkspace),
+            item("Open Recent...", .OpenRecent, "Ctrl+R"),
+            item("Add Folder to Workspace...", .AddFolder),
+            item("Save Workspace As...", .SaveWorkspace),
+            item("Remove Folder from Workspace...", .RemoveFolder),
+            item("Save", .Save, "Ctrl+S"), item("Save As...", .SaveAs, "Ctrl+Shift+S"),
+            item("Save All", .SaveAll, "Ctrl+K S"), item("Auto Save", .ToggleAutoSave),
+            item("Preferences: Open Settings", .Settings, "Ctrl+,"), item("Revert File", .Revert),
+            item("Close Editor", .Close, "Ctrl+W"), item("Close All Editors", .CloseAll, "Ctrl+K Ctrl+W"),
+            item("Exit", .Quit, "Alt+F4")
+        ]
+        1 => [
+            item("Undo", .Undo, "Ctrl+Z"), item("Redo", .Redo, "Ctrl+Y"),
+            item("Cut", .Cut, "Ctrl+X"), item("Copy", .Copy, "Ctrl+C"), item("Paste", .Paste, "Ctrl+V"),
+            item("Search: Clear Search History", .ClearSearchHistory),
+            item("Preferences: Clear Keyboard Shortcuts Search History", .ClearShortcutHistory),
+            item("Find", .Find, "Ctrl+F"), item("Replace", .Replace, "Ctrl+H"),
+            item("Find Next", .Next, "F3"), item("Find Previous", .Previous, "Shift+F3"),
+            item("Find in Files", .SearchFiles, "Ctrl+Shift+F"), item("Replace in Files", .ReplaceFiles, "Ctrl+Shift+H"),
+            item("Toggle Line Comment", .Comment, "Ctrl+/"), item("Toggle Block Comment", .BlockComment, "Shift+Alt+A"),
+            item("Add Line Comment", .AddComment, "Ctrl+K Ctrl+C"), item("Remove Line Comment", .RemoveComment, "Ctrl+K Ctrl+U"),
+            item("Quick Fix...", .QuickFix, "Ctrl+."), item("Organize Imports", .OrganizeImports, "Shift+Alt+O"),
+            item("Indent Line", .Indent, "Ctrl+]"), item("Outdent Line", .Outdent, "Ctrl+["),
+            item("Delete Line", .DeleteLine, "Ctrl+Shift+K"),
+            item("Trim Trailing Whitespace", .Trim, "Ctrl+K Ctrl+X"),
+            item("Sort Lines Ascending", .SortLines), item("Format Document", .Format, "Shift+Alt+F"),
+            item("Trigger Inline Suggestion", .InlineTrigger),
+            item("Accept Inline Suggestion", .InlineAccept, "Tab"),
+            item("Accept Next Word Of Inline Suggestion", .InlineWord, "Ctrl+Right"),
+            item("Accept Next Line Of Inline Suggestion", .InlineLine),
+            item("Show Next Inline Suggestion", .InlineNext, "Alt+]"),
+            item("Show Previous Inline Suggestion", .InlinePrev, "Alt+["),
+            item("Hide Inline Suggestion", .InlineHide, "Escape"),
+            item("Trigger Suggest", .Suggest, "Ctrl+Space"), item("Trigger Parameter Hints", .Signature, "Ctrl+Shift+Space"),
+            item("Language Server: Start for Current File", .LanguageStart), item("Language Server: Stop", .LanguageStop),
+            item("Language Server: Show Status", .LanguageStatus),
+            item("Workspaces: Manage Workspace Trust", .ManageTrust),
+            item("Language Server: Enable Automatic Startup for This Folder", .LanguageAutomatic(true)),
+            item("Language Server: Disable Automatic Startup for This Folder", .LanguageAutomatic(false)),
+            item("Fold", .FoldHere, "Ctrl+Shift+["), item("Unfold", .ExpandHere, "Ctrl+Shift+]"), item("Unfold All", .ExpandAll, "Ctrl+K Ctrl+J")
+        ]
+        2 => [
+            item("Select All", .SelectAll, "Ctrl+A"), item("Expand Line Selection", .SelectLine, "Ctrl+L"),
+            item("Expand Selection", .ExpandSelection, "Shift+Alt+Right"),
+            item("Shrink Selection", .ShrinkSelection, "Shift+Alt+Left"),
+            item("Copy Line Up", .CopyUp, "Alt+Shift+Up"), item("Copy Line Down", .CopyDown, "Alt+Shift+Down"),
+            item("Move Line Up", .LineUp, "Alt+Up"), item("Move Line Down", .LineDown, "Alt+Down"),
+            item("Duplicate Selection", .Duplicate), item("Toggle Column Selection Mode", .ToggleColumn),
+            item("Toggle Multi-Cursor Modifier", .SwitchModifier),
+            item("Add Cursor Above", .CursorUp, "Ctrl+Alt+Up"),
+            item("Add Cursor Below", .CursorDown, "Ctrl+Alt+Down"),
+            item("Add Cursors to Top", .CursorsTop), item("Add Cursors to Bottom", .CursorsBottom),
+            item("Add Cursors to Line Ends", .CursorsAtEnds, "Shift+Alt+I"),
+            item("Add Selection to Next Find Match", .AddNext, "Ctrl+D"),
+            item("Add Selection to Previous Find Match", .AddPrevious),
+            item("Move Last Selection to Next Find Match", .SkipNext, "Ctrl+K Ctrl+D"),
+            item("Move Last Selection to Previous Find Match", .SkipPrevious),
+            item("Select All Occurrences of Find Match", .SelectMatches, "Ctrl+Shift+L")
+        ]
+        3 => [
+            item("Command Palette...", .Commands, "Ctrl+Shift+P"),
+            item("Explorer", .Activity(.Explorer), "Ctrl+Shift+E"),
+            item("Search", .SearchFiles, "Ctrl+Shift+F"),
+            item("Source Control", .Activity(.Source), "Ctrl+Shift+G"),
+            item("Run and Debug", .Activity(.Run), "Ctrl+Shift+D"),
+            item("Extensions", .Activity(.Extensions), "Ctrl+Shift+X"),
+            item("Problems", .ShowProblems, "Ctrl+Shift+M"),
+            item("Output", .Panel(.Output), "Ctrl+Shift+U"),
+            item("Terminal", .Terminal, "Ctrl+\x60"),
+            item("Toggle Primary Side Bar Visibility", .ToggleSide, "Ctrl+B"),
+            item("Toggle Secondary Side Bar Visibility", .ToggleAuxiliary, "Ctrl+Alt+B"),
+            item("Toggle Panel Visibility", .TogglePanel, "Ctrl+J"),
+            item("Split Editor Right", .Split, "Ctrl+\\"),
+            item("Toggle Word Wrap", .ToggleWrap, "Alt+Z"),
+            item("Toggle Minimap", .ToggleMinimap), item("Toggle Line Numbers", .ToggleNumbers),
+            item("Toggle Render Whitespace", .ToggleWhitespace),
+            item("Toggle Zen Mode", .Zen, "Ctrl+K Z"),
+            item("Toggle Full Screen", .Fullscreen, "F11"),
+            item("Zoom In", .FontUp, "Ctrl++"), item("Zoom Out", .FontDown, "Ctrl+-"),
+            item("Reset Zoom", .ResetZoom, "Ctrl+0")
+        ]
+        4 => [
+            item("Back", .Back, "Alt+Left"), item("Forward", .Forward, "Alt+Right"),
+            item("Go to File...", .QuickOpen, "Ctrl+P"),
+            item("Go to Symbol in Editor...", .Symbols, "Ctrl+Shift+O"),
+            item("Go to Symbol in Workspace...", .AllSymbols, "Ctrl+T"),
+            item("Next Change", .GoNextChange, "Alt+F5"), item("Previous Change", .GoPreviousChange, "Shift+Alt+F5"),
+            item("Git: Stage Change", .StageHunk),
+            item("Show Next Change", .PeekNext, "Alt+F3"), item("Show Previous Change", .PeekPrevious, "Shift+Alt+F3"),
+            item("Go to Definition", .GoDefinition, "F12"), item("Peek Definition", .PeekDefinition, "Alt+F12"),
+            item("Go to References", .References, "Shift+F12"), item("Peek References", .PeekReferences),
+            item("Find File References", .FileReferences),
+            item("Rename Symbol", .RenameSymbol, "F2"), item("Show Hover", .ShowHover, "Ctrl+K Ctrl+I"),
+            item("Go to Line/Column...", .GoLine, "Ctrl+G"), item("Go to Offset...", .GoOffset),
+            item("Go to Bracket", .GoBracket, "Ctrl+Shift+\\"),
+            item("Focus and Select Breadcrumbs", .Crumb(0), "Ctrl+Shift+."),
+            item("Go to Next Problem in Files (Error, Warning, Info)", .NextProblem, "F8"),
+            item("Go to Previous Problem in Files (Error, Warning, Info)", .PreviousProblem, "Shift+F8"),
+            item("Go to Next Problem (Error, Warning, Info)", .NextInEditor, "Alt+F8"),
+            item("Go to Previous Problem (Error, Warning, Info)", .PreviousInEditor, "Shift+Alt+F8"),
+            item("Next Editor", .NextTab, "Ctrl+PageDown"), item("Previous Editor", .PrevTab, "Ctrl+PageUp"),
+            item("Reopen Closed Editor", .Reopen, "Ctrl+Shift+T"),
+            item("Show All Editors", .QuickOpen, "Ctrl+E")
+        ]
+        5 => [
+            item("Start Debugging / Continue", .DebugStart, "F5"),
+            item("Run Active File", .RunFile, "Ctrl+F5"), item("Stop Debugging", .DebugStop, "Shift+F5"),
+            item("Restart Debugging", .DebugRestart, "Ctrl+Shift+F5"), item("Open Configurations", .OpenLaunch),
+            item("Pause", .DebugPause, "F6"), item("Step Over", .StepOver, "F10"),
+            item("Step Into", .StepIn, "F11"), item("Step Out", .StepOut, "Shift+F11"),
+            item("Toggle Breakpoint", .Breakpoint(0), "F9"), item("Remove All Breakpoints", .ClearBreaks),
+            item("Debug Console", .DebugRepl, "Ctrl+Shift+Y"),
+            item("Open Run and Debug", .Activity(.Run), "Ctrl+Shift+D")
+        ]
+        6 => [item("New Terminal", .NewTerminal, "Ctrl+Shift+\x60"), item("New Terminal With Profile...", .TerminalProfiles),
+              item("Split Terminal", .SplitTerminal), item("Unsplit Terminal", .JoinTerminal), item("Switch Active Terminal...", .SwitchTerminal),
+              item("Focus Next Terminal", .NextTerminal), item("Focus Previous Terminal", .PrevTerminal), item("Find in Terminal", .FindTerminal),
+              item("Run Task...", .RunTask), item("Kill the Active Terminal", .KillTerminal)]
+        7 => [item("Welcome", .Welcome), item("Show All Commands", .Commands, "Ctrl+Shift+P"),
+              item("Keyboard Shortcuts", .Keybindings, "Ctrl+K Ctrl+S"), item("Documentation", .OpenDocs), item("About", .About)]
+        8 => [
+            item("File", .Menu(0)), item("Edit", .Menu(1)), item("Selection", .Menu(2)),
+            item("View", .Menu(3)), item("Go", .Menu(4)), item("Run", .Menu(5)),
+            item("Terminal", .Menu(6)), item("Help", .Menu(7))
+        ]
+        9 => [
+            item("Go to Definition", .GoDefinition, "F12"), item("Go to Declaration", .GoDeclaration),
+            item("Go to Type Definition", .GoType), item("Go to Implementations", .GoImplementation, "Ctrl+F12"),
+            item("Go to References", .References, "Shift+F12"), item("Show Hover", .ShowHover, "Ctrl+K Ctrl+I"),
+            item("Go to Symbol...", .Symbols, "Ctrl+Shift+O"),
+            item("Rename Symbol", .RenameSymbol, "F2"), item("Change All Occurrences", .SelectMatches, "Ctrl+F2"),
+            item("Format Document", .Format, "Shift+Alt+F"), item("Quick Fix...", .QuickFix, "Ctrl+."),
+            item("Organize Imports", .OrganizeImports, "Shift+Alt+O"),
+            item("Cut", .Cut, "Ctrl+X"), item("Copy", .Copy, "Ctrl+C"), item("Paste", .Paste, "Ctrl+V"),
+            item("Command Palette...", .Commands, "Ctrl+Shift+P")
+        ]
+        10 => [
+            item("New File...", .NewFile), item("New Folder...", .NewFolder),
+            item("Open to the Side", .OpenSide, "Ctrl+Enter"), item("Open With...", .ReopenWith),
+            item("Reveal in File Explorer", .RevealFile, "Shift+Alt+R"), item("Open in Integrated Terminal", .TerminalHere),
+            item("Select for Compare", .SelectCompare), item("Compare with Selected", .CompareSelected),
+            item("Find File Name in Files", .SearchName), item("Open Timeline", .OpenTimeline),
+            item("Cut", .Cut, "Ctrl+X"), item("Copy", .Copy, "Ctrl+C"), item("Paste", .Paste, "Ctrl+V"),
+            item("Copy Path", .CopyPath, "Shift+Alt+C"), item("Copy Relative Path", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
+            item("Rename...", .Rename, "F2"), item("Delete", .Trash, "Del"),
+            item("Refresh Explorer", .Refresh), item("Collapse Folders", .Collapse)
+        ]
+        11 => [
+            item("Close", .Close, "Ctrl+F4"), item("Close Others", .CloseOthers), item("Close to the Right", .CloseRight),
+            item("Close Saved", .CloseSaved, "Ctrl+K U"), item("Close All", .CloseAll, "Ctrl+K W"),
+            item("Copy Path", .CopyPath, "Shift+Alt+C"), item("Copy Relative Path", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
+            item("Copy Breadcrumbs Path", .CopyCrumbs), item("Reopen Editor With...", .ReopenWith),
+            item("Reveal in File Explorer", .RevealFile, "Shift+Alt+R"), item("Reveal in Explorer View", .RevealExplorer),
+            item("Pin", .Pin, "Ctrl+K Shift+Enter"), item("Split Right", .Split, "Ctrl+\\"),
+            item("Move Editor into Next Group", .MoveGroup), item("Copy into New Window", .CopyWindow),
+            item("Find File Name in Files", .SearchName)
+        ]
+        27 => [item("Install from VSIX...", .InstallVsix), item("Load Extension Folder...", .LoadExtension), item("Refresh Extensions", .ReloadExtensions),
+            item("Show Built-in Extensions", .ExtensionSearch(1)), item("Show Installed Extensions", .ExtensionSearch(2)),
+            item("Show Disabled Extensions", .ExtensionSearch(3))]
+        28 => [item("Built-in", .ExtensionSearch(1)), item("Installed", .ExtensionSearch(2)), item("Disabled", .ExtensionSearch(3)),
+            item("Enabled", .ExtensionSearch(4)), item("Themes", .ExtensionSearch(5)),
+            item("Programming Languages", .ExtensionSearch(6)), item("Snippets", .ExtensionSearch(7))]
+        24 => [item("Repositories", .SourceRepos), item("Changes", .SourceChanges), item("Graph", .SourceGraph)]
+        25 => [
+            item("Checkout to...", .Branches),
+            item("Create Branch...", .NewBranch),
+            item("Commit Staged", .PrepareCommit, "Ctrl+Enter"),
+            item("Refresh", .RefreshSource),
+            item("Stage All Changes", .StageGroup(false)),
+            item("Unstage All Changes", .StageGroup(true)),
+            item("Compare with Saved", .CompareSaved)
+        ]
+        26 => [item("Select a Branch or Tag...", .GraphBranch), item("Go to Current Revision", .GraphHome), item("Refresh", .RefreshSource), item("Hide Graph", .SourceGraph)]
+        23 => [
+            item("Copy Image", .CopyImage, "Ctrl+C"),
+            item("Zoom In", .ImageIn), item("Zoom Out", .ImageOut), item("Select Zoom Level", .ImageZoom),
+            item("Zoom to Fit", .ImageScale(0))
+        ]
+        21 => [
+            item("Command Palette...", .Commands, "Ctrl+Shift+P"), item("Profiles", .Profiles),
+            item("Settings", .Settings, "Ctrl+,"), item("Extensions", .Activity(.Extensions), "Ctrl+Shift+X"),
+            item("Keyboard Shortcuts", .Keybindings, "Ctrl+K Ctrl+S"), item("Snippets", .Snippets),
+            item("Tasks", .RunTask), item("Themes", .Menu(22)), item("Layout", .Menu(14)),
+            item("Back Up Settings...", .ExportProfile)
+        ]
+        22 => [
+            item("Color Theme", .ChooseTheme, "Ctrl+K Ctrl+T"), item("Toggle Light/Dark Theme", .ToggleTheme),
+            item("Load Extension Folder...", .LoadExtension), item("Reload Contributions", .ReloadExtensions)
+        ]
+        19 => [
+            item("Outline", .Auxiliary(.Outline)), item("Open Editors", .Auxiliary(.OpenEditors)),
+            item("Timeline", .Auxiliary(.Timeline))
+        ]
+        18 => [
+            item("New File...", .NewFile), item("New Folder...", .NewFolder), item("Copy Path", .CopyPath),
+            item("Add Folder to Workspace...", .AddFolder), item("Remove Folder from Workspace...", .RemoveFolder)
+        ]
+        14 => [
+            item("Primary Side Bar", .ToggleSide, "Ctrl+B"), item("Panel", .TogglePanel, "Ctrl+J"),
+            item("Secondary Side Bar", .ToggleAuxiliary, "Ctrl+Alt+B"),
+            item("Split Editor", .Split, "Ctrl+\\"), item("Join All Editor Groups", .HideSplit),
+            item("Minimap", .ToggleMinimap), item("Zen Mode", .Zen, "Ctrl+K Z"), item("Full Screen", .Fullscreen, "F11")
+        ]
+        15 => [
+            item("New File...", .NewFile), item("New Folder...", .NewFolder), item("Refresh Explorer", .Refresh),
+            item("Collapse Folders", .Collapse), item("Outline", .ToggleOutline), item("Timeline", .ToggleTimeline)
+        ]
+        16 | 17 => [
+            item("Split Editor", .Split, "Ctrl+\\"), item("Join All Editor Groups", .HideSplit),
+            item("Keep Open", .Keep, "Ctrl+K Enter"), item("Pin / Unpin", .Pin),
+            item("Copy Path", .CopyPath), item("Reveal in File Explorer", .RevealFile),
+            item("Compare with Saved", .CompareSaved),
+            item("Close Editor", .Close, "Ctrl+W"), item("Close Others", .CloseOthers), item("Close All", .CloseAll)
+        ]
+        13 => [
+            item("Show Errors", .ProblemErrors), item("Show Warnings", .ProblemWarnings), item("Show Infos", .ProblemInfo),
+            item("Show Active File Only", .CurrentProblems)
+        ]
+        12 => [
+            item("Accounts: Manage Accounts", .ManageAccounts),
+            item("Profiles: Switch Profile...", .Profiles), item("Profiles: New Profile...", .CreateProfile),
+            item("Profiles: Import Profile...", .ImportProfile), item("Profiles: Export Profile...", .ExportProfile),
+            item("Profiles: Open Profile Folder", .RevealProfile),
+            item("Language Server: Configure Servers", .LanguageConfig), item("Debug: Configure Adapters", .AdapterConfig),
+            item("Debug: Add Watch Expression", .WatchAdd), item("Debug: Remove All Watch Expressions", .WatchClear),
+            item("Debug Console: Find", .DebugFind), item("Debug Console: Filter", .DebugFilter),
+            item("View: Move Editor Left", .TabLeft, "Ctrl+Shift+PageUp"),
+            item("View: Move Editor Right", .TabRight, "Ctrl+Shift+PageDown"),
+            item("View: Keep Editor", .Keep, "Ctrl+K Enter"),
+            item("View: Pin / Unpin Editor", .Pin, "Ctrl+K Shift+Enter"),
+            item("View: Show Outline in Secondary Side Bar", .Auxiliary(.Outline)),
+            item("View: Show Timeline in Secondary Side Bar", .Auxiliary(.Timeline)),
+            item("View: Show Open Editors in Secondary Side Bar", .Auxiliary(.OpenEditors)),
+            item("Notifications: Show Notifications", .Notifications, "Ctrl+K Ctrl+Shift+N"),
+            item("Notifications: Clear All Notifications", .ClearNotifications),
+            item("Notifications: Toggle Do Not Disturb Mode", .Quiet),
+            item("File: Close Saved", .CloseSaved, "Ctrl+K U"),
+            item("File: Close Editors to the Right", .CloseRight),
+            item("File: Reopen Editor With...", .ReopenWith),
+            item("File: Reveal Active File in Explorer View", .RevealExplorer),
+            item("File: Copy Active File into New Window", .CopyWindow),
+            item("Go to Implementations", .GoImplementation, "Ctrl+F12"),
+            item("Go to Type Definition", .GoType), item("Go to Declaration", .GoDeclaration),
+            item("File: Select for Compare", .SelectCompare), item("File: Compare with Selected", .CompareSelected),
+            item("File: Open Timeline", .OpenTimeline),
+            item("Git: Open Merge Editor", .MergeEditor),
+            item("Merge Editor: Go to Next Unhandled Conflict", .MergePending),
+            item("Merge Editor: Accept All Incoming Changes", .MergeAll(.Incoming)),
+            item("Merge Editor: Accept All Current Changes", .MergeAll(.Current)),
+            item("Merge Editor: Toggle Base", .MergeBase),
+            item("Merge Editor: Complete Merge", .MergeComplete),
+            item("Merge Conflict: Accept Current", .ConflictAction(.Current)),
+            item("Merge Conflict: Accept Incoming", .ConflictAction(.Incoming)),
+            item("Merge Conflict: Accept Both", .ConflictAction(.Both)),
+            item("Merge Conflict: Accept Selection", .ConflictAction(.Selection)),
+            item("Merge Conflict: Accept All Current", .ConflictAction(.AllCurrent)),
+            item("Merge Conflict: Accept All Incoming", .ConflictAction(.AllIncoming)),
+            item("Merge Conflict: Accept All Both", .ConflictAction(.AllBoth)),
+            item("Merge Conflict: Next Conflict", .ConflictAction(.Next)),
+            item("Merge Conflict: Previous Conflict", .ConflictAction(.Previous)),
+            item("Merge Conflict: Compare Current Conflict", .ConflictAction(.Compare)),
+            item("Local History: Create Entry", .HistoryAction(.Create)),
+            item("Local History: Find Entry to Restore", .HistoryAction(.RestorePicker)),
+            item("Local History: Restore Contents", .HistoryAction(.FromEditor)),
+            item("Git: Checkout to...", .Branches),
+            item("Git: Create Branch...", .NewBranch),
+            item("Git: Create Branch From...", .BranchFrom),
+            item("Git: Checkout Detached...", .DetachBranch),
+            item("Search: Focus Next Search Result", .SearchNext, "F4"),
+            item("Search: Focus Previous Search Result", .SearchPrevious, "Shift+F4"),
+            item("Git: Commit Staged", .PrepareCommit),
+            item("Git: Stage All Changes", .StageGroup(false)),
+            item("Git: Unstage All Changes", .StageGroup(true)),
+            item("View: Quick Open Previous Recently Used Editor in Group", .RecentEditor, "Ctrl+Tab"),
+            item("View: Quick Open Least Recently Used Editor in Group", .ReverseRecent, "Ctrl+Shift+Tab"),
+            item("Image Preview: Reopen as Image Preview", .SvgPreview),
+            item("Developer: Inspect Editor Tokens and Scopes", .InspectScopes),
+            item("Show or Focus Standalone Color Picker", .PickColor),
+            item("Image Preview: Reopen as Source Text", .SvgSource),
+            item("Image Preview: Copy Image", .CopyImage),
+            item("Image Preview: Select Zoom Level", .ImageZoom),
+            item("Image Preview: Zoom In", .ImageIn),
+            item("Image Preview: Zoom Out", .ImageOut),
+            item("Markdown: Open Preview", .Markdown, "Ctrl+Shift+V"),
+            item("Markdown: Open Preview to the Side", .MarkdownSide, "Ctrl+K V"),
+            item("Markdown: Show Source", .MarkdownSource),
+            item("File: Compare Active File with Saved", .CompareSaved),
+            item("File: Compare Two Files...", .CompareFiles),
+            item("Diff Editor: Toggle Inline View", .ToggleDiff),
+            item("Go to Next Symbol Highlight", .NextHighlight, "F7"),
+            item("Go to Previous Symbol Highlight", .PreviousHighlight, "Shift+F7"),
+            item("Diff Editor: Go to Next Change", .NextChange, "F7"),
+            item("Diff Editor: Go to Previous Change", .PreviousChange, "Shift+F7"),
+            item("Snippets: Insert Snippet", .Snippets),
+            item("Open Keyboard Shortcuts (JSON)", .KeybindingsFile),
+            item("Preferences: Open User Settings (JSON)", .UserConfig),
+            item("Preferences: Open Default Settings (JSON)", .DefaultConfig),
+            item("Open Workspace Settings (JSON)", .WorkspaceConfig),
+            item("File: Save without Formatting", .SaveWithoutFormatting, "Ctrl+K Ctrl+Shift+S"),
+            item("Insert Line Above", .AddLineBefore, "Ctrl+Shift+Enter"),
+            item("Insert Line Below", .AddLineAfter, "Ctrl+Enter"),
+            item("View: Focus Active Editor Group", .FocusEditor),
+            item("View: Focus First Editor Group", .FirstGroup, "Ctrl+1"),
+            item("View: Focus Second Editor Group", .SecondGroup, "Ctrl+2"),
+            item("View: Join All Editor Groups", .HideSplit), item("View: Move Editor into Other Group", .MoveGroup),
+            item("View: Focus Files Explorer", .FocusExplorer),
+            item("Undo Across Files...", .ChooseUndo),
+            item("Extensions: Install from VSIX...", .InstallVsix),
+            item("Extensions: Load Extension Folder...", .LoadExtension),
+            item("Extensions: Reload Contributions", .ReloadExtensions),
+            item("Color Theme", .ChooseTheme, "Ctrl+K Ctrl+T"),
+            item("Keyboard Shortcuts", .Keybindings, "Ctrl+K Ctrl+S"),
+            item("Change File Encoding", .ToggleEncoding), item("Change Language Mode", .ToggleLanguage, "Ctrl+K M"),
+            item("Preferences: Configure Language Specific Settings...", .SettingsLanguage),
+            item("Change End of Line Sequence", .ToggleEol), item("Change Indentation", .ToggleIndent),
+            item("File: Copy Relative Path of Active File", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
+            item("Copy Path of Active File", .CopyPath, "Ctrl+K P"), item("Reveal Active File in File Explorer", .RevealFile),
+            item("Refresh Explorer", .Refresh), item("Collapse Folders in Explorer", .Collapse),
+            item("Toggle Outline", .ToggleOutline), item("Toggle Timeline", .ToggleTimeline)
+        ]
+        _ => []
+    }
+}
+
+fn command_order(a: Choice, b: Choice) -> Ordering {
+    let left = std.text.lower(a.title)
+    let right = std.text.lower(b.title)
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+fn commands(only_keys: bool) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    for group in [0u64, 1, 2, 3, 4, 5, 6, 7, 12] {
+        let heading = if group < 8 { MENU_NAMES[group].clone() } else { "Preferences" }
+        for c in menu_items(group) {
+            if only_keys && c.shortcut.is_empty() { continue }
+            let name = if c.title.contains(":") || group == 1 || group == 2 || group == 4 { c.title.clone() }
+                else { "$heading: ${c.title}" }
+            list.push(item(name, c.action, c.shortcut))
+        }
+    }
+    fold_commands(mut list, only_keys)
+    list.sort_by(command_order)
+    move list
+}
+
+fn onoff(value: bool) -> str { if value { "On" } else { "Off" } }
+fn setting(name: str, value: str, action: Action) -> Choice {
+    Choice { title: name.clone(), shortcut: value.clone(), action }
+}
+
+fn preferences(mode: Mode) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    match mode {
+        .Indent => {
+            list.push(item("Indent Using Tabs", .ToggleSpaces))
+            for n in [2u64, 4, 8, 1, 3, 6] { list.push(item("Indent Using Spaces: $n", .Option(n))) }
+        }
+        .Eol => {
+            list.push(item("LF", .Option(0)))
+            list.push(item("CRLF", .Option(1)))
+        }
+        .Encoding => {
+            let names = ["UTF-8", "UTF-8 with BOM", "UTF-16 LE", "UTF-16 BE"]
+            for i in 0..4u64 { list.push(item(names[i], .Option(i))) }
+        }
+        _ => {}
+    }
+    move list
+}
+
+const LANGUAGES: [str; 33] = [
+    "txt", "blood", "c", "cpp", "cs", "css", "diff", "go", "html", "java", "js", "jsx", "json", "jsonc",
+    "kt", "lua", "md", "ps1", "py", "rb", "rs", "sh", "sql", "swift", "toml", "ts", "tsx", "xml", "yaml",
+    "mjs", "mts", "mdx", "zsh"
+]

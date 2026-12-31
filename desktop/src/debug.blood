@@ -1,0 +1,222 @@
+namespace bloodedit
+
+@derive(std.Json)
+struct Breakpoint {
+    path: str
+    line: u64
+    verified: bool = false
+    disabled: bool = false
+}
+
+struct DebugFrame {
+    id: u64
+    name: str
+    file: str
+    line: u64
+    column: u64
+}
+
+struct Variable {
+    name: str
+    value: str = ""
+    ref_id: u64 = 0
+    depth: u64 = 0
+    expanded: bool = false
+}
+
+struct DebugRequest {
+    seq: u64
+    command: str
+    path: str
+    ref_id: u64
+    epoch: u64
+}
+
+struct DebugSession {
+    transport: Transport = Transport {}
+    plan: Option<DebugPlan> = .None
+    tick: bool = false
+    start: bool = false
+    active: bool = false
+    initialized: bool = false
+    paused: bool = false
+    hide_run: bool = false
+    hide_frames: bool = false
+    bar_x: f32 = -1.0
+    bar_y: f32 = TITLE
+    hide_watch: bool = false
+    show_scripts: bool = false
+    hide_thread: bool = false
+    restart: bool = false
+    caught: bool = false
+    uncaught: bool = false
+    watches: Vec<Watched> = []
+    watch_at: u64 = 0
+    sources: Vec<str> = []
+    sources_top: u64 = 0
+    watch_top: u64 = 0
+    frames_top: u64 = 0
+    breaks_top: u64 = 0
+    log_view: LogView = LogView {}
+    hide_breaks: bool = false
+    finishing: bool = false
+    done: bool = false
+    ticks: u64 = 0
+    epoch: u64 = 0
+    thread: u64 = 0
+    seq: u64 = 0
+    requests: Vec<DebugRequest> = []
+    frames: Vec<DebugFrame> = []
+    frame: u64 = 0
+    variables: Vec<Variable> = []
+    top: u64 = 0
+    console: Vec<str> = []
+    console_top: u64 = 0
+    history: Vec<str> = []
+    history_at: u64 = 0
+    status: str = ""
+}
+
+fn DebugSession.log(mut d: DebugSession, message: str) {
+    for line in limited(message, 32000).split("\n") {
+        if line.is_empty() { continue }
+        d.console.push(limited(line, 4096))
+    }
+    if d.console.len() > 2000 { let extra = d.console.len() - 2000; d.console.drop_front(extra) }
+    d.console_top = 0
+    d.log_view.refresh(d.console)
+}
+
+fn DebugSession.request(mut d: DebugSession, command: str, args: str, path: str = "", ref_id: u64 = 0) {
+    d.seq += 1
+    d.requests.push(DebugRequest { seq: d.seq, command: command.clone(), epoch: d.epoch, path: path.clone(), ref_id })
+    d.transport.out.push("{\"seq\":${d.seq},\"type\":\"request\",\"command\":\"$command\",\"arguments\":$args}")
+}
+
+fn DebugSession.initialize(mut d: DebugSession, kind: str) {
+    d.status = "Starting…"
+    d.request("initialize", "{\"clientID\":\"bloodedit\",\"clientName\":\"Bloodedit\",\"adapterID\":${std.json.encode(kind)},\"pathFormat\":\"path\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"supportsVariableType\":true,\"supportsRunInTerminalRequest\":false}")
+}
+
+fn DebugSession.launch(mut d: DebugSession) {
+    let .Some(plan) = d.plan else { return }
+    let job = plan.run
+    let params = "{\"name\":${std.json.encode(job.title)},\"type\":${std.json.encode(plan.kind)},\"request\":\"launch\""
+    params.push(",\"program\":${std.json.encode(job.exe)},\"cwd\":${std.json.encode(job.dir)},\"args\":${std.json.encode(job.args)}")
+    params.push(",\"stopOnEntry\":${plan.stop_on_entry},\"console\":\"internalConsole\"")
+    if plan.kind == "debugpy" {
+        params.push(",\"redirectOutput\":true,\"justMyCode\":true,\"subProcess\":false")
+    }
+    params.push("}")
+    d.request("launch", params)
+}
+
+fn Workbench.breakpoint(mut s: Workbench, line: u64) {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    if tab.path.is_empty() || tab.readonly { s.notice("Save this file before adding a breakpoint."); return }
+    let n = if line == 0 { tab.model.position().line } else { line }
+    let path = tab.path.clone()
+    for i in 0..s.breaks.len() {
+        if same_path(s.breaks[i].path, path) && s.breaks[i].line == n {
+            let _ = s.breaks.try_remove(i)
+            s.send_breaks(path)
+            s.profile_dirty = true
+            return
+        }
+    }
+    s.breaks.push(Breakpoint { path: path.clone(), line: n })
+    s.send_breaks(path)
+    s.profile_dirty = true
+}
+
+fn Workbench.send_breaks(mut s: Workbench, path: str) {
+    if !s.debug.active || !s.debug.initialized { return }
+    let points = ""
+    for bp in s.breaks {
+        if bp.disabled || !same_path(bp.path, path) { continue }
+        if !points.is_empty() { points.push(",") }
+        points.push("{\"line\":${bp.line}}")
+    }
+    let source = "{\"name\":${std.json.encode(base(path))},\"path\":${std.json.encode(path)}}"
+    s.debug.request("setBreakpoints", "{\"source\":$source,\"breakpoints\":[$points],\"sourceModified\":false}", path)
+}
+
+fn Workbench.send_all_breaks(mut s: Workbench, clear: bool) {
+    let files = Set.new<str>()
+    let paths: Vec<str> = []
+    for bp in s.breaks {
+        if files.insert(bp.path.clone()) { paths.push(bp.path.clone()) }
+    }
+    if clear { s.breaks.clear(); s.profile_dirty = true }
+    for path in paths { s.send_breaks(path) }
+}
+
+fn DebugSession.control(mut d: DebugSession, action: Action) {
+    if !d.active || d.finishing { return }
+    if action == .DebugStop {
+        d.request("disconnect", "{\"terminateDebuggee\":true}")
+        d.status = "Stopping…"
+        d.finishing = true
+        d.ticks = 0
+        return
+    }
+    if !d.paused && action != .DebugPause { return }
+    let cmd = match action {
+        .DebugPause => "pause", .DebugStart => "continue", .StepOver => "next", .StepIn => "stepIn"
+        .StepOut => "stepOut", _ => return
+    }
+    d.request(cmd, "{\"threadId\":${d.thread}}")
+}
+
+fn DebugSession.resume(mut d: DebugSession) {
+    d.paused = false
+    d.epoch += 1
+    d.frames.clear()
+    d.variables.clear()
+    for i in 0..d.watches.len() { d.watches[i].value = "" }
+    d.frame = 0
+    d.top = 0
+    d.status = "Running"
+}
+
+fn DebugSession.stack(mut d: DebugSession) {
+    d.request("stackTrace", "{\"threadId\":${d.thread},\"startFrame\":0,\"levels\":50}")
+}
+
+fn Workbench.debug_frame(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if !s.debug.paused || index >= s.debug.frames.len() { return }
+    let frame = s.debug.frames[index].clone()
+    s.debug.frame = index
+    s.debug.epoch += 1
+    s.debug.variables.clear()
+    s.debug.top = 0
+    s.debug.request("scopes", "{\"frameId\":${frame.id}}")
+    s.debug.refresh_watches()
+    if frame.file.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), frame.file) { return }
+    if !is_dialog(s.mode) && s.open_file(frame.file, true) {
+        s.tabs[s.active].model.goto(editor.Position { line: frame.line, column: frame.column })
+        s.reveal()
+    }
+}
+
+fn DebugSession.expand(mut d: DebugSession, i: u64) {
+    if !d.paused || i >= d.variables.len() { return }
+    let v = d.variables[i].clone()
+    if v.ref_id == 0 || v.depth >= 12 { return }
+    d.variables[i].expanded = !v.expanded
+    if v.expanded {
+        while i + 1 < d.variables.len() && d.variables[i + 1].depth > v.depth {
+            let _ = d.variables.try_remove(i + 1)
+        }
+    } else { d.request("variables", "{\"variablesReference\":${v.ref_id}}", "", v.ref_id) }
+}
+
+fn DebugSession.evaluate(mut d: DebugSession, expression: str) {
+    if !d.paused || d.frame >= d.frames.len() { d.log("Pause execution to evaluate an expression."); return }
+    let id = d.frames[d.frame].id
+    d.history.push(expression.clone())
+    d.history_at = d.history.len()
+    d.log("> $expression")
+    d.request("evaluate", "{\"expression\":${std.json.encode(expression)},\"context\":\"repl\",\"frameId\":$id}")
+}

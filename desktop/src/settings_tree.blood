@@ -1,0 +1,133 @@
+namespace bloodedit
+
+// Categories are derived from the same supported settings as the controls.
+// Counts and selection are applied after query, @id and language filtering.
+const SETTING_GROUPS: [str; 15] = [
+    "Commonly Used", "Text Editor", "Workbench", "Files",
+    "Cursor", "Font", "Formatting", "Minimap", "Suggestions",
+    "Inlay Hints", "Sticky Scroll", "Guides", "Editor Management",
+    "Local History", "Appearance"
+]
+
+@derive(Copy)
+struct SettingTree {
+    counts: [u64; 15] = [0; 15]
+    editor: Option<bool> = .None
+    workbench: Option<bool> = .None
+}
+
+fn settings_parent(group: u64) -> u64 {
+    if group <= 2 { 0 } else if group < 12 { 1 } else { 2 }
+}
+
+fn setting_group(choice: Choice) -> u64 {
+    let path = choice.path
+    if path.starts_with("files.") { return 3 }
+    if path.starts_with("editor.cursor") { return 4 }
+    if path.starts_with("editor.font") || path == "editor.lineHeight" { return 5 }
+    if path.starts_with("editor.format") || path == "editor.defaultFormatter" { return 6 }
+    if path.starts_with("editor.minimap.") { return 7 }
+    if path == "editor.quickSuggestions" || path.starts_with("editor.inlineSuggest.") { return 8 }
+    if path.starts_with("editor.inlayHints.") { return 9 }
+    if path.starts_with("editor.stickyScroll.") { return 10 }
+    if path.starts_with("editor.guides.") { return 11 }
+    if path.starts_with("workbench.editor.") { return 12 }
+    if path.starts_with("workbench.localHistory.") { return 13 }
+    if path == "workbench.colorTheme" { return 14 }
+    if path.starts_with("workbench.") { return 2 }
+    1
+}
+
+fn Workbench.group_settings(mut s: Workbench) {
+    let counts: [u64; 15] = [0; 15]
+    counts[0] = s.choices.len()
+    for entry in s.choices {
+        let group = setting_group(entry)
+        counts[group] += 1
+        let parent = settings_parent(group)
+        if parent > 0 { counts[parent] += 1 }
+    }
+    s.settings_tree.counts = counts
+    let selected = s.settings_section
+    if selected == 0 { return }
+    if selected >= SETTING_GROUPS.len || counts[selected] == 0 { s.settings_section = 0; return }
+    let entries = std.mem.replace(mut s.choices, [])
+    for entry in move entries {
+        let group = setting_group(entry)
+        if selected == group || selected == settings_parent(group) { s.choices.push(move entry) }
+    }
+}
+
+fn SettingTree.expanded(tree: SettingTree, group: u64, filtering: bool) -> bool {
+    if group == 1 { return tree.editor ?? filtering }
+    group == 2 && (tree.workbench ?? filtering)
+}
+
+fn Workbench.show_settings_group(mut s: Workbench, group: u64) {
+    if group >= SETTING_GROUPS.len { return }
+    if group == 0 {
+        s.settings_tree = SettingTree {}
+        s.settings_section = 0
+        s.pick(.Settings)
+        return
+    }
+    let expand = !s.settings_tree.expanded(group, s.prompt.buffer.len() > 0)
+    if group == 1 { s.settings_tree.editor = .Some(expand) }
+    if group == 2 { s.settings_tree.workbench = .Some(expand) }
+    s.settings_section = if group == s.settings_section { 0u64 } else { group }
+    s.options_row = .None
+    s.input = 0
+    s.first = 0
+    s.filter_choices(true)
+}
+
+fn draw_settings_tree(mut p: Surface, tree: SettingTree, selected: u64, hover: Action, left: f32, top: f32, bottom: f32, filtering: bool) {
+    let t = p.t
+    let y = top
+    for group in [0u64, 1, 4, 5, 6, 7, 8, 3, 9, 10, 11, 2, 14, 12, 13] {
+        let parent = settings_parent(group)
+        if parent > 0 && !tree.expanded(parent, filtering) { continue }
+        let count = tree.counts[group]
+        if count == 0 && group != 0 { continue }
+        if y + ROW > bottom { break }
+        let item = rect(left + 5.0, y, 165.0, ROW)
+        if hover == .SettingsGroup(group) { p.box(item, t.hover, 3.0) }
+        if group == 1 || group == 2 {
+            let arrow = if tree.expanded(group, filtering) { "chevron-down" } else { "chevron-right" }
+            p.icon(rect(item.x + 5.0, y, 16.0, ROW), arrow, t.secondary, 13.0)
+        }
+        let x = item.x + if parent > 0 { 32.0f32 } else { 24.0f32 }
+        let name = SETTING_GROUPS[group]
+        let label = if filtering { "$name ($count)" } else { name.clone() }
+        let active = group == selected && (!filtering || selected != 0)
+        p.text(rect(x, y, item.x + item.w - x, ROW), label, if active { t.active } else { t.text },
+            13.0, if active { ui.FACE_BOLD } else { ui.FACE_REGULAR })
+        p.target(item, .SettingsGroup(group))
+        y += ROW
+    }
+}
+
+test "settings categories keep the active language, query and scope while narrowing results" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.pick(.Settings, "@lang:typescript ")
+        assert s.prompt.primary().empty() && s.prompt.caret() == s.prompt.buffer.len()
+        assert s.settings_tree.counts[5] == 3 && s.settings_tree.counts[6] == 2
+        let box = s.dimensions().preference_bounds()
+        let hit = render(s, s.dimensions()).hit(box.x + 98.0, box.y + 124.0 + ROW * 3.5)
+        assert hit == .SettingsGroup(5)
+        s.command(hit)
+        assert s.prompt.buffer.text() == "@lang:typescript " && s.choices.len() == 3
+        assert s.choices[0].action == .SettingFont && s.choices[2].action == .LineHeight
+        s.on_text("@id:editor.minimap.enabled")
+        assert s.settings_section == 0 && s.choices.len() == 1
+        assert s.choices[0].action == .ToggleMinimap
+        s.command(.SettingsGroup(0))
+        assert s.choices.len() > 25
+        s.command(.SettingsGroup(1))
+        assert s.settings_tree.expanded(1, false)
+        s.command(.SettingsGroup(3))
+        assert s.choices[0].action == .Setting(.AutoSave)
+        for choice in s.choices { assert choice.path.starts_with("files.") }
+    }
+}

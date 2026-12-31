@@ -1,0 +1,160 @@
+namespace bloodedit
+
+// The modal editor and the tab use the same commands, search and controls.
+// Stash the list while another editor or picker owns keyboard focus.
+struct PreferencePage {
+    mode: Mode
+    query: str = ""
+    choices: Vec<Choice> = []
+    first: u64 = 0
+    selected: u64 = 0
+    section: u64 = 0
+    tree: SettingTree = SettingTree {}
+    workspace: bool = false
+    modified_only: bool = false
+}
+
+fn preference_mode(mode: Mode) -> bool { mode == .Settings || mode == .Keybindings }
+
+fn Workbench.in_preferences(s: Workbench) -> bool {
+    s.has_file() && s.tabs[s.active].preferences.is_some()
+}
+
+fn Workbench.current_preferences(mut s: Workbench) -> PreferencePage {
+    PreferencePage {
+        mode: s.mode, query: s.prompt.buffer.text(), choices: std.mem.replace(mut s.choices, [])
+        first: s.first, selected: s.selected, section: s.settings_section, tree: s.settings_tree, workspace: s.settings_workspace, modified_only: s.keymap.modified_only
+    }
+}
+
+fn Workbench.park_preferences(mut s: Workbench) {
+    if !s.docked { return }
+    s.docked = false
+    if !preference_mode(s.mode) || !s.in_preferences() { return }
+    let page = s.current_preferences()
+    s.tabs[s.active].preferences = .Some(move page)
+    s.stop_binding()
+    s.options_row = .None
+}
+
+fn Workbench.focus_preferences(mut s: Workbench, update: bool) {
+    if s.docked || !s.in_preferences() { return }
+    let i = s.active
+    let .Some(page) = std.mem.replace(mut s.tabs[i].preferences, .None) else { return }
+    s.cancel()
+    s.tabs[i].preferences = .Some(PreferencePage { mode: page.mode })
+    s.focus_tree = false
+    s.console.focus = false
+    s.mode = page.mode
+    s.docked = true
+    s.settings_section = page.section
+    s.settings_tree = page.tree
+    s.settings_workspace = page.workspace
+    s.keymap.modified_only = page.modified_only
+    s.prompt = editor.Model.new(page.query)
+    s.prompt.navigate(.Bottom, false)
+    s.selected = page.selected
+    s.first = page.first
+    if update || page.choices.is_empty() { s.filter_choices(false) }
+    else { s.choices = std.mem.replace(mut page.choices, []) }
+}
+
+fn Workbench.dock_preferences(mut s: Workbench) needs { std.sys.Fs } {
+    if !preference_mode(s.mode) || s.docked { return }
+    let mode = s.mode
+    let page = s.current_preferences()
+    let index = for i in 0..s.tabs.len() {
+        if s.tabs[i].preferences is .Some(old) && old.mode == mode { break i }
+    } else { s.tabs.len() }
+    if index == s.tabs.len() {
+        let name = if mode == .Keybindings { "Keyboard Shortcuts" } else { "Settings" }
+        s.tabs.push(Tab { path: "", name: move name, model: editor.Model.new(""), readonly: true, lang: "preferences" })
+    }
+    s.tabs[index].preferences = .Some(move page)
+    s.activate(index)
+    s.focus_preferences(false)
+}
+
+fn Workbench.open_preference(mut s: Workbench, mode: Mode) needs { std.sys.Fs } {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].preferences is .Some(page) && page.mode == mode {
+            s.activate(i)
+            s.focus_preferences(true)
+            s.prompt.select_all()
+            return
+        }
+    }
+    s.park_preferences()
+    s.settings_section = 0
+    s.keymap.modified_only = false
+    s.pick(mode)
+}
+
+fn Layout.preference_bounds(l: Layout) -> ui.Rect {
+    if l.docked { l.area } else { settings_frame(l.w, l.h, l.max_settings) }
+}
+
+fn draw_preferences_tab(s: Workbench, l: Layout, page: PreferencePage, mut p: Surface, focused: bool) {
+    let area = l.area
+    let local = l
+    local.docked = true
+    let body = rect(area.x, area.y + TABS, area.w, area.h - TABS)
+    p.target(body, .FocusPreferences)
+    if body.h >= 176.0 && body.w > 223.0 {
+        if focused && s.docked && page.mode == s.mode {
+            if page.mode == .Settings { draw_settings(s, local, mut p) }
+            else { draw_keys(s, local, mut p) }
+        } else {
+            let prompt = editor.Model.new(page.query)
+            if page.mode == .Settings {
+                settings_content(s, local, mut p, prompt, page.choices, page.first, page.section, page.tree, page.workspace, false)
+            } else {
+                keys_content(s, local, mut p, prompt, page.choices, page.first, page.selected, false)
+            }
+        }
+    } else { p.text(body, "Widen this editor to view preferences.", p.t.secondary, 12.0, ui.FACE_REGULAR, .Center) }
+    if !focused { p.target(body, .SwitchGroup) }
+}
+
+test "Modal settings and keybindings dock with their filters and survive activation, pickers and editor splits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench { width: 1280.0, height: 800.0, side_visible: true }
+        s.new_file()
+        s.on_text("unsaved")
+        s.command(.Settings)
+        s.on_text("@id:editor.fontSize")
+        assert s.choices.len() == 1
+        let box = s.dimensions().preference_bounds()
+        assert render(s, s.dimensions()).hit(box.x + box.w - 72.0, box.y + 16.0) == .DockPreferences
+        s.command(.DockPreferences)
+        assert s.docked && s.active == 1 && s.tabs[1].readonly && s.choices.len() == 1
+        assert field_box(s.dimensions(), .Settings, 0).x == s.dimensions().area.x + 25.0
+        s.on_key(.PageUp, ui.Mods { cmd: true })
+        assert !s.docked && s.active == 0 && s.tabs[0].model.buffer.text() == "unsaved"
+        s.command(.Settings)
+        assert s.docked && s.tabs.len() == 2 && s.prompt.buffer.text() == "@id:editor.fontSize"
+        s.command(.Commands)
+        assert !s.docked && s.mode == .Commands
+        s.on_key(.Escape, ui.Mods {})
+        s.command(.Keybindings)
+        s.on_text("@keybinding:ctrl+s")
+        s.command(.DockPreferences)
+        assert s.docked && s.mode == .Keybindings && s.tabs.len() == 3 && s.choices.len() == 1
+        s.command(.Tab(1))
+        assert !s.docked && s.in_preferences()
+        let local = s.dimensions()
+        local.docked = true
+        let field = field_box(local, .Settings, 0)
+        s.pointer(.Input(0), field.x + 8.0, field.y + 9.0, 1, ui.Mods {}, .Left)
+        assert s.docked && s.prompt.buffer.text() == "@id:editor.fontSize"
+        s.command(.Tab(2))
+        s.create_group(1, true)
+        let l = s.dimensions()
+        let scene = render(s, l)
+        assert scene.hit(l.other.x + 31.0, l.other.y + 53.0) == .SwitchGroup
+        s.command(.Keybindings)
+        assert s.docked && s.prompt.buffer.text() == "@keybinding:ctrl+s"
+        s.on_key(.Char { ch: 119 }, ui.Mods { cmd: true })
+        assert !s.docked && s.tabs.len() == 2 && s.tabs[0].model.dirty()
+    }
+}

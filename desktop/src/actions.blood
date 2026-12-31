@@ -1,0 +1,810 @@
+namespace bloodedit
+
+fn Workbench.path_choice(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    s.remember()
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .Dir { s.folder(path) }
+    else if ext(path) == "vsix" { s.preview_vsix(path) }
+    else if ext(path) == "code-workspace" { let _ = s.open_workspace(path) }
+    else { let _ = s.open_file(path) }
+}
+
+fn Workbench.jump(mut s: Workbench, choice: Choice) needs { std.sys.Fs } {
+    s.remember()
+    if !choice.path.is_empty() && !s.open_file(choice.path) { return }
+    if !s.has_file() { return }
+    let i = s.active
+    s.tabs[i].vector_source()
+    s.tabs[i].model.goto(choice.pos)
+    if choice.length > 0 {
+        let start = s.tabs[i].model.caret()
+        let end = std.num.min(start + choice.length, s.tabs[i].model.buffer.len())
+        s.tabs[i].model.select(editor.Selection { anchor: start, caret: end })
+    }
+    s.mode = .Normal
+    s.focus_tree = false
+    s.reveal()
+}
+
+fn Workbench.option(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let i = s.active
+    if s.mode == .Theme {
+        let themes = s.theme_choices()
+        if index < themes.len() {
+            if s.use_theme(themes[index].title) { s.preferences_changed(.ToggleTheme) }
+            else { s.notice("Cannot open this color theme.") }
+        }
+    }
+    else if s.has_file() && !s.tabs[i].readonly {
+        match s.mode {
+            .Eol => s.tabs[i].model.eol = if index == 0 { .LF } else { .CRLF }
+            .Encoding => {
+                let enc: [editor.Encoding; 4] = [.Utf8, .Utf8Bom, .Utf16LE, .Utf16BE]
+                if index < 4 { s.tabs[i].model.encoding = enc[index] }
+            }
+            .Language => if index < LANGUAGES.len { s.tabs[i].lang = LANGUAGES[index].clone(); s.configure_document(i, true) }
+            .Indent => {
+                s.tabs[i].model.tab_size = std.num.max(1u64, std.num.min(index, 16u64))
+                s.tabs[i].model.spaces = true
+            }
+            _ => {}
+        }
+        if s.tabs[i].model.dirty() { s.tabs[i].preview = false }
+    }
+    s.cancel()
+    s.reveal()
+}
+
+fn Workbench.accept(mut s: Workbench, index: u64) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let mode = s.mode
+    if mode == .ExtensionFilter {
+        if index < s.addons.matches.len() { let n = s.addons.matches[index]; s.show_extension(n) }
+        return
+    }
+    if mode == .Keybindings { s.command(.EditKey(index)); return }
+    if mode == .Settings { s.toggle_setting(index); return }
+    if mode == .SearchFilter { s.search_fields(0); return }
+    if mode == .Branches || mode == .NewBranch { s.choose_branch(index); return }
+    if mode == .NewProfile { s.create_profile(); return }
+    if mode == .NameVersion { s.name_version(); return }
+    if mode == .WatchExpression { s.apply_watch(); return }
+    if mode == .Profiles && index < s.choices.len() && s.choices[index].action == .Profiles {
+        let name = s.choices[index].title.clone()
+        s.open_profile(name)
+        return
+    }
+    if mode == .RenameSymbol { s.rename_in_file(); return }
+    if is_name(mode) { s.commit_name(); return }
+    if mode == .WorkspaceSearch {
+        if index < s.work.results.len() {
+            let item = s.work.results[index].clone()
+            s.jump(item)
+        }
+        return
+    }
+    if mode == .GoLine { s.navigate_preview(); return }
+    if mode == .References && index < s.choices.len() { s.selected = index; s.follow_location(false); return }
+    if index >= s.choices.len() { return }
+    let entry = s.choices[index].clone()
+    if language_picker(mode) { s.choose_language(entry); return }
+    if mode == .Breadcrumbs {
+        if entry.action == .Folder { let prior = s.pending.clone(); s.crumb_menu(entry.path, prior) }
+        else { s.cancel(); s.path_choice(entry.path) }
+        return
+    }
+    if entry.action is .Option(n) { s.option(n); return }
+    let term = s.prompt.buffer.text()
+    s.cancel()
+    if mode == .Symbols || mode == .AllSymbols || mode == .References { s.jump(entry); return }
+    if mode == .QuickOpen {
+        if entry.action is .Tab(i) { s.remember(); s.activate(i) }
+        else { s.path_choice(entry.path) }
+        let (_, symbol_name, symbol) = file_symbol(term)
+        if symbol && s.has_file() {
+            s.sync_symbols()
+            s.pick(.Symbols, symbol_name)
+            if !symbol_name.is_empty() && !s.choices.is_empty() { s.accept(0) }
+            return
+        }
+        let (original, at) = goto_target(term)
+        if original != term && s.has_file() { s.tabs[s.active].vector_source(); s.tabs[s.active].model.goto(at); s.reveal() }
+        return
+    }
+    if entry.action != .None { s.command(entry.action) }
+}
+
+fn Workbench.switch_to(mut s: Workbench, side: Sidebar, toggle: bool) {
+    let hide = toggle && s.side == side && s.side_visible
+    s.cancel()
+    s.side = side
+    s.side_visible = !hide
+    s.focus_tree = !hide && side == .Explorer
+    if !hide && side == .Extensions { let term = s.addons.filter.clone(); s.pick(.ExtensionFilter, term) }
+    if !hide && side == .Source { s.repo.pending = .Status; if s.repo.view.changes && !s.repo.view.collapsed { s.mode = .CommitInput } }
+    if !hide && side == .Search {
+        let text = s.work.needle.clone()
+        s.pick(.WorkspaceSearch, text)
+    }
+}
+
+fn Workbench.reopen(mut s: Workbench) needs { std.sys.Fs } {
+    while !s.closed.is_empty() {
+        let path = s.closed.pop() ?? return
+        if s.open_file(path) { return }
+    }
+}
+
+fn Workbench.confirm(mut s: Workbench, action: Action) needs { std.sys.Fs, ui.desktop.Host, FileMoves } {
+    let i = s.active
+    if s.mode == .WorkspaceTrust {
+        if action is .ChooseTrust(ok) { s.choose_trust(ok) }
+        else if action == .Cancel || action == .Dismiss { s.cancel() }
+        return
+    }
+    if s.in_refactor() && s.refactor_action(action) { return }
+    match action {
+        .Cancel | .Dismiss => s.cancel()
+        .UndoAll | .UndoOne => s.confirm_undo(action == .UndoAll)
+        .MergeSave(stage) => s.complete_merge(stage)
+        .ConfirmHistory => s.confirm_history()
+        .ConfirmVsix => s.commit_vsix()
+        .MoveFiles => s.move_drop()
+        .MoveTrash => if s.mode == .ConfirmTrash { s.recycle = true }
+        .CompareDisk => s.compare_disk()
+        .ApplyReview => if s.mode == .Review { s.apply_review() }
+        .ReviewDetails => s.review_compact = false
+        .ToggleReview(index) => if s.mode == .Review && index < s.review.len() {
+            s.review_compact = false
+            s.review_cursor = index
+            if !s.review_atomic { s.review[index].include = !s.review[index].include }
+        }
+        .Checkout => if s.mode == .ConfirmBranch { s.repo.pending = .Checkout }
+        .CommitStaged => if s.mode == .ConfirmCommit { s.repo.pending = .Commit }
+        .DebugLaunch => s.confirm_debug()
+        .StartProgram => s.start_program()
+        .Discard => if s.mode == .Unsaved { s.finish_close() }
+        .Save => if s.mode == .Unsaved {
+            s.after_save_close = true
+            if s.save(i, false) { s.finish_close() }
+            else if s.mode != .Conflict && s.mode != .ConfirmMerge && s.mode != .Normal { s.cancel() }
+        }
+        .Overwrite => if s.mode == .Conflict {
+            let path = s.conflict_dest.clone()
+            if s.save_to(i, path, true) {
+                if s.after_save_close { s.finish_close() } else { s.cancel() }
+            }
+        }
+        .Reload => if s.mode == .ConfirmReload || s.mode == .Conflict { s.reload(true) }
+        _ => {}
+    }
+}
+
+fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if is_dialog(s.mode) {
+        s.confirm(a)
+        return
+    }
+    let i = s.active
+    if s.focus_tree && s.side == .Explorer && s.side_visible {
+        if a == .SelectAll { s.tree.choose_all(); return }
+        if (a == .CopyPath || a == .CopyRelative) && s.tree.has_many() { s.tree_paths(a == .CopyRelative); return }
+    }
+    if s.mode == .Normal && !s.focus_tree && s.diff_command(a) { return }
+    if s.in_merge() {
+        if a == .Split || a == .FirstGroup || a == .SecondGroup { s.notice("The merge editor already uses two input panes."); return }
+        if a == .NextChange || a == .PreviousChange { s.next_conflict(a == .NextChange, false); return }
+    }
+    if notification_command(a) { s.notification_action(a); return }
+    if a == .CopyImage { s.copy_image(); return }
+    if s.has_file() && s.tabs[i].picture.is_some() && !s.focus_tree {
+        if a == .Copy { s.copy_image(); return }
+        if a == .Find || a == .Replace || a == .GoLine || a == .GoOffset || a == .SelectAll || a == .Symbols { return }
+    }
+    if s.has_file() && s.tabs[i].markdown.is_some() && (a == .Find || a == .Replace || a == .GoLine || a == .GoOffset || a == .SelectAll || a == .Symbols || a == .Split) {
+        if s.show_markdown_source(i, .None) { s.command(a) }
+        return
+    }
+    if s.in_diff() && (a == .Find || a == .Replace || a == .GoLine || a == .GoOffset || a == .SelectAll || a == .Split || a == .Symbols) {
+        s.change_diff(.ToggleDiff)
+    }
+    match a {
+        .MergeEditor => s.open_merge()
+        .MergeChoose(n, choice) => s.choose_merge(n, choice)
+        .MergeAll(choice) => s.choose_merge(0, choice, true)
+        .MergeJump(n) => s.focus_merge(n)
+        .MergeNavigate(forward) => s.next_conflict(forward, false)
+        .MergePending => s.next_conflict(true, true)
+        .MergeBase => if s.in_merge() {
+            if s.tabs[i].merge is .Some(m) { let show = !m.show_base; s.set_base(show) }
+        }
+        .MergeComplete => s.ask_merge()
+        .ConflictAction(task) => s.conflict_action(task, .None)
+        .OpenCodeLens(n, other) => s.click_code_lens(n, other)
+        .ConflictLens(task, n, other) => {
+            if other { s.other_group() }
+            s.conflict_action(task, .Some(n))
+        }
+        .InspectScopes => s.inspect_scopes()
+        .CopyScope(n) => s.copy_scope(n)
+        .PickColor => s.open_color(.None)
+        .SvgPreview | .SvgSource => s.show_vector(a == .SvgPreview)
+        .ImageZoom => if s.has_file() && s.tabs[i].picture.is_some() { s.pick(.ImageZoom) }
+        .ImageScale(_) | .ImageIn | .ImageOut => s.picture_move(false, a, 0.0, 0.0)
+        .Markdown | .MarkdownSide => s.open_markdown(a == .MarkdownSide)
+        .MarkdownSource => { let _ = s.show_markdown_source(i, .None) }
+        .MdLink(index, link) => s.markdown_link(index, link)
+        .Hunk(index) => s.show_hunk(index, true)
+        .PeekNext | .PeekPrevious | .GoNextChange | .GoPreviousChange => {
+            s.next_hunk(a == .PeekNext || a == .GoNextChange, a == .PeekNext || a == .PeekPrevious)
+        }
+        .SwitchModifier => s.editor_options.ctrl_cursors = !s.editor_options.ctrl_cursors
+        .ToggleColumn => s.editor_options.column_select = !s.editor_options.column_select
+        .QuickFix | .OrganizeImports => s.show_fixes(a)
+        .ChooseFix(n) => s.choose_fix(n)
+        .StageHunk => s.queue_stage()
+        .RevertHunk => s.revert_hunk()
+        .OpenIndexDiff => s.open_index_diff()
+        .CompareSaved => s.compare_saved()
+        .CompareFiles => {
+            let paths = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Compare Two Files"),
+                directory: s.directory(), can_choose_files: true, can_choose_directories: false, allows_multiple: true
+            }) ?? { s.notice("The system file picker is unavailable."); return }
+            if paths is .Some(items) {
+                if items.len() == 2 { let _ = s.compare_files(items[0], items[1]) }
+                else { s.notice("Select exactly two text files to compare.") }
+            }
+        }
+        .NextHighlight | .PreviousHighlight => s.move_highlight(a)
+        .ToggleDiff | .NextChange | .PreviousChange => s.change_diff(a)
+        .OpenChange(n) => s.jump_comparison(n)
+        .None | .Separator => {}
+        .Dismiss | .Cancel => s.cancel()
+        .New => s.new_file()
+        .NewWindow => s.new_window = true
+        .ManageAccounts => s.pick(.Menu(20))
+        .Profiles => s.choose_profile()
+        .CreateProfile => { s.profiles.template = .None; s.pick(.NewProfile) }
+        .ExportProfile => s.export_profile()
+        .ImportProfile => s.import_profile()
+        .RevealProfile => if s.ensure_home() { ui.desktop.reveal_file(s.home) ?? s.notice("Cannot reveal the profile folder.") }
+        .LanguageConfig | .AdapterConfig => s.tool_settings(a == .LanguageConfig)
+        .Open | .Folder => s.browse(a == .Folder)
+        .OpenWorkspace | .AddFolder => s.choose_workspace(a == .AddFolder)
+        .SaveWorkspace => s.workspace_save_as()
+        .RemoveProject(index) => s.remove_folder(index)
+        .RemoveFolder => {
+            if s.tree.projects.len() <= 1 { s.notice("This workspace has only one folder."); return }
+            if s.focus_tree && s.tree.is_root(s.tree.selected) {
+                for j in 0..s.tree.projects.len() {
+                    if same_path(s.tree.selected, s.tree.projects[j].path) { s.remove_folder(j); return }
+                }
+            }
+            s.pick(.RemoveFolder)
+        }
+        .NewFile => s.name_prompt(.NewFile)
+        .NewFolder => s.name_prompt(.NewFolder)
+        .Trash => s.ask_recycle()
+        .Rename => s.name_prompt(.Rename)
+        .Refresh => { s.tree.refresh(); s.refresh_index() }
+        .Collapse => { s.tree.expanded = Set.new(); s.tree.refresh() }
+        .ToggleRoot => { s.tree.collapsed = !s.tree.collapsed; s.tree.refresh() }
+        .Save | .SaveAs | .SaveWithoutFormatting => {
+            if a != .Save || !s.queue_format(i) { let _ = s.save(i, a == .SaveAs, a != .SaveWithoutFormatting) }
+        }
+        .SaveAll => {
+            for j in 0..s.tabs.len() {
+                if s.tabs[j].model.dirty() && !s.queue_format(j) && !s.save(j, false) { break }
+            }
+        }
+        .Revert => s.reload(false)
+        .Close => {
+            if s.has_file() { s.close_editor(i) }
+            else { s.welcome = false }
+        }
+        .CloseTab(index) => s.close_editor(index)
+        .CloseSaved => s.close_saved()
+        .Quit | .CloseAll | .CloseOthers | .CloseRight => {
+            s.cancel()
+            s.closing = a == .Quit
+            s.closing_all = !s.closing
+            s.keep_other = a == .CloseOthers || a == .CloseRight
+            s.only_right = a == .CloseRight
+            s.keep_index = i
+            s.close_remaining()
+        }
+        .Tab(index) => { if index != i { s.remember() }; s.activate(index) }
+        .Keep | .Pin => if s.has_file() {
+            s.tabs[i].preview = false
+            if a == .Pin { s.pin(i) }
+        }
+        .Unpin(index) => if index < s.tabs.len() && s.tabs[index].pinned { s.pin(index) }
+        .TabLeft | .TabRight => if s.has_file() {
+            let group = s.group_members(s.right)
+            let at = for j in 0..group.len() { if group[j] == i { break j } } else { return }
+            let next = group[if a == .TabLeft { at.saturating_sub(1) } else { std.num.min(at + 1, group.len() - 1) }]
+            if s.tabs[i].pinned == s.tabs[next].pinned { s.move_tab(i, next) }
+        }
+        .Reopen => s.reopen()
+        .RecentEditor | .ReverseRecent => s.switch_recent(a == .RecentEditor)
+        .NextTab | .PrevTab => if s.has_file() {
+            let group = s.group_members(s.right)
+            if group.len() <= 1 { return }
+            let at = for j in 0..group.len() { if group[j] == i { break j } } else { return }
+            let n = group.len()
+            let next = if a == .NextTab { (at + 1) % n } else { (at + n - 1) % n }
+            s.remember()
+            s.activate(group[next])
+        }
+        .Back | .Forward => s.history(a == .Forward)
+        .Recent(index) => if index < s.recent.len() {
+            let path = s.recent[index].clone()
+            s.path_choice(path)
+        } else { s.pick(.QuickOpen) }
+        .AsText | .AsImage | .AsMarkdown | .OpenSide | .OpenTimeline | .TerminalHere | .SelectCompare | .CompareSelected | .ComparePair | .SearchName |
+        .RevealExplorer | .CopyWindow | .CopyCrumbs | .ReopenWith => s.context_action(a)
+        .RevealFile => {
+            let path = s.selected_path()
+            if !path.is_empty() { ui.desktop.reveal_file(path) ?? s.notice("Cannot reveal this file.") }
+        }
+        .Copy | .Paste | .Cut => if s.focus_tree && s.side == .Explorer && s.side_visible { s.explorer_action(a) } else { s.edit_action(a) }
+        .CopyRelative => s.copy_relative()
+        .FocusRoot => { s.focus_tree = true; s.tree.select_one("") }
+        .CopyPath => {
+            let path = s.selected_path()
+            let _ = s.clip_write(path, false)
+        }
+        .Menu(index) => if s.mode == .Menu(index) { s.cancel() } else { s.pick(.Menu(index)) }
+        .Commands => s.pick(.Commands)
+        .QuickOpen => s.pick(.QuickOpen)
+        .OpenRecent => s.pick(.OpenRecent)
+        .OpenLocation(index) => s.open_location(index)
+        .ForgetLocation(index) => s.forget_location(index)
+        .Walkthrough(index) => s.walkthrough = index
+        .ToggleWelcome => { s.prefs.show_welcome = !s.prefs.show_welcome; s.profile_dirty = true }
+        .SymbolTrail(row, other) => s.symbol_crumb(row, other)
+        .Crumb(n) => s.breadcrumb(n)
+        .OtherCrumb(n) => { s.other_group(); s.breadcrumb(n) }
+        .GoLine => s.pick(.GoLine)
+        .GoOffset => s.pick(.GoLine, ":")
+        .ZeroOffset => if s.mode == .GoLine {
+            s.prefs.zero_offset = !s.prefs.zero_offset
+            s.profile_dirty = true
+            s.filter_choices(true)
+        }
+        .ManageTrust => s.manage_trust()
+        .LanguageStart => if s.restricted() { s.manage_trust() } else { s.ls.start = true }
+        .LanguageStop => s.ls.stop = true
+        .LanguageStatus => {
+            s.anchor_x = s.width - 136.0
+            s.anchor_y = s.height - 26.0
+            s.pick(.Menu(34))
+        }
+        .LanguageAutomatic(enable) => s.language_permission(enable)
+        .Signature => if !s.request_language(a) { s.notice("No signature help provider for this language.") }
+        .AllSymbols => s.pick(.AllSymbols)
+        .Symbols | .GoType | .GoImplementation | .GoDeclaration | .GoDefinition | .PeekDefinition | .ShowHover | .References | .PeekReferences => {
+            if !s.request_language(a) { s.local_read(a) }
+        }
+        .InlineTrigger | .InlineAccept | .InlineNext | .InlinePrev | .InlineLine | .InlineWord | .InlineHide => s.inline_action(a)
+        .Suggest => { s.suggest(true); let _ = s.request_language(a) }
+        .AssistDetails(show) => s.assist.details = show
+        .Format => if s.has_file() && !s.tabs[i].readonly && (s.active_options().editor.formatter == 1 || !s.request_language(a)) {
+            if s.active_options().editor.formatter != 2 && ext(s.tabs[i].language_file()) == "json" {
+                match s.tabs[i].model.format_json() {
+                    .None => s.notice("Cannot format invalid or oversized JSON.")
+                    .Some(changed) => if changed { s.changed() }
+                }
+            } else { s.notice("No formatter is available for this language.") }
+        }
+        .RenameSymbol => s.begin_rename()
+        .Find | .Replace => if s.has_file() {
+            let text = if is_find(s.mode) { s.last_find.clone() } else { s.selected_text() }
+            if text.trim().is_empty() || text.contains("\n") { text = s.last_find.clone() }
+            s.pick(if a == .Find { .Find } else { .Replace }, text)
+        }
+        .SearchReplace => {
+            s.work.replace = !s.work.replace
+            if s.mode != .WorkspaceSearch { let term = s.work.needle.clone(); s.pick(.WorkspaceSearch, term) }
+            s.input = if s.work.replace { 1u64 } else { 0u64 }
+        }
+        .PreviewReplace | .ReplaceResult(_) | .ReplaceGroup(_) => s.preview_replace(a)
+        .DismissResult(index) => s.remove_result(index, false)
+        .DismissGroup(index) => s.remove_result(index, true)
+        .ToggleReview(_) | .ReviewRow(_) | .ReviewCheck(_) | .ReviewFold(_) => {}
+        .SearchFiles | .SidebarSearch | .ReplaceFiles => {
+            if a == .ReplaceFiles { s.work.replace = true }
+            let text = if s.has_file() && !s.tabs[i].model.primary().empty() { s.selected_text() } else { s.work.needle.clone() }
+            s.pick(.WorkspaceSearch, text)
+        }
+        .SearchRefresh => {
+            if s.work.changed_only { s.work.changes = s.changed_paths() }
+            s.refresh_index()
+        }
+        .SearchEditor => s.search_document()
+        .FileReferences => { let file = s.selected_path(); s.find_file_refs(file) }
+        .RefreshReferences => { let file = s.refs.target.clone(); s.find_file_refs(file) }
+        .ClearReferences => { let target = s.refs.target.clone(); s.refs = ReferenceList { target: move target } }
+        .CollapseReferences => { s.refs.list.collapse(); s.refs.focus = false }
+        .ReferenceRow(index) => s.reference_row(index, false)
+        .DocumentSearch(field) => s.focus_document(field)
+        .DocumentOption(index) => s.document_option(index)
+        .DocumentContext => s.document_option(3)
+        .DocumentRefresh => s.run_document(false)
+        .SearchDetails => {
+            s.work.details = !s.work.details
+            if s.work.details { s.search_fields(2) } else { s.search_fields(0) }
+        }
+        .OpenEditorsOnly => { s.work.open_only = !s.work.open_only; s.work.changed_only = false; s.begin_search() }
+        .ChangedFilesOnly => {
+            s.work.changed_only = !s.work.changed_only
+            s.work.open_only = false
+            if s.work.changed_only { s.work.changes = s.changed_paths() }
+            s.begin_search()
+        }
+        .UseExcludes => { s.work.use_ignore = !s.work.use_ignore; s.refresh_index() }
+        .SearchCancel => s.work.canceled = true
+        .Clear => { s.filter = ""; s.work.exclude = ""; s.work.replacement = ""; s.pick(.WorkspaceSearch) }
+        .SearchNext | .SearchPrevious => s.next_result(a == .SearchNext)
+        .CollapseSearch => s.work.collapse()
+        .SearchAsTree => {
+            s.work.as_tree = !s.work.as_tree
+            s.work.hidden = Set.new()
+            s.work.top = 0
+            s.work.highlight = false
+            s.work.rebuild_rows()
+        }
+        .SearchFolder(index) => if index < s.work.rows.len() && s.work.rows[index].kind == .Folder {
+            s.focus_result(index)
+            s.work.toggle_row(index)
+        }
+        .SearchGroup(index) => if index < s.work.results.len() {
+            for k in 0..s.work.rows.len() {
+                if s.work.rows[k].kind == .File && s.work.rows[k].index == index {
+                    s.focus_result(k)
+                    s.work.toggle_row(k)
+                    break
+                }
+            }
+        }
+        .Branches => s.branches(.Switch)
+        .BranchFrom => s.branches(.From)
+        .DetachBranch => s.branches(.Detached)
+        .NewBranch => { s.branches(.Switch); if s.mode == .Branches { s.new_branch(.None) } }
+        .GraphBranch => s.branches(.Graph)
+        .RefreshSource => s.repo.pending = .Status
+        .Diff(index) => if index < s.repo.changes.len() {
+            s.repo.view.active = s.repo.changes[index].rel.clone()
+            s.repo.view.active_staged = s.repo.changes[index].staged
+            s.repo.pending = .Diff(index)
+        }
+        .GraphCopy(index) => if index < s.repo.view.graph.items.len() {
+            let hash = s.repo.view.graph.items[index].oid.to_hex()
+            let _ = s.clip_write(hash, false)
+        }
+        .MergeGroup | .SourceChanges | .SourceGraph | .SourceRepos | .SourceFold | .GraphFold | .SourceGroup(_) |
+        .GraphHome | .GraphCommit(_) | .GraphFile(_) => s.source_action(a)
+        .CommitMessage => { s.side_visible = true; s.side = .Source; s.mode = .CommitInput; s.input = 0; s.focus_tree = false }
+        .PrepareCommit => { s.side_visible = true; s.side = .Source; s.repo.pending = .Prepare }
+        .StageGroup(staged) => if s.repo.ready { s.repo.pending = .StageGroup(staged) }
+        .Stage(index) => s.repo.pending = .Stage(index)
+        .Commit(index) => s.repo.pending = .Show(index)
+        .TimelineRefresh => s.repo.pending = .History
+        .TimelinePin => {
+            s.versions.pinned = if s.versions.pinned.is_empty() { s.versions.path.clone() } else { "" }
+            s.repo.pending = .History
+        }
+        .TimelineSaved => { s.versions.show_saved = !s.versions.show_saved; s.merge_timeline() }
+        .TimelineGit => { s.versions.show_git = !s.versions.show_git; s.merge_timeline() }
+        .LocalEntry(index) => if s.entry_context(index) { s.history_action(.Compare) }
+        .HistoryAction(op) => s.history_action(op)
+        .HistoryFile(index) => s.history_file(index)
+        .HistoryPick(id) => s.history_pick(id)
+        .ChangeFile(index) => if index < s.repo.changes.len() {
+            let path = join(s.repo.root, s.repo.changes[index].rel)
+            s.path_choice(path)
+        }
+        .LanguageItem(index) => if index < LANGUAGES.len {
+            if !s.has_file() || s.tabs[s.active].readonly { s.new_file() }
+            s.tabs[s.active].lang = LANGUAGES[index].clone()
+            s.configure_document(s.active, true)
+        }
+        .Next | .Previous => s.find_step(a == .Next)
+        .ReplaceOne | .ReplaceAll => s.replace_matches(a == .ReplaceAll)
+        .InSelection => if is_find(s.mode) && s.has_file() {
+            if s.find_scope.is_some() { s.find_scope = .None }
+            else if s.find_initial.is_some() { s.find_scope = s.find_initial }
+            else { s.notice("Select a range in the editor before using Find in Selection."); return }
+            s.update_find(true)
+        }
+        .MatchCase | .WholeWord | .Regexp | .PreserveCase => {
+            let sidebar = s.mode == .WorkspaceSearch || (!is_find(s.mode) && s.side == .Search && s.side_visible)
+            let opts = if sidebar { s.work.opts } else { s.options }
+            if a == .MatchCase { opts.sensitive = !opts.sensitive }
+            if a == .WholeWord { opts.word = !opts.word }
+            if a == .Regexp { opts.regexp = !opts.regexp }
+            if a == .PreserveCase { opts.preserve = !opts.preserve }
+            if sidebar { s.work.opts = opts; s.begin_search() } else { s.options = opts; s.update_find(true) }
+        }
+        .OpenAside(index) => if index < s.choices.len() {
+            if s.mode == .QuickOpen {
+                if s.split.is_none() { s.split_editor() }
+                s.accept(index)
+            } else if s.mode == .AllSymbols || s.mode == .Symbols || s.mode == .Breadcrumbs {
+                if s.mode == .Breadcrumbs && s.choices[index].action == .Folder { s.accept(index); return }
+                let location = s.choices[index].clone()
+                let file = s.mode == .Breadcrumbs
+                s.cancel()
+                if s.split.is_none() || location.path.is_empty() { s.split_editor() } else { s.other_group() }
+                if file { s.path_choice(location.path) } else { s.jump(location) }
+            }
+        }
+        .ForgetRecent(index) => if s.mode == .QuickOpen && index < s.choices.len() {
+            let item = s.choices[index].clone()
+            if item.action is .Tab(i) { s.cancel(); s.close_editor(i) }
+            else {
+                for j in 0..s.recent.len() {
+                    if same_path(s.recent[j], item.path) { let _ = s.recent.try_remove(j); s.profile_dirty = true; break }
+                }
+                s.filter_choices(false)
+            }
+        }
+        .Command(index) => s.accept(index)
+        .Result(index) => if index < s.work.results.len() {
+            s.locate_result(index)
+            let pick = s.work.results[index].clone()
+            s.jump(pick)
+        }
+        .CollapseOutline => s.collapse_outline()
+        .SortOutline(n) => {
+            s.prefs.outline_order = n
+            s.profile_dirty = true
+            s.symbol_top = 0
+            s.follow_outline()
+        }
+        .FollowOutline => {
+            s.prefs.outline_follow = !s.prefs.outline_follow
+            s.profile_dirty = true
+            s.follow_outline()
+        }
+        .OutlineNumbers => { s.prefs.outline_numbers = !s.prefs.outline_numbers; s.profile_dirty = true }
+        .CollapseSymbol(index) => if index < s.symbols.len() {
+            let line = s.symbols[index].pos.line
+            if !s.hidden_symbols.remove(line) { let _ = s.hidden_symbols.insert(line) }
+            let n = s.outline_rows().len()
+            s.symbol_top = std.num.min(s.symbol_top, n.saturating_sub(1))
+        }
+        .Section(index) => if index < s.symbols.len() {
+            let pick = s.symbols[index].clone()
+            s.jump(pick)
+        }
+        .Input(n) => { s.input = n }
+        .MaxSettings => { s.max_settings = !s.max_settings; let n = s.selected; s.select_choice(n) }
+        .SettingsFilter => {
+            let value = s.prompt.buffer.text()
+            let next = if value.starts_with("@modified") { value[9..].trim().clone() } else { "@modified $value" }
+            s.pick(.Settings, next)
+        }
+        .DismissValues => s.options_row = .None
+        .SettingValue(index) => s.select_value(index)
+        .Settings => s.open_preference(.Settings)
+        .DockPreferences => s.dock_preferences()
+        .FocusPreferences => s.focus_preferences(false)
+        .SettingsGroup(index) => s.show_settings_group(index)
+        .Keybindings => s.open_preference(.Keybindings)
+        .KeybindingsFor(index) => if index < s.choices.len() {
+            let id = command_id(s.choices[index].action)
+            s.keymap.modified_only = false
+            s.pick(.Keybindings, id)
+        }
+        .KeybindingsFile => {
+            if s.home.is_empty() { s.notice("Enable a user profile to edit keybindings.json."); return }
+            if !(std.sys.Fs.exists(s.home) ?? false) { std.sys.Fs.create_dir_mode(s.home, 448) ?? { s.notice("Cannot create the profile folder."); return } }
+            let path = join(s.home, "keybindings.json")
+            s.cancel()
+            if s.open_file(path, false, true) && !s.tabs[s.active].existed && s.tabs[s.active].model.buffer.len() == 0 {
+                s.tabs[s.active].lang = "jsonc"
+                s.on_text("[\n    \n]\n")
+                s.tabs[s.active].model.goto(editor.Position { line: 2, column: 5 })
+            }
+        }
+        .CaptureKeys => {
+            s.keymap.capturing = !s.keymap.capturing
+            s.keymap.pending = ""
+            if s.keymap.capturing { s.prompt.select_all() }
+        }
+        .SortKeys => { s.keymap.precedence = !s.keymap.precedence; s.filter_choices(true) }
+        .FilterKeys => { s.keymap.modified_only = !s.keymap.modified_only; s.filter_choices(true) }
+        .ClearShortcutHistory | .ClearSearchHistory => s.clear_queries(a == .ClearShortcutHistory)
+        .ClearKeys => { s.keymap.modified_only = false; s.keymap.pending = ""; s.pick(.Keybindings) }
+        .EditKey(index) => if s.mode == .Keybindings && index < s.choices.len() {
+            s.select_choice(index)
+            s.binding_action(.Change)
+        }
+        .ResetKey(index) | .RemoveKey(index) => if s.mode == .Keybindings && index < s.choices.len() {
+            let row = s.choices[index].clone()
+            s.remove_key(row, a == .ResetKey(index))
+        }
+        .LoadExtension => s.load_extension()
+        .InstallVsix => s.choose_vsix()
+        .UninstallVsix(index) => s.remove_vsix(index)
+        .ReloadExtensions => { s.discover(); s.notice("Reloaded language, theme and snippet contributions.") }
+        .Extension(index) => s.show_extension(index)
+        .ExtensionSearch(index) => s.extension_filter(index)
+        .ExtensionToggle(index) => s.extension_toggle(index)
+        .ExtensionTab(index) => s.extension_tab(index)
+        .ExtensionTheme(index) => s.extension_theme(index)
+        .ExtensionApply(index) => s.extension_apply(index)
+        .ExtensionSnippet(index) => if index < s.addons.snippets.len() {
+            let body = s.addons.snippets[index].body.clone()
+            if s.clip_write(body, false) { s.notice("Copied the snippet body.") }
+        }
+        .ExtensionGroup(index) => if index < 3 {
+            s.addons.collapsed[index] = !s.addons.collapsed[index]
+            let term = s.addons.filter.clone()
+            s.addons.search(term)
+            s.language_top = 0
+            if s.mode == .ExtensionFilter { s.select_choice(0) }
+        }
+        .ExtensionGear(index) => if index < s.addons.items.len() { s.addons.gear = index; s.pick(.Menu(29)) }
+        .ExtensionId(index) => if index < s.addons.items.len() {
+            let id = s.addons.items[index].id.clone()
+            let _ = s.clip_write(id, false)
+        }
+        .ExtensionReveal(index) => if index < s.addons.items.len() {
+            ui.desktop.reveal_file(s.addons.items[index].root) ?? s.notice("Cannot reveal this extension.")
+        }
+        .Snippets => if s.has_file() && !s.tabs[i].readonly { s.pick(.Snippets) }
+        .ToggleSnippet(n) => s.toggle_snippet(n)
+        .InsertSnippet(n) => if s.has_file() && n < s.addons.snippets.len() {
+            let body = s.addons.snippets[n].body.clone()
+            let range = s.tabs[i].model.primary()
+            let version = s.tabs[i].model.version
+            s.insert_template(range, body)
+            if version != s.tabs[i].model.version { s.used_snippet(n) }
+        }
+        .ChooseTheme => s.pick(.Theme)
+        .ToggleEncoding => if s.has_file() { s.pick(.Encoding) }
+        .ToggleLanguage => if s.has_file() { s.pick(.Language) }
+        .SettingsLanguage => s.pick(.SettingsLanguage)
+        .SettingsScope(workspace) => {
+            s.settings_workspace = workspace && !s.tree.root.is_empty()
+            s.filter_choices(true)
+        }
+        .ToggleEol => if s.has_file() { s.pick(.Eol) }
+        .ToggleIndent => if s.has_file() { s.pick(.Indent) }
+        .ToggleSpaces => if s.has_file() { s.tabs[i].model.spaces = false }
+        .ToggleTheme => { let name = if s.light { "Dark 2026" } else { "Light 2026" }; let _ = s.use_theme(name); if s.mode == .Theme { s.cancel() } }
+        .ToggleAutoSave => { s.prefs.auto_save = !s.prefs.auto_save; s.save_ticks = if s.prefs.auto_save { 3u64 } else { 0u64 } }
+        .ToggleHistory => s.prefs.local_history = !s.prefs.local_history
+        .ToggleBackup => { s.prefs.backup = !s.prefs.backup; s.recovery.urgent = true }
+        .ToggleTrim => s.prefs.trim = !s.prefs.trim
+        .UserConfig => s.open_user_settings()
+        .DefaultConfig => s.open_default_settings()
+        .WorkspaceConfig => s.open_workspace_settings()
+        .ToggleMinimap => { s.minimap = !s.minimap; s.reveal() }
+        .ToggleNumbers => { s.numbers = !s.numbers; s.reveal() }
+        .ToggleWrap => {
+            if s.mode != .Settings && s.has_file() && s.tabs[i].options.is_some() {
+                let wrap = !s.wrapped(s.tabs[i])
+                s.tabs[i].wrap_override = .Some(wrap)
+            } else if s.mode != .Settings && s.has_file() && s.tabs[i].is_markdown() { s.markdown_wrap = !s.markdown_wrap }
+            else { s.wrap = !s.wrap }
+            s.reveal()
+        }
+        .ToggleWhitespace => s.whitespace = !s.whitespace
+        .ToggleAutoClose => s.auto_close = !s.auto_close
+        .FontUp | .FontDown | .ResetZoom => {
+            if a == .ResetZoom { s.font = 14.0 }
+            else { s.font = std.f32.clamp(s.font + if a == .FontUp { 1.0f32 } else { -1.0f32 }, 8.0, 40.0) }
+            s.reveal()
+        }
+        .Activity(side) => s.switch_to(side, true)
+        .FocusExplorer => s.switch_to(.Explorer, false)
+        .FocusEditor => { s.focus_tree = false; s.console.focus = false; s.cancel() }
+        .ToggleSide => { s.side_visible = !s.side_visible; s.focus_tree = false; s.reveal() }
+        .ToggleAuxiliary => {
+            if s.aux.visible { s.aux.visible = false; s.aux.maximized = false; s.reveal() }
+            else { let view = s.aux.view; s.show_auxiliary(view) }
+        }
+        .MaxAuxiliary => { s.aux.maximized = !s.aux.maximized; s.reveal() }
+        .Auxiliary(view) => s.show_auxiliary(view)
+        .AuxOpen(index) => if index < s.tabs.len() { s.activate(index); s.reveal() }
+        .ToggleOutline => { s.outline = !s.outline; if s.outline { s.sync_symbols(); s.follow_outline() } }
+        .ToggleTimeline => { s.timeline = !s.timeline; if s.timeline { s.repo.pending = .History } }
+        .Zen => { s.zen = !s.zen; s.reveal() }
+        .Fullscreen => s.fullscreen = true
+        .TogglePanel => { let kind = s.panel; s.panel_open(kind, true) }
+        .Panel(kind) => s.panel_open(kind, false)
+        .ShowProblems => { s.panel_open(.Problems, false); s.mode = .ProblemList }
+        .ProblemTable | .ProblemErrors | .ProblemWarnings | .ProblemInfo | .CurrentProblems | .CollapseProblems | .ProblemFilters |
+            .ProblemGroup(_) | .FocusProblemFilter => s.problem_action(a)
+        .NextProblem | .PreviousProblem | .NextInEditor | .PreviousInEditor => s.navigate_problems(a)
+        .ViewProblem(n) => s.view_problem(n, false)
+        .FixProblem(n) => if s.has_file() && n < s.tabs[s.active].issues.len() {
+            let pos = s.tabs[s.active].issues[n].pos
+            s.cancel()
+            s.tabs[s.active].model.goto(pos)
+            s.reveal()
+            s.command(.QuickFix)
+        }
+        .RelatedProblem(tab, problem, link) => s.follow_related(tab, problem, link)
+        .ToggleRelated(tab, problem) => s.toggle_related(tab, problem)
+        .Problem(index) => s.show_problem(index)
+        .Terminal => s.panel_open(.Terminal, true)
+        .NewTerminal => s.command_terminal()
+        .RunFile => {
+            if s.active_program() is .Some(job) {
+                s.jobs = [move job]
+                s.confirm_run(0)
+            } else if s.has_file() && (!s.tabs[i].existed || s.tabs[i].model.dirty()) {
+                s.notice("Save your changes before running the file.")
+            } else { s.notice("No runner for this file. Try Terminal: Run Task.") }
+        }
+        .DebugSection(n) => {
+            if n == 0 { s.debug.hide_run = !s.debug.hide_run }
+            if n == 1 { s.debug.hide_frames = !s.debug.hide_frames }
+            if n == 2 { s.debug.hide_breaks = !s.debug.hide_breaks }
+            if n == 3 { s.debug.hide_watch = !s.debug.hide_watch }
+            if n == 4 { s.debug.show_scripts = !s.debug.show_scripts }
+            if n == 5 { s.debug.hide_thread = !s.debug.hide_thread }
+        }
+        .DebugRestart | .DebugFind | .DebugFilter | .DebugFindNext | .DebugFindPrevious | .WatchAdd |
+            .WatchClear | .WatchEdit(_) | .WatchRemove(_) | .WatchRefresh | .DebugScript(_) |
+            .ToggleBreak(_) | .DebugException(_) | .OpenLaunch => s.debug_action(a)
+        .DebugStart => s.start_debug()
+        .DebugSelect(index) => s.select_debug(index)
+        .DebugStop | .DebugPause | .StepIn | .StepOut | .StepOver => s.debug.control(a)
+        .DebugRepl => { s.panel_open(.DebugConsole, false); s.pick(.DebugInput) }
+        .Breakpoint(n) => s.breakpoint(n)
+        .JumpBreak(index) => if index < s.breaks.len() {
+            let target = s.breaks[index].clone()
+            s.jump(Choice { title: "", path: target.path.clone(), pos: editor.Position { line: target.line } })
+        }
+        .ClearBreaks => s.send_all_breaks(true)
+        .Frame(i) => s.debug_frame(i)
+        .Variable(i) => s.debug.expand(i)
+        .RunTask => { s.tasks(); s.pick(.Tasks) }
+        .RunProgram(index) => s.confirm_run(index)
+        .KillTerminal => if s.console.active() { s.console.kill = .Some(s.console.current) }
+        .RemoveSession(index) => if index < s.console.sessions.len() { s.console.kill = .Some(index) }
+        .Session(index) => if index < s.console.sessions.len() { s.console.use_session(index); s.panel_open(.Terminal, false) }
+        .TerminalProfiles => s.pick(.TerminalProfiles)
+        .SwitchTerminal => s.pick(.TerminalSessions)
+        .SplitTerminal => s.split_terminal()
+        .JoinTerminal => { s.console.pair = .None; s.console.focus = s.console.active() }
+        .NextTerminal | .PrevTerminal => s.cycle_terminal(a == .NextTerminal)
+        .ChooseProfile(index) => s.launch_profile(index)
+        .FindTerminal => s.find_terminal()
+        .NextTerminalMatch | .PrevTerminalMatch => s.terminal_match(a == .NextTerminalMatch)
+        .MaxPanel => {
+            if s.saved_panel_h > 0.0 { s.panel_h = s.saved_panel_h; s.saved_panel_h = 0.0 }
+            else { s.saved_panel_h = s.panel_h; s.panel_h = s.height - 270.0 }
+            s.reveal()
+        }
+        .ClearConsole => {
+            if s.panel == .Output { s.output.clear(); s.output_offset = 0 }
+            else if s.panel == .DebugConsole { s.debug.console.clear(); s.debug.console_top = 0; s.debug.log_view.refresh(s.debug.console) }
+            else if s.panel == .Terminal && s.console.active() { s.console.sessions[s.console.current].term.clear_scrollback() }
+        }
+        .Split => if !s.welcome { s.split_editor() }
+        .HideSplit => { s.join_groups(); s.reveal() }
+        .SwitchGroup => s.other_group()
+        .FirstGroup | .SecondGroup => s.focus_group(a == .SecondGroup)
+        .MoveGroup => { let right = !s.right; s.transfer_editor(right) }
+        .OtherTab(index) => { s.other_group(); s.activate(index) }
+        .OtherClose(index) => s.close_passive(index)
+        .OtherUnpin(index) => if index < s.tabs.len() && s.tabs[index].pinned { s.pin(index) }
+        .Sticky(line) => s.jump_sticky(line)
+        .OtherSticky(line) => { s.other_group(); s.jump_sticky(line) }
+        .Fold(line) => s.fold(line, false)
+        .FoldHere => s.fold_command(.Here)
+        .ExpandHere => s.fold_command(.Open)
+        .FoldCommand(task) => s.fold_command(task)
+        .ExpandAll => s.fold_command(.Expand)
+        .Welcome => { s.walkthrough = 0; s.document("Welcome", "", "welcome") }
+        .OpenDocs => ui.desktop.open_url("https://code.visualstudio.com/docs/editing/codebasics") ?? s.notice("Could not open documentation.")
+        .About => s.notice("Bloodedit $VERSION  ·  Native Blood workbench")
+        _ => s.edit_action(a)
+    }
+    s.preferences_changed(a)
+}

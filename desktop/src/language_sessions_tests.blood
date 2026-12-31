@@ -1,0 +1,127 @@
+namespace bloodedit
+
+test "workspace trust is exact, revocable and cannot come from project settings" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-trust")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "sample")
+        let nested = join(root, "nested")
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(nested)?
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        std.sys.Fs.write(join(root, ".vscode/settings.json"), std.bytes.of_str("{\"trustedFolders\":[${std.json.encode(root)}]}"))?
+        let s = Workbench { home: home.clone(), trust: WorkspaceTrust { enabled: true } }
+        s.folder(root)
+        assert s.load_trust() && s.restricted()
+        assert s.prompt_trust() && s.mode == .WorkspaceTrust && !s.trust.accept
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && s.restricted() && !s.prompt_trust()
+        s.command(.LanguageStart)
+        assert s.mode == .WorkspaceTrust && !s.ls.start
+        s.on_key(.Tab, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && !s.restricted()
+        assert s.language_allowed(root) && !s.language_allowed(nested)
+        let again = Workbench { home: home.clone(), trust: WorkspaceTrust { enabled: true } }
+        again.folder(root)
+        assert again.load_trust() && !again.restricted() && !again.prompt_trust()
+        again.folder(nested)
+        assert again.restricted() && again.prompt_trust()
+        again.on_key(.Escape, ui.Mods {})
+        assert again.restricted() && !again.prompt_trust()
+        s.command(.ManageTrust)
+        s.command(.ChooseTrust(false))
+        assert s.restricted() && !s.language_allowed(root)
+        let file = join(home, "workspace-trust.json")
+        std.sys.Fs.write(file, std.bytes.of_str("{\"trustedFolders\":[true]}"))?
+        assert s.load_trust(true) && s.restricted()
+        s.command(.ManageTrust)
+        s.command(.ChooseTrust(true))
+        assert s.restricted()
+        assert std.sys.Fs.read_regular_bounded_nofollow(file, 1024)?.to_str()? == "{\"trustedFolders\":[true]}"
+    }
+}
+
+test "automatic language services load absolute programs from a trusted profile" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-auto")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "project")
+        std.sys.Fs.create_dir(root)?
+        let profile = join(home, "language-servers.json")
+        let path = std.json.encode(join(home, "provider"))
+        std.sys.Fs.write(profile, std.bytes.of_str("{// local\n\"blood\":{\"command\":$path},\"python\":{\"command\":\"provider\"}}"))?
+        let s = Workbench { home: home.clone(), trust: WorkspaceTrust { enabled: true } }
+        s.folder(root)
+        assert s.load_services() && s.services.configured.contains("blood") && !s.services.configured.contains("python")
+        assert !s.language_allowed(root)
+        s.manage_trust()
+        s.choose_trust(true)
+        assert s.language_allowed(root)
+        s.language_permission(false)
+        assert !s.language_allowed(root) && s.services.configured.contains("blood")
+        s.language_permission(true)
+        assert s.language_allowed(root) && s.services.configured.contains("blood")
+        assert std.sys.Fs.read_regular_bounded_nofollow(profile, 4096)?.to_str()?.contains("// local")
+        s.render = true
+        assert !s.language_allowed(root)
+    }
+}
+
+test "automatic language services keep TypeScript and Python warm and revoke them together" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-mixed")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let cfg = std.sys.Fs.read_regular_bounded_nofollow(join(profile, "language-servers.json"), SEARCH_BYTES)?
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(cfg.to_str()?))?
+        let ts = join(root, "sample.ts")
+        let js = join(root, "script.js")
+        let py = join(root, "answer.py")
+        std.sys.Fs.write(ts, std.bytes.of_str("export const answer = 42;\n"))?
+        std.sys.Fs.write(js, std.bytes.of_str("export const n = 2;\n"))?
+        std.sys.Fs.write(py, std.bytes.of_str("answer = 42\n"))?
+        let s = Workbench { home: root.clone(), trust: WorkspaceTrust { enabled: true } }
+        s.folder(root)
+        assert s.open_file(ts)
+        let active: Option<std.sys.PipeChild> = .None
+        defer end_child(move active)
+        let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+        defer close_language_pipes(move parked)
+        assert s.load_trust() && s.prompt_trust()
+        let _ = s.language_frame(mut active, mut parked)
+        assert !s.ls.running
+        s.command(.ChooseTrust(true))
+        assert !s.restricted() && s.language_frame(mut active, mut parked)
+        drive_client(mut s, mut active)
+        assert s.ls.automatic && s.ls.ready && s.ls.language == "typescript"
+        assert s.open_file(js)
+        s.ls.tick = true
+        let _ = s.language_frame(mut active, mut parked)
+        assert s.ls.ready && s.ls.language == "typescript" && parked.is_empty()
+        assert s.open_file(py)
+        assert s.language_frame(mut active, mut parked)
+        drive_client(mut s, mut active)
+        assert s.ls.automatic && s.ls.ready && s.ls.language == "python"
+        assert s.services.parked.len() == 1 && parked.len() == 1
+        assert s.open_file(ts)
+        s.ls.tick = true
+        assert s.language_frame(mut active, mut parked)
+        assert s.ls.ready && s.ls.language == "typescript" && s.services.parked[0].language == "python"
+        s.command(.LanguageStop)
+        assert s.language_frame(mut active, mut parked) && !s.ls.running
+        assert s.open_file(py) && s.language_frame(mut active, mut parked)
+        assert s.ls.ready && s.ls.language == "python"
+        assert s.open_file(ts)
+        let _ = s.language_frame(mut active, mut parked)
+        assert !s.ls.matches("typescript", root)
+        assert !s.current_provider() && !s.language_hint().contains("Python")
+        for item in s.server_menu() { assert item.action != .LanguageStop }
+        s.command(.LanguageStart)
+        assert s.language_frame(mut active, mut parked) && s.ls.matches("typescript", root)
+        s.command(.ManageTrust)
+        s.command(.ChooseTrust(false))
+        assert s.restricted() && s.language_frame(mut active, mut parked)
+        assert !s.ls.running && s.services.parked.is_empty() && parked.is_empty()
+    }
+}

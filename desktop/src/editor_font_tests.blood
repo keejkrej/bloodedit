@@ -1,0 +1,68 @@
+namespace bloodedit
+
+test "editor font settings accept family names, never font paths and round-trip through user preferences" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-editor-font")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let names = font_names("'JetBrains Mono', \"Courier New\", monospace")
+        assert names.len() == 3 && names[0] == "JetBrains Mono" && names[1] == "Courier New"
+        assert font_names(".\\font.ttf, test.otf, ~/Data/abc.ttf, \\\\share\\test, C:fake, http://test").is_empty()
+        let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+        assert s.read_user_settings(true)
+        s.command(.Settings)
+        s.on_text("@id:editor.fontFamily")
+        assert s.choices.len() == 1 && s.choices[0].action == .FontFamily
+        s.accept(0)
+        s.on_text("'Courier New', monospace")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.font_family == "'Courier New', monospace"
+        s.pick(.Settings, "@id:editor.lineHeight")
+        s.accept(0)
+        s.on_text("28")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.line_height == 28 && s.dimensions().line_h == 28.0
+        assert s.store_user_settings()
+        let copy = Workbench { home: home.clone() }
+        assert copy.read_user_settings(true) && copy.font_family == s.font_family
+        assert copy.line_height == 28 && copy.prefs.line_height == 28
+        copy.pick(.Settings, "@id:editor.lineHeight")
+        copy.accept(0)
+        copy.on_text("0")
+        copy.on_key(.Enter, ui.Mods {})
+        assert copy.line_height == 0 && copy.dimensions().line_h == 19.0
+        copy.new_file()
+        copy.on_text("abcdefg")
+        copy.editor_font.em = 0.6
+        let l = copy.dimensions()
+        assert copy.hit_editor(l.content.x + 5.2 * l.cell, l.content.y + 3.0) == 5
+    }
+}
+
+test "Find and Replace reserve space without covering the first line or displacing the second group" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.on_text("needle\nsecond\nneedle\nend")
+        s.tabs[0].model.goto(editor.Position {})
+        let start = s.dimensions()
+        s.pick(.Find, "needle")
+        let find = s.dimensions()
+        let box = find_box(find, false)
+        assert s.find_marks.len() == 2 && s.find_marks[1].line == 3
+        assert find.content.y == start.content.y + 37.0 && find.content.y == box.y + box.h
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.position().line == 3 && s.dimensions().find_space == 37.0
+        s.command(.Replace)
+        let next = s.dimensions()
+        assert next.content.y == start.content.y + 66.0
+        s.pointer(.Edit, next.content.x + 3.0 * next.cell, next.content.y + next.line_h + 5.0, 1, ui.Mods {}, .Left)
+        assert s.mode == .Normal && s.tabs[0].model.position() == editor.Position { line: 2, column: 4 }
+        assert s.dimensions().content.y == start.content.y && s.find_marks.is_empty()
+        s.command(.Split)
+        s.pick(.Find, "needle")
+        assert s.dimensions().find_space == 0.0 && s.tabs[0].model.position().line == 3
+        s.find_step(true)
+        let split = s.dimensions()
+        assert split.find_space == 37.0 && split.inactive(true).find_space == 0.0
+    }
+}

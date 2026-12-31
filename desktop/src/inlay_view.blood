@@ -1,0 +1,97 @@
+namespace bloodedit
+
+fn InlayHint.width(h: InlayHint, l: Layout) -> f32 {
+    let extra = if h.before && h.after { 2.0f32 } else if h.before || h.after { 1.0f32 } else { 0.0f32 }
+    l.cell * h.cells.to_f32() + extra * l.hint_gap
+}
+
+fn Tab.decorated(tab: Tab, l: Layout) -> bool {
+    l.swatch > 0.0 && !tab.colors.entries.is_empty() || l.hint_gap > 0.0 && !tab.inlays.hints.is_empty()
+}
+
+fn Tab.gap_width(tab: Tab, l: Layout, line: u64, left: u64, col: u64) -> f32 {
+    let result = if l.swatch > 0.0 { tab.colors.count(line, left, col).to_f32() * l.swatch } else { 0.0f32 }
+    if l.hint_gap > 0.0 && !tab.inlays.hints.is_empty() {
+        for j in tab.inlays.first(line)..tab.inlays.hints.len() {
+            let item = tab.inlays.hints[j]
+            if item.line != line || item.column > col { break }
+            if item.column >= left { result += item.width(l) }
+        }
+    }
+    result
+}
+
+fn gap_order(a: editor.InlineGap, b: editor.InlineGap) -> Ordering { a.column.cmp(b.column) }
+
+fn Tab.line_gaps(tab: Tab, l: Layout, line: u64) -> Vec<editor.InlineGap> {
+    let gaps: Vec<editor.InlineGap> = []
+    if l.swatch > 0.0 {
+        for i in tab.colors.first(line)..tab.colors.entries.len() {
+            if tab.colors.entries[i].line != line { break }
+            gaps.push(editor.InlineGap { column: tab.colors.entries[i].column, width: l.swatch / l.cell })
+        }
+    }
+    let colors = gaps.len()
+    if l.hint_gap > 0.0 {
+        for i in tab.inlays.first(line)..tab.inlays.hints.len() {
+            let hint = tab.inlays.hints[i]
+            if hint.line != line { break }
+            gaps.push(editor.InlineGap { column: hint.column, width: hint.width(l) / l.cell })
+        }
+    }
+    if colors > 0 && gaps.len() > colors { gaps.sort_by(gap_order) }
+    move gaps
+}
+
+// Insert zero-length spans at source boundaries. The normal syntax spans
+// remain responsible for painting every byte of the document exactly once.
+fn Tab.inject_inlays(tab: Tab, line: u64, start: u64, mut runs: Vec<InkSpan>) {
+    let j = tab.inlays.first(line)
+    let hints = tab.inlays.hints
+    if j >= hints.len() || hints[j].line != line { return }
+    let list: Vec<InkSpan> = []
+    for span in runs {
+        let lo = span.lo
+        while j < hints.len() && hints[j].line == line && hints[j].offset <= start + span.hi {
+            let at = hints[j].offset - start
+            if at > lo {
+                let part = span
+                part.lo = lo
+                part.hi = at
+                list.push(part)
+            }
+            list.push(InkSpan { lo: at, hi: at, ink: 0, kind: .Info, inlay: j + 1 })
+            j += 1
+            lo = at
+        }
+        if span.lo == span.hi || lo < span.hi {
+            let part = span
+            part.lo = lo
+            list.push(part)
+        }
+    }
+    while j < hints.len() && hints[j].line == line {
+        let at = hints[j].offset - start
+        list.push(InkSpan { lo: at, hi: at, ink: 0, kind: .Info, inlay: j + 1 })
+        j += 1
+    }
+    runs = move list
+}
+
+fn paint_inlay(mut p: Surface, hint: InlayHint, i: u64, x: f32, y: f32, l: Layout, size: f32, interactive: bool) {
+    let left = x + if hint.before { l.hint_gap } else { 0.0f32 }
+    let w = std.f32.min(hint.cells.to_f32() * l.cell, l.content.x + l.content.w - left)
+    if w < 1.0 { return }
+    let t = p.t
+    let fill = if hint.kind == 1 { t.type_hint_bg } else if hint.kind == 2 { t.parameter_hint_bg } else { t.hint_bg }
+    let ink = if hint.kind == 1 { t.type_hint } else if hint.kind == 2 { t.parameter_hint } else { t.hint }
+    let body = rect(left, y + 1.0, w, l.line_h - 2.0)
+    if fill == UNSET_RGB {
+        let badge = if t.light { 0x0069ccu32 } else { 0x307e9fu32 }
+        // Preblend in sRGB to match the editor's CSS compositing.
+        p.box(body, mix_rgb(badge, t.editor, 26))
+    }
+    else { p.box(body, fill) }
+    p.text(rect(left, y, w + 0.3, l.line_h), hint.label, ink, size, l.face)
+    if interactive { p.target(body, .Inlay(i)) }
+}

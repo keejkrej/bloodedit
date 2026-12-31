@@ -1,0 +1,6 @@
+Package {
+    name: "scopes"
+    src: "src"
+    entry: "scopes.main"
+    deps: [Dep { name: "textmate" }]
+}

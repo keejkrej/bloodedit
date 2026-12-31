@@ -1,0 +1,44 @@
+namespace scopes
+
+@derive(std.Json)
+struct Sample {
+    grammars: Vec<std.json.Value>
+    lines: Vec<str>
+}
+
+@derive(std.Json)
+struct Painted {
+    lo: u64
+    hi: u64
+    scopes: Vec<str>
+}
+
+@derive(std.Json)
+struct Result {
+    lines: Vec<Vec<Painted>> = []
+    limited: Vec<u64> = []
+    refused: u64
+}
+
+// Test-only interface for the VS Code tokenizer comparison. Positions are
+// UTF-8 byte offsets, with no trailing newline in each returned interval.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(33554432) ?? return 2
+        let suite = std.json.decode_bytes<Sample>(input.view_of()) ?? return 3
+        let tm = textmate.Tokenizer.new(suite.grammars) ?? return 4
+        let state = textmate.State.new()
+        let result = Result { refused: tm.refused }
+        for i in 0..suite.lines.len() {
+            let tokens = tm.line(suite.lines[i], mut state)
+            if tm.limited { result.limited.push(i) }
+            let row: Vec<Painted> = []
+            for token in tokens {
+                row.push(Painted { lo: token.lo, hi: token.hi, scopes: tm.path(token.scope) })
+            }
+            result.lines.push(move row)
+        }
+        std.sys.Stdio.write_out(std.json.encode(result)) ?? return 5
+        0
+    }
+}

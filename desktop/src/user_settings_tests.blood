@@ -1,0 +1,72 @@
+namespace bloodedit
+
+test "profile settings edit one JSONC value, preserve third-party keys and reload on external save" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-settings-json")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "settings.json")
+        let fixture = "{\r\n    // Personal settings\r\n    \"editor.fontSize\": 18, /* note */\r\n    \"workbench.colorTheme\": \"Light 2026\",\r\n    \"[markdown]\": { \"editor.wordWrap\": \"on\" },\r\n    \"files.eol\": \"\\n\",\r\n}\r\n"
+        std.sys.Fs.write(path, std.bytes.of_str(fixture))?
+        let s = Workbench { home: home.clone() }
+        s.prefs.panel_height = 263
+        assert s.read_user_settings(true)
+        assert s.font == 18.0 && s.light && s.eol == .LF && s.prefs.panel_height == 263
+        s.open_user_settings()
+        assert s.tabs.len() == 1 && s.tabs[0].lang == "jsonc"
+        s.command(.FontDown)
+        assert s.write_profile()
+        let saved = std.sys.Fs.read_regular_bounded_nofollow(path, 5000)?
+        assert saved.to_str()? == fixture.replace("18,", "17,")
+        assert s.tabs[0].model.buffer.text().contains("17, /* note */") && !s.tabs[0].model.dirty()
+        let changed = "{\"editor.cursorStyle\":\"block\", \"editor.tabSize\":2, \"files.autoSave\":\"afterDelay\"}"
+        std.sys.Fs.write(path, std.bytes.of_str(changed))?
+        assert s.poll_user_settings() && !s.poll_user_settings()
+        assert s.font == 14.0 && s.editor_options.cursor == 1 && s.tab_size == 2 && s.prefs.auto_save && !s.light
+        assert s.check_file(0) && s.tabs[0].model.buffer.text() == changed
+        s.on_text("// edit\n")
+        s.command(.ToggleMinimap)
+        assert !s.store_user_settings()
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 5000)?.to_str()? == changed
+        assert s.save_to(0, path, false) && s.minimap
+        s.command(.ToggleWrap)
+        std.sys.Fs.write(path, std.bytes.of_str("{}"))?
+        assert !s.store_user_settings()
+        assert s.poll_user_settings() && !s.wrap
+        std.sys.Fs.write(path, std.bytes.of_str("{bad settings"))?
+        assert !s.read_user_settings(false)
+        s.command(.FontUp)
+        assert !s.store_user_settings()
+        assert std.sys.Fs.read_regular_bounded_nofollow(path, 5000)?.to_str()? == "{bad settings"
+    }
+}
+
+test "new profile creates a small settings file only on change and project overrides stay local" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-settings-layer")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "settings.json")
+        let root = join(home, "project")
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        std.sys.Fs.write(join(root, ".vscode/settings.json"), std.bytes.of_str("{\"editor.fontSize\": 30}"))?
+        let s = Workbench { home: home.clone() }
+        assert s.read_user_settings(true) && s.write_profile()
+        assert !std.sys.Fs.exists(path)?
+        s.folder(root)
+        assert s.font == 30.0
+        s.change_setting(.Sticky, 0)
+        assert s.write_profile()
+        let text = std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?.to_str()?
+        assert text.contains("\"editor.stickyScroll.enabled\": false") && !text.contains("fontSize")
+        s.command(.UserConfig)
+        assert s.user_file(s.tabs[s.active].path)
+        s.tabs[s.active].model.select_all()
+        let _ = s.tabs[s.active].model.insert("{ \"editor.fontSize\": 19, \"editor.defaultFormatter\": \"vscode.json-language-features\" }")
+        assert s.save_to(s.active, path, false)
+        assert s.font == 30.0 && s.prefs.font_size == 19 && s.editor_options.sticky && s.editor_options.formatter == 1
+        s.command(.DefaultConfig)
+        assert s.tabs[s.active].readonly && s.tabs[s.active].model.buffer.text().contains("editor.fontSize")
+        s.folder(home)
+        assert s.font == 19.0
+    }
+}

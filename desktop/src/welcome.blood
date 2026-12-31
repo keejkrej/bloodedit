@@ -1,0 +1,120 @@
+namespace bloodedit
+
+fn draw_welcome(s: Workbench, l: Layout, mut p: Surface) {
+    let a = l.area
+    let t = p.t
+    if !s.welcome && !(s.split is .Some(i) && i < s.tabs.len() && s.tabs[i].lang == "welcome") {
+        let size = std.f32.min(258.0, std.f32.min(a.w, a.h) * 0.62)
+        let mark = rect(a.x + (a.w - size) / 2.0, a.y + (a.h - size) / 2.0 - 8.0, size, size)
+        p.icon(mark, "flame", if t.light { 0xf2f2f2 } else if t.editor == 0x121314 { 0x0c0d0e } else { t.edge }, size * 0.9)
+        return
+    }
+    let width = std.f32.min(std.f32.max(a.w - 58.0, 110.0), 756.0)
+    let x = a.x + (a.w - width) / 2.0
+    let top = a.y + std.f32.clamp(0.5 * (a.h - 460.0), 45.0, 186.0)
+    let two = width > 575.0
+    let col = if two { width * 0.49 } else { width }
+    let bottom = a.y + a.h
+    if s.walkthrough != 0 { draw_walkthrough(s, a, x, top, width, mut p); return }
+    p.text(rect(x, top, width, 38.0), "Bloodedit", t.text, 26.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, top + 34.0, width, 28.0), "Source code editor", t.secondary, 18.0)
+    let y = top + 76.0
+    p.text(rect(x, y, col, 27.0), "Start", t.text, 18.0, ui.FACE_SEMIBOLD)
+    let labels = ["New File...", "Open File...", "Open Folder...", "Open Workspace...", "Show All Commands..."]
+    let icons = ["new-file", "go-to-file", "folder-opened", "files", "terminal"]
+    let actions: [Action; 5] = [.New, .Open, .Folder, .OpenWorkspace, .Commands]
+    for i in 0..5u64 {
+        let at = rect(x, y + 31.0 + i.to_f32() * 31.0, col, 30.0)
+        if at.y + at.h > bottom - 44.0 { break }
+        let ink = if s.hover == actions[i] { t.active } else { t.link }
+        p.icon(rect(at.x, at.y, 26.0, 30.0), icons[i], ink, 20.0)
+        p.text(rect(at.x + 29.0, at.y, col - 30.0, 30.0), labels[i], ink)
+        p.target(at, actions[i])
+    }
+    if y + 260.0 < bottom - 40.0 {
+        p.text(rect(x, y + 199.0, col, 27.0), "Recent", t.text, 18.0, ui.FACE_SEMIBOLD)
+        let items = s.recent_items()
+        let row = y + 228.0
+        if items.is_empty() { p.text(rect(x, row, col, ROW), "No recently opened folders or files.", t.secondary) }
+        else {
+            for i in 0..std.num.min(items.len(), 5u64) {
+                if row + 46.0 > bottom - 45.0 { break }
+                let item = items[i]
+                let at = rect(x + 2.0, row, col - 5.0, 24.0)
+                let w = std.f32.min(col * 0.55, editor.display_width(item.title, 4).to_f32() * 7.3 + 10.0)
+                p.text(rect(at.x, row, w, 24.0), item.title, if s.hover == item.action { t.active } else { t.link })
+                p.text(rect(at.x + w, row, at.w - w, 24.0), item.detail, t.secondary, 11.7)
+                p.target(at, item.action)
+                row += 24.0
+            }
+            let more = rect(x + 2.0, row, 68.0, 24.0)
+            p.text(more, "More...", t.link)
+            p.target(more, .OpenRecent)
+        }
+    }
+    if two && y + 155.0 < bottom - 36.0 {
+        let right = x + width * 0.54
+        let w = width * 0.44
+        p.text(rect(right, y, w, 27.0), "Walkthroughs", t.text, 18.0, ui.FACE_SEMIBOLD)
+        let first = rect(right, y + 37.0, w, 75.0)
+        p.box(first, if s.hover == .Walkthrough(1) { t.selected } else { t.hover }, 6.0)
+        p.box(rect(first.x, first.y, 20.0, 20.0), t.accent, 4.0)
+        p.icon(rect(first.x, first.y, 20.0, 20.0), "star-full", 0xffffff, 14.0)
+        p.text(rect(right + 34.0, first.y + 4.0, w - 42.0, ROW), "Get started with Bloodedit", t.text, 13.0, ui.FACE_MEDIUM)
+        p.text(rect(right + 34.0, first.y + 25.0, w - 42.0, ROW), "Choose a theme, set up shortcuts,", t.text)
+        p.text(rect(right + 34.0, first.y + 43.0, w - 42.0, ROW), "and open your first project.", t.text)
+        p.target(first, .Walkthrough(1))
+        let second = rect(right, first.y + 91.0, w, 34.0)
+        p.box(second, if s.hover == .Walkthrough(2) { t.selected } else { t.hover }, 6.0)
+        p.icon(rect(second.x + 6.0, second.y, 22.0, second.h), "lightbulb", t.link, 18.0)
+        p.text(rect(right + 34.0, second.y, w - 42.0, second.h), "Learn the Fundamentals", t.text, 13.0, ui.FACE_MEDIUM)
+        p.target(second, .Walkthrough(2))
+    } else if !two && y + 430.0 < bottom - 48.0 {
+        let at = rect(x, y + 409.0, width, ROW)
+        p.text(at, "Get started with Bloodedit", t.link)
+        p.target(at, .Walkthrough(1))
+    }
+    if a.w >= 240.0 && a.h >= 260.0 {
+        let at = rect(a.x + (a.w - 223.0) / 2.0, bottom - 38.0, 223.0, 25.0)
+        let check = rect(at.x + 2.0, at.y + 4.0, 18.0, 18.0)
+        p.box(check, t.current, 3.0, t.secondary)
+        if s.prefs.show_welcome { p.icon(check, "check", t.active, 15.0) }
+        p.text(rect(at.x + 29.0, at.y, 194.0, at.h), "Show welcome page on startup", t.text)
+        p.target(at, .ToggleWelcome)
+    }
+}
+
+fn draw_walkthrough(s: Workbench, a: ui.Rect, x: f32, top: f32, width: f32, mut p: Surface) {
+    let t = p.t
+    let intro = s.walkthrough == 1
+    let back = rect(x, top - 8.0, 118.0, 24.0)
+    p.icon(rect(x, back.y, 21.0, back.h), "arrow-left", t.link)
+    p.text(rect(x + 25.0, back.y, back.w - 25.0, back.h), "Welcome", t.link)
+    p.target(back, .Walkthrough(0))
+    let heading = if intro { "Get started with Bloodedit" } else { "Learn the Fundamentals" }
+    p.text(rect(x, top + 27.0, width, 40.0), heading, t.active, 24.0, ui.FACE_SEMIBOLD)
+    let rows = if intro { [
+        item("Choose a color theme", .ChooseTheme, "Ctrl+K Ctrl+T"),
+        item("Customize editor settings", .Settings, "Ctrl+,"),
+        item("Review keyboard shortcuts", .Keybindings, "Ctrl+K Ctrl+S"),
+        item("Open a folder", .Folder, "Ctrl+K Ctrl+O"),
+        item("Learn the Fundamentals", .Walkthrough(2))
+    ] } else { [
+        item("Find a command", .Commands, "Ctrl+Shift+P"),
+        item("Jump to a file", .QuickOpen, "Ctrl+P"),
+        item("Search your project", .SearchFiles, "Ctrl+Shift+F"),
+        item("Open the integrated terminal", .Terminal, "Ctrl+\x60"),
+        item("Start a new file", .New, "Ctrl+N")
+    ] }
+    for i in 0..rows.len() {
+        let y = top + 88.0 + i.to_f32() * 55.0
+        if y + 44.0 > a.y + a.h { break }
+        let row = rows[i]
+        let at = rect(x, y, width, 44.0)
+        p.box(at, if s.hover == row.action { t.selected } else { t.current }, 5.0)
+        p.icon(rect(x + 8.0, y, 24.0, 44.0), "chevron-right", t.link)
+        let used = if width > 380.0 { key_caps(mut p, rect(x + 165.0, y, width - 179.0, at.h), row.shortcut, false) } else { 0.0f32 }
+        p.text(rect(x + 36.0, y, width - 52.0 - used, at.h), row.title, t.text, 14.0)
+        p.target(at, row.action)
+    }
+}

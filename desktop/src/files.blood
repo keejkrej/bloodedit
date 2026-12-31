@@ -1,0 +1,248 @@
+namespace bloodedit
+
+const MAX_FILE: u64 = 16777216
+
+fn base(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? path.clone() }
+fn ext(path: str) -> str { std.text.lower(std.path.extension_in(std.path.host_flavor(), path) ?? "") }
+fn join(dir: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), dir, child) }
+fn clean(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+fn same_path(a: str, b: str) -> bool {
+    a == b || (std.os.target() is .Windows && std.text.lower(clean(a)) == std.text.lower(clean(b)))
+}
+
+fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)).ok() is .Some(resolved) { return clean(resolved) }
+    let dir = std.sys.Fs.resolve(parent(path)) ?? ""
+    if dir.is_empty() || parent(path) == path { clean(path) } else { clean(join(dir, base(path))) }
+}
+
+fn label(path: str) -> str {
+    match ext(path) {
+        "blood" => "Blood", "rs" => "Rust", "ts" | "mts" | "cts" => "TypeScript", "tsx" => "TypeScript React"
+        "js" | "mjs" | "cjs" => "JavaScript", "jsx" => "JavaScript React", "py" => "Python"
+        "json" => "JSON", "jsonc" => "JSON with Comments", "swift" => "Swift", "kt" | "kts" => "Kotlin"
+        "c" | "h" => "C", "cpp" | "hpp" | "cc" | "cxx" => "C++", "cs" => "C#", "go" => "Go"
+        "toml" => "TOML", "yaml" | "yml" => "YAML", "md" | "mdx" | "markdown" => "Markdown"
+        "sh" | "bash" | "zsh" => "Shell Script", "ps1" => "PowerShell", "sql" => "SQL"
+        "diff" | "patch" => "Diff", "css" => "CSS", "html" | "htm" => "HTML"
+        "java" => "Java", "lua" => "Lua", "rb" => "Ruby", "xml" | "svg" => "XML"
+        _ => "Plain Text"
+    }
+}
+
+fn comment_for(path: str) -> str {
+    match ext(path) {
+        "py" | "sh" | "bash" | "zsh" | "yaml" | "yml" | "toml" | "ps1" | "rb" => "#"
+        "sql" | "lua" => "--"
+        _ => "//"
+    }
+}
+
+struct Tab {
+    history_source: str = ""
+    snapshot: Option<VersionTarget> = .None
+    restored_version: bool = false
+    path: str
+    name: str
+    model: editor.Model
+    original: Vec<u8> = []
+    existed: bool = false
+    stamp: Option<FileMark> = .None
+    external: bool = false
+    top: u64 = 1
+    left: u64 = 0
+    sub: u64 = 0
+    folding: Folding = Folding {}
+    conflicts: editor.ConflictSet = editor.ConflictSet {}
+    views: TabViews = TabViews {}
+    search_marks: Vec<SearchMark> = []
+    search_pending: bool = false
+    search_page: Option<SearchPage> = .None
+    preferences: Option<PreferencePage> = .None
+    extension: Option<ExtensionPage> = .None
+    issues: Vec<Issue> = []
+    issues_collapsed: bool = false
+    used_left: u64 = 0
+    used_right: u64 = 0
+    document_id: u64 = 0
+    markdown: Option<Markdown> = .None
+    picture: Option<Picture> = .None
+    comparison: Option<Comparison> = .None
+    font_override: str = ""
+    options: Option<DocumentOptions> = .None
+    wrap_override: Option<bool> = .None
+    merge_open: bool = false
+    merge: Option<MergeSession> = .None
+    lines: LineChanges = LineChanges {}
+    server_version: u64 = 0
+    pairs: Vec<Pair> = []
+    colors: ColorMarks = ColorMarks {}
+    inlays: InlayPage = InlayPage {}
+    lenses: LensPage = LensPage {}
+    selection_steps: SelectionSteps = SelectionSteps {}
+    saving: Option<FormatSave> = .None
+    preview: bool = false
+    pinned: bool = false
+    measured_label: str = ""
+    label_width: f32 = 0.0
+    detected: Association = Association {}
+    lang: str = ""
+    readonly: bool = false
+}
+
+@derive(Copy)
+enum OpenError { Missing, Large, Binary, Unreadable }
+@derive(Copy)
+enum SaveError { Conflict, Failure }
+
+fn Tab.load(path: str) -> Tab needs { std.sys.Fs } fails { OpenError } {
+    let st = std.sys.Fs.stat(path) ?? fail .Missing
+    if st.kind != .File { fail .Unreadable }
+    if st.len > MAX_FILE { fail .Large }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) ?? fail .Unreadable
+    let model = editor.Model.open(bytes.view_of(), default_eol()) ?? fail .Binary
+    Tab { path: path.clone(), name: base(path), model: move model,
+        original: std.bytes.Bytes.into_vec(move bytes), existed: true, stamp: .Some(FileMark.of(st)) }
+}
+
+fn default_eol() -> editor.Eol { if std.os.target() is .Windows { .CRLF } else { .LF } }
+
+fn Tab.fresh(name: str, path: str) -> Tab {
+    let m = editor.Model.new("")
+    m.eol = default_eol()
+    m.mark_saved()
+    Tab { path: path.clone(), name: name.clone(), model: move m }
+}
+
+fn Tab.save(mut tab: Tab, dest: str, overwrite: bool) needs { std.sys.Fs } fails { SaveError } {
+    if dest.is_empty() { fail .Failure }
+    if !overwrite {
+        if same_path(tab.path, dest) && tab.existed {
+            let disk = std.sys.Fs.read_regular_bounded_nofollow(dest, std.num.max(MAX_FILE, tab.original.len())) ?? fail .Conflict
+            if disk.view_of() != tab.original.view_of() { fail .Conflict }
+        } else if std.sys.Fs.exists(dest) ?? true { fail .Conflict }
+    }
+    if tab.picture is .Some(pic) && (!pic.vector || !tab.model.dirty()) {
+        std.sys.Fs.write(dest, tab.original) ?? fail .Failure
+    } else {
+        let bytes = tab.model.bytes()
+        std.sys.Fs.write(dest, bytes) ?? fail .Failure
+        tab.original = move bytes
+    }
+    tab.restored_version = false
+    tab.name = base(dest)
+    tab.path = dest.clone()
+    if ext(dest) != "svg" { tab.vector_source() }
+    tab.existed = true
+    tab.stamp = file_stamp(dest)
+    tab.external = false
+    tab.preview = false
+    tab.model.mark_saved()
+}
+
+struct Entry {
+    path: str
+    name: str
+    dir: bool
+    depth: u64
+    open: bool = false
+}
+
+struct Explorer {
+    root: str = ""
+    projects: Vec<Project> = []
+    workspace: str = ""
+    source: str = ""
+    modified: bool = false
+    expanded: Set<str> = Set.new()
+    marks: Vec<DirectoryMark> = []
+    rows: Vec<Entry> = []
+    collapsed: bool = false
+    top: u64 = 0
+    selected: str = ""
+    anchor: str = ""
+    selection: Set<str> = Set.new()
+    error: str = ""
+}
+
+fn file_order(a: Entry, b: Entry) -> Ordering {
+    if a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
+    let left = std.text.lower(a.name)
+    let right = std.text.lower(b.name)
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+fn Explorer.list(mut tree: Explorer, path: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 64 { return }
+    tree.marks.push(DirectoryMark { path: path.clone(), stamp: file_stamp(path) })
+    let entries = std.sys.Fs.list(path) ?? { tree.error = "Unable to read $path"; return }
+    let sorted: Vec<Entry> = []
+    for e in entries {
+        if e.name == ".git" || e.name == ".hg" || e.name == ".svn" || e.name == ".DS_Store" || e.name == "Thumbs.db" { continue }
+        let file = join(path, e.name)
+        let dir = e.kind == .Dir
+        if dir && tree.grouped() && tree.is_root(file) { continue }
+        let opened = dir && tree.expanded.contains(file)
+        sorted.push(Entry { path: move file, name: e.name.clone(), dir, depth, open: opened })
+    }
+    sorted.sort_by(file_order)
+    for entry in sorted {
+        tree.rows.push(entry.clone())
+        if entry.open { tree.list(entry.path, depth + 1) }
+    }
+}
+
+fn Explorer.refresh(mut tree: Explorer) needs { std.sys.Fs } {
+    tree.error = ""
+    tree.rows.clear()
+    tree.marks.clear()
+    if tree.root.is_empty() || tree.collapsed { tree.top = 0; return }
+    if tree.grouped() {
+        for i in 0..tree.projects.len() {
+            let item = tree.projects[i].clone()
+            let open = tree.expanded.contains(item.path)
+            tree.rows.push(Entry { path: item.path.clone(), name: item.label(), dir: true, depth: 0, open })
+            if open { tree.list(item.path, 1) }
+        }
+    } else {
+        let path = tree.root.clone()
+        tree.list(path, 0)
+    }
+    tree.prune_selection()
+    if tree.top >= tree.rows.len() { tree.top = 0 }
+}
+
+fn Explorer.toggle(mut tree: Explorer, path: str) needs { std.sys.Fs } {
+    if tree.expanded.contains(path) { let _ = tree.expanded.remove(path) }
+    else { let _ = tree.expanded.insert(path.clone()) }
+    tree.refresh()
+}
+
+fn Explorer.reveal(mut tree: Explorer, path: str) needs { std.sys.Fs } {
+    tree.select_one(path)
+    if tree.root.is_empty() || path.is_empty() { return }
+    let root = tree.root_for(path)
+    if root.is_empty() || same_path(root, path) { return }
+    let dir = parent(path)
+    let pending: Vec<str> = []
+    if tree.grouped() { pending.push(root.clone()) }
+    while !same_path(dir, root) {
+        let p = parent(dir)
+        if p == dir || pending.len() >= 64 { return }
+        pending.push(dir.clone())
+        dir = move p
+    }
+    let changed = tree.collapsed
+    tree.collapsed = false
+    for folder in pending {
+        if tree.expanded.insert(folder.clone()) { changed = true }
+    }
+    if changed { tree.refresh() }
+    for i in 0..tree.rows.len() {
+        if same_path(tree.rows[i].path, path) && (i < tree.top || i >= tree.top + 20) {
+            tree.top = i - std.num.min(i, 8u64)
+            break
+        }
+    }
+}

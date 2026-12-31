@@ -1,0 +1,88 @@
+namespace bloodedit
+
+test "debug console filtering, previous and next hits, prompt focus and clear" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.debug.log("start\nlisted: alpha alpha\nlisted: skip alpha\ncount: ALPHA\ndone")
+        s.command(.DebugFilter)
+        s.on_text("listed,count,!skip")
+        assert s.debug.visible_output() == 2 && s.debug.log_view.rows[1] == 3
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal
+        s.command(.DebugRepl)
+        s.on_key(.Char { ch: 102 }, ui.Mods { cmd: true })
+        assert s.mode == .DebugFind
+        s.on_text("alpha")
+        assert s.debug.log_view.hits.len() == 3
+        s.on_key(.Enter, ui.Mods { shift: true })
+        assert s.debug.log_view.current == 2
+        s.command(.DebugFindNext)
+        assert s.debug.log_view.current == 0
+        s.debug.log("listed: alpha\nignored: alpha")
+        assert s.debug.visible_output() == 3 && s.debug.log_view.hits.len() == 4
+        let l = s.dimensions()
+        let p = render(s, l)
+        let at = debug_input_box(l, .DebugFind)
+        assert p.hit(at.x + 5.0, at.y + 5.0) == .Input(0)
+        s.command(.ClearConsole)
+        assert s.debug.log_view.hits.is_empty() && s.debug.visible_output() == 0
+    }
+}
+
+test "launch template is a JSONC draft until saved and never starts a program" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-launch-template")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let entry = join(root, "fixture.mjs")
+        let config = join(root, ".vscode/launch.json")
+        std.sys.Fs.write(entry, std.bytes.of_str("console.log('test')"))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(entry)
+        s.command(.OpenLaunch)
+        assert s.tabs[s.active].model.dirty() && same_path(s.tabs[s.active].path, config)
+        assert !(std.sys.Fs.exists(config) ?? true) && !s.debug.start
+        s.command(.Save)
+        assert std.sys.Fs.exists(config)?
+        s.activate(0)
+        s.start_debug()
+        assert s.mode == .DebugConfig && s.debug_plans.len() == 2
+        s.accept(1)
+        assert s.mode == .ConfirmDebug && same_path(s.debug_plans[1].run.exe, entry)
+        s.command(.Cancel)
+        assert !s.debug.start
+        s.command(.Breakpoint(1))
+        s.command(.ToggleBreak(0))
+        assert s.breaks[0].disabled
+        s.debug.active = true
+        s.debug.initialized = true
+        s.send_breaks(entry)
+        assert s.debug.transport.out[0].contains("\"breakpoints\":[]")
+        s.command(.ToggleBreak(0))
+        assert s.debug.transport.out[1].contains("\"line\":1")
+    }
+}
+
+test "watch results are isolated by frame and removed expressions stay removed" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.debug.active = true
+        s.debug.paused = true
+        s.debug.frames = [DebugFrame { id: 5, name: "test", file: "", line: 1, column: 1 }]
+        s.command(.WatchAdd)
+        s.on_text("value * 4")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.debug.watches.len() == 1 && s.debug.requests.len() == 1 && s.debug.requests[0].ref_id == 1
+        let response = std.json.Value.parse("{\"type\":\"response\",\"success\":true,\"request_seq\":1,\"body\":{\"result\":\"12\"}}")?
+        s.receive_debug(response)
+        assert s.debug.watches[0].value == "12" && s.debug.console.is_empty()
+        s.command(.WatchRefresh)
+        s.debug.resume()
+        s.receive_debug(std.json.Value.parse("{\"type\":\"response\",\"success\":true,\"request_seq\":2,\"body\":{\"result\":\"old\"}}")?)
+        assert s.debug.watches[0].value.is_empty()
+        s.command(.WatchRemove(0))
+        assert s.debug.watches.is_empty()
+    }
+}

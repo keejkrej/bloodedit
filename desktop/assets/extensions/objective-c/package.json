@@ -1,0 +1,44 @@
+{
+  "name": "objective-c",
+  "displayName": "Objective-C Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Objective-C files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "objective-c",
+        "scopeName": "source.objc",
+        "path": "./syntaxes/objective-c.tmLanguage.json"
+      },
+      {
+        "language": "objective-cpp",
+        "scopeName": "source.objcpp",
+        "path": "./syntaxes/objective-c++.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "objective-c",
+        "aliases": [
+          "Objective-C"
+        ],
+        "extensions": [
+          ".m"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "objective-cpp",
+        "aliases": [
+          "Objective-C++"
+        ],
+        "extensions": [
+          ".mm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

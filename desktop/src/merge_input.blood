@@ -1,0 +1,127 @@
+namespace bloodedit
+
+// The index may contain all three stages, or just two for add/add.
+// Treat the file's stage IDs as the precondition for completing the merge.
+struct MergeInputs {
+    root: str
+    rel: str
+    ids: [str; 3] = ["", "", ""]
+    base: str = ""
+    current: str = ""
+    incoming: str = ""
+    current_label: str = ""
+    incoming_label: str = ""
+}
+
+fn merge_subject(directory: str) -> str needs { std.sys.Fs } {
+    let path = join(directory, "MERGE_MSG")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? return ""
+    let message = data.to_str() ?? return ""
+    for line in message.split("\n") {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        if text.len() > 1024 || text.contains("\x00") { return "" }
+        return text.clone()
+    }
+    ""
+}
+
+fn merge_head(repo: git.Repo) -> str needs { std.sys.Fs } {
+    let path = join(repo.git_dir, "MERGE_HEAD")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 256) ?? return ""
+    let id = (data.to_str() ?? return "").trim().clone()
+    if id.len() != 40 && id.len() != 64 { return "" }
+    let short = id[0..7].clone()
+    let branches = git.refs.list_branches(repo) ?? return short
+    for branch in branches {
+        if branch.target is .Direct { oid } && oid.to_hex() == id { return "$short  ·  ${branch.name}" }
+    }
+    move short
+}
+
+fn read_merge_inputs(root: str, file: str, contents: bool = true) -> Option<MergeInputs> needs { std.sys.Fs } {
+    if root.is_empty() || file.is_empty() || !in_folder(file, root) { return .None }
+    let repo = git.open(root) ?? return .None
+    let index = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids()) ?? return .None
+    let rel = std.path.relative_in(std.path.host_flavor(), root, file).replace("\\", "/")
+    let first = index.find(rel) ?? return .None
+    let inputs = MergeInputs { root: root.clone(), rel: rel.clone() }
+    let store = git.object.Store.open(repo) ?? return .None
+    for i in first..std.num.min(index.len(), first + 3) {
+        let entry = index.entry(i) ?? return .None
+        if !std.bytes.eq(entry.path(index), rel) { break }
+        if entry.stage < 1 || entry.stage > 3 || entry.mode == 40960 || entry.mode == 57344 { return .None }
+        let id = index.entry_oid(i) ?? return .None
+        let n = entry.stage.to_u64() - 1
+        inputs.ids[n] = id.to_hex()
+        if contents {
+            let text = git_text(mut store, id) ?? return .None
+            if n == 0 { inputs.base = move text }
+            else if n == 1 { inputs.current = move text }
+            else { inputs.incoming = move text }
+        }
+    }
+    if inputs.ids[1].is_empty() || inputs.ids[2].is_empty() { return .None }
+    if contents {
+        let head = git.refs.resolve_head(repo) ?? return .None
+        if head is .Some(oid) {
+            let id = oid.to_hex()
+            let branch = git.refs.head_branch(repo) ?? .None
+            inputs.current_label = if branch is .Some(name) { "${id[0..7]}  ·  refs/heads/$name" } else { id[0..7].clone() }
+        }
+        inputs.incoming_label = merge_head(repo)
+    }
+    .Some(move inputs)
+}
+
+fn MergeInputs.matches(inputs: MergeInputs, file: str) -> bool needs { std.sys.Fs } {
+    let latest = read_merge_inputs(inputs.root, file, false) ?? return false
+    for i in 0..3u64 { if inputs.ids[i] != latest.ids[i] { return false } }
+    true
+}
+
+// Map a half-open range between line boundaries from an input to the
+// ancestor. Changed ranges use both edges so deleted lines are not lost.
+@derive(Copy)
+struct MergeRun { a: u64, b: u64, before: u64, after: u64 }
+
+struct MergeMapping { runs: Vec<MergeRun> = [] }
+
+fn MergeMapping.new(ancestor: str, input: str) -> MergeMapping {
+    let map = MergeMapping {}
+    let edits = diff.diff_lines(ancestor, input)
+    let i = 0u64
+    while i < edits.len() {
+        let op = edits[i]
+        i += 1
+        if op.op == .Equal { continue }
+        let run = MergeRun { a: op.a_start, b: op.b_start, before: op.a_len, after: op.b_len }
+        while i < edits.len() && edits[i].op != .Equal {
+            run.before += edits[i].a_len
+            run.after += edits[i].b_len
+            i += 1
+        }
+        map.runs.push(run)
+    }
+    move map
+}
+
+fn MergeMapping.edge(m: MergeMapping, line: u64, right: bool) -> u64 {
+    let low = 0u64
+    let high = m.runs.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if m.runs[mid].b <= line { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return line }
+    let r = m.runs[low - 1]
+    if line == r.b && r.after > 0 { return r.a }
+    if line < r.b + r.after || r.after == 0 && line == r.b {
+        return if right { r.a + r.before } else { r.a }
+    }
+    r.a + r.before + (line - r.b - r.after)
+}
+
+fn MergeMapping.span(m: MergeMapping, line: u64, count: u64) -> (u64, u64) {
+    (m.edge(line - 1, false) + 1, m.edge(line - 1 + count, true) + 1)
+}

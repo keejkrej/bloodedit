@@ -1,0 +1,61 @@
+namespace bloodedit
+
+// Beyond the tokenization limit, resolve just the visible display columns.
+// In particular, never allocate a string up to the horizontal scroll offset.
+fn draw_long_line(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, size: f32, whitespace: bool, focused: bool) {
+    let right = if row.band.final_row { row.band.left + l.columns } else { row.band.right }
+    let first = tab.model.hit(row.line, row.band.left)
+    let last = tab.model.hit(row.line, right)
+    if last <= first { return }
+    let origin = tab.model.visual(first)
+    let text = tab.model.buffer.slice(first, last)
+    let spans: Vec<InkSpan> = []
+    let i = 0u64
+    while i < text.len() {
+        let start = i
+        let space = text.byte(i) == 9 || text.byte(i) == 32
+        i += 1
+        while i < text.len() && (text.byte(i) == 9 || text.byte(i) == 32) == space { i += 1 }
+        spans.push(InkSpan { lo: start, hi: i, kind: if space { .Space } else { .Plain }, ink: p.t.code })
+    }
+    if l.swatch > 0.0 && !tab.colors.entries.is_empty() { tab.inject_colors(row.line, first, mut spans) }
+    paint_line(mut p, l, tab, text, spans, row, y, size, whitespace, focused, origin)
+}
+
+test "large unwrapped lines paint text near the caret with correct hit, selection and undo" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("line.txt", ""))
+        s.activate(0)
+        let text = ""
+        for _ in 0..2048u64 { text.push("e\u{301}👩‍💻\t中文") }
+        text.push("  ending")
+        let bytes = text.len()
+        s.on_text(text)
+        let l = s.dimensions()
+        let left = s.tabs[0].left
+        let col = editor.display_width(text, s.tabs[0].model.tab_size)
+        assert left > 10000 && left + l.columns == col + 1
+        let x = l.content.x + (col - left - 6).to_f32() * l.cell
+        let y = l.content.y + l.line_h * 0.5
+        let p = render(s, l)
+        let found = false
+        for layer in p.layers {
+            for run in layer.runs {
+                if run.text == "ending" {
+                    assert std.f32.abs(run.mark.at.x - x) < 0.05
+                    found = true
+                }
+            }
+        }
+        assert found && s.hit_editor(x, y) == bytes - 6
+        s.pointer(.Edit, x, y, 1, ui.Mods {}, .Left)
+        handle(mut s, .Up)
+        s.on_key(.End, ui.Mods { shift: true })
+        assert s.tabs[0].model.selected() == "ending"
+        s.on_text("last")
+        assert s.tabs[0].model.buffer.text().ends_with(" last")
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == text && s.tabs[0].model.selected() == "ending"
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "theme-monokai",
+  "displayName": "Monokai Theme",
+  "description": "Monokai theme for Visual Studio Code",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "themes": [
+      {
+        "id": "Monokai",
+        "label": "Monokai",
+        "uiTheme": "vs-dark",
+        "path": "./themes/monokai-color-theme.json"
+      }
+    ]
+  }
+}

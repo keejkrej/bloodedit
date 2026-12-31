@@ -1,0 +1,54 @@
+namespace bloodedit
+
+test "language hover separates fenced code and prose, wraps, scrolls, and copies on request" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 660.0, height: 420.0 }
+        s.new_file()
+        s.tabs[0].model.insert("target", false)
+        s.ls.at = 2
+        let tick = "\x60"
+        let fence = tick.repeat(3)
+        let text = "${fence}typescript\nconst target: number\n$fence\n\n**Returns** a ${tick}number$tick.\n\n"
+        text.push("Extended documentation for the returned value. ".repeat(48))
+        s.document_hover(std.json.Value.parse("{\"kind\":\"markdown\",\"value\":${std.json.encode(text)}}")?, true)
+        assert s.showing_documentation() && s.measure_documentation()
+        assert s.documentation.blocks.len() == 3 && s.documentation.blocks[0].kind == .Code
+        assert s.documentation.blocks[1].runs[0].strong && s.documentation.blocks[1].runs[2].code
+        let l = s.dimensions()
+        let box = s.documentation_box(l)
+        assert box.w < s.width && s.documentation.page.height > box.h && box.y + box.h < s.height
+        let top = s.tabs[0].top
+        let x = box.x + 35.0
+        let y = box.y + 16.0
+        let p = render(s, l)
+        assert p.hit(x, y) == .DocumentationBody
+        handle(mut s, .Down { action: .DocumentationZoom(true), x, y, clicks: 1, mods: ui.Mods {}, button: .Left })
+        assert s.documentation.font == 15.0 && s.measure_documentation()
+        handle(mut s, .Wheel { x, y, dx: 0.0, dy: 80.0, mods: ui.Mods {} })
+        assert s.documentation.offset > 0.0 && s.tabs[0].top == top
+        handle(mut s, .Down { action: .CopyDocumentation, x, y, clicks: 1, mods: ui.Mods {}, button: .Left })
+        assert s.test_clipboard.contains("const target: number") && !s.test_clipboard.contains(fence)
+        handle(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !s.showing_documentation() && s.measure_documentation()
+        assert s.documentation.blocks.is_empty()
+    }
+}
+
+test "mouse documentation accepts MarkedString arrays without executing server links or loading images" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 840.0, height: 575.0 }
+        s.new_file()
+        s.tabs[0].model.insert("answer", false)
+        s.hover = .Edit
+        s.ls.at = 3
+        let response = "[{\"language\":\"rust\",\"value\":\"fn answer() -> u64\"},\"See [docs](command:unsafe). ![logo](file:///invalid.png)\"]"
+        s.document_hover(std.json.Value.parse(response)?, false)
+        assert s.measure_documentation() && s.showing_documentation()
+        assert s.documentation.blocks[0].kind == .Code && s.documentation.blocks[0].language == "rust"
+        for item in s.documentation.page.items { assert item.embedded.is_none() }
+        handle(mut s, .Move { x: 25.0, y: 25.0, action: .DocumentationBody })
+        assert s.showing_documentation()
+        handle(mut s, .Move { x: 35.0, y: 35.0, action: .None })
+        assert !s.showing_documentation()
+    }
+}

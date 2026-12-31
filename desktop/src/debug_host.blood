@@ -1,0 +1,121 @@
+namespace bloodedit
+
+// The window owns the actual process handles. They never enter view snapshots.
+struct DebugHost {
+    stdio: Option<std.sys.PipeChild> = .None
+    node: Option<inspector.Session> = .None
+    adapter: NodeAdapter = NodeAdapter {}
+}
+
+fn DebugHost.close(move host: DebugHost) needs { std.sys.Process, std.sys.Net } {
+    end_child(move host.stdio)
+    if move host.node is .Some(session) { session.abort() }
+}
+
+fn Workbench.finish_debug(mut s: Workbench) {
+    s.debug.active = false
+    s.debug.resume()
+    s.debug.status = "Stopped"
+    s.debug.transport = Transport {}
+    s.debug.requests.clear()
+    if s.mode == .DebugInput { s.cancel() }
+    if s.debug.restart && s.debug.plan is .Some(plan) {
+        s.debug_plans = [plan.clone()]
+        s.select_debug(0)
+    }
+}
+
+fn Workbench.start_node(mut s: Workbench, mut host: DebugHost)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    s.debug.start = false
+    let .Some(plan) = s.debug.plan else { return }
+    let exe = std.sys.which("node", .BinaryOnly) ?? { s.notice("Cannot locate Node.js on PATH."); return }
+    let job = plan.run
+    let .Some(session) = inspector.Session.start(exe, job.dir, job.exe, job.args) else {
+        s.notice("Cannot start the Node.js debugger.")
+        return
+    }
+    host.adapter = NodeAdapter {}
+    let previous = std.mem.replace(mut host.node, .Some(move session))
+    if move previous is .Some(old) { old.abort() }
+    for i in 0..s.breaks.len() { s.breaks[i].verified = false }
+    s.debug.active = true
+    let shown = job.clone()
+    if in_folder(job.exe, job.dir) {
+        let local = std.path.relative_in(std.path.host_flavor(), job.dir, job.exe)
+        shown.exe = if std.os.target() is .Windows { ".\\$local" } else { "./$local" }
+    }
+    s.debug.log("${exe} ${shown.command_line()}")
+    s.debug.initialize("node")
+}
+
+fn Workbench.exchange_node(mut s: Workbench, mut a: NodeAdapter, mut session: inspector.Session)
+    needs { std.sys.Fs } {
+    for _ in 0..8u64 {
+        for packet in std.mem.replace(mut a.incoming, []) {
+            let msg = std.json.Value.parse(packet) ?? { s.debug.done = true; return }
+            s.receive_debug(msg)
+        }
+        if s.debug.done { break }
+        for packet in std.mem.replace(mut s.debug.transport.out, []) {
+            let req = std.json.Value.parse(packet) ?? { s.debug.done = true; return }
+            a.accept(req)
+        }
+        for body in move std.mem.replace(mut a.outgoing, []) { session.send(move body) }
+        if a.incoming.is_empty() { break }
+    }
+}
+
+fn Workbench.pump_debug(mut s: Workbench, mut host: DebugHost, timeout_ns: u64 = 0) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if s.debug.start && s.restricted() {
+        s.debug.start = false
+        s.manage_trust()
+        return true
+    }
+    if !(s.debug.plan is .Some(plan) && plan.inspector) { return s.pump_stdio_debug(mut host.stdio, timeout_ns) }
+    s.debug.tick = false
+    if s.debug.start { s.start_node(mut host) }
+    let .Some(session) = std.mem.replace(mut host.node, .None) else { return false }
+    let redraw = false
+    s.exchange_node(mut host.adapter, mut session)
+    if !s.debug.done {
+        for event in session.tick(timeout_ns) {
+            match event {
+                .Opened => host.adapter.ready = true
+                .Packet(text) => {
+                    let msg = std.json.Value.parse(text) ?? { s.debug.done = true; break }
+                    host.adapter.receive(msg)
+                }
+                .Output(line) => { s.debug.log(line); redraw = true }
+                .Exit(status) => {
+                    match status {
+                        .Code { code } => s.debug.log("Process exited with code $code.")
+                        .Signal { number } => s.debug.log("Process exited on signal $number.")
+                        .Unknown => s.debug.log("Process exited.")
+                    }
+                    s.debug.done = true
+                }
+                .Error(why) => { s.debug.log(why); s.debug.done = true }
+            }
+        }
+        if !host.adapter.incoming.is_empty() { redraw = true }
+        s.exchange_node(mut host.adapter, mut session)
+        if !s.debug.initialized {
+            s.debug.ticks += 1
+            if s.debug.ticks > 700 {
+                s.debug.log("Node did not start its debugger in time.")
+                s.debug.done = true
+            }
+        }
+    }
+    if s.debug.done {
+        session.abort()
+        host.adapter = NodeAdapter {}
+        s.finish_debug()
+        return true
+    }
+    let old = std.mem.replace(mut host.node, .Some(move session))
+    if move old is .Some(previous) { previous.abort() }
+    redraw
+}

@@ -1,0 +1,129 @@
+namespace bloodedit
+
+// The visible regions are the provider's ranges plus manual ranges. Keep
+// the provider result separate so removing a manual range can restore a
+// language-defined range at the very same line.
+struct Folding {
+    version: u64 = 0
+    size: u64 = 0
+    limit: u64 = 0
+    language: str = ""
+    supplied: bool = false
+    complete: bool = false
+    scanner: Option<editor.FoldScanner> = .None
+    source: Vec<editor.Fold> = []
+    ranges: Vec<editor.Fold> = []
+}
+
+fn Addons.fold_rules(a: Addons, id: str) -> editor.FoldRules {
+    for entry in a.items {
+        if entry.disabled { continue }
+        for language in entry.languages {
+            if language.id == id {
+                return editor.FoldRules { offside: language.folding.offside, start: language.folding.start.clone(), end: language.folding.end.clone() }
+            }
+        }
+    }
+    editor.FoldRules { offside: id == "python" || id == "yaml" }
+}
+
+fn Folding.find(f: Folding, line: u64) -> Option<editor.Fold> {
+    let n = editor.first_fold(f.ranges, line)
+    if n < f.ranges.len() && f.ranges[n].first == line { return .Some(f.ranges[n]) }
+    .None
+}
+
+fn Tab.can_fold(tab: Tab, line: u64, text: str) -> bool {
+    if tab.folding.complete && tab.folding.version == tab.model.version { return tab.folding.find(line).is_some() }
+    !text.trim().is_empty() && line < tab.model.buffer.lines() && editor.indentation(tab.model.buffer.line(line + 1)) > editor.indentation(text)
+}
+
+// A user range wins if it starts inside an automatic range and ends
+// outside it. Retain the non-crossing children of the replaced range.
+fn combine_manual(mut ranges: Vec<editor.Fold>) {
+    ranges.sort_by(editor.fold_order)
+    let stack: Vec<u64> = []
+    for i in 0..ranges.len() {
+        let candidate = ranges[i]
+        while !stack.is_empty() {
+            let j = stack[stack.len() - 1]
+            let previous = ranges[j]
+            if previous.last < candidate.first {
+                let _ = stack.pop() ?? 0
+            } else if previous.first == candidate.first || previous.last < candidate.last {
+                if candidate.kind == .Manual && previous.kind != .Manual {
+                    ranges[j].last = 0
+                    let _ = stack.pop() ?? 0
+                } else {
+                    ranges[i].last = 0
+                    break
+                }
+            } else { break }
+        }
+        if ranges[i].last != 0 { stack.push(i) }
+    }
+    editor.fold_levels(mut ranges)
+}
+
+fn Tab.combine_folding(mut tab: Tab) {
+    let ranges = tab.folding.source.clone()
+    if !tab.model.manual_folds.is_empty() {
+        for fold in tab.model.manual_folds { ranges.push(fold) }
+        combine_manual(mut ranges)
+    }
+    let keep = 0u64
+    for i in 0..tab.model.folds.len() {
+        let line = tab.model.folds[i].first
+        let n = editor.first_fold(ranges, line)
+        if n < ranges.len() && ranges[n].first == line {
+            tab.model.folds[keep] = ranges[n]
+            keep += 1
+        }
+    }
+    tab.model.folds.truncate(keep)
+    tab.folding.ranges = move ranges
+    tab.folding.complete = true
+}
+
+fn Workbench.ensure_folding(mut s: Workbench, index: u64, force: bool) -> bool {
+    if index >= s.tabs.len() { return false }
+    let options = s.document_options(s.tabs[index]).editor
+    if !options.folding || !s.tabs[index].editable_source() || s.tabs[index].merge.is_some() {
+        if s.tabs[index].folding.version == 0 && s.tabs[index].model.folds.is_empty() { return false }
+        s.tabs[index].folding = Folding {}
+        s.tabs[index].model.folds.clear()
+        return true
+    }
+    let version = s.tabs[index].model.version
+    let size = s.tabs[index].model.tab_size
+    let file = s.tabs[index].language_file()
+    let catalog = s.tabs[index].folding
+    let valid = catalog.version == version && catalog.size == size && catalog.limit == options.fold_limit &&
+        catalog.language == file && !(catalog.supplied && options.indent_only)
+    if valid && catalog.complete { return false }
+    let requested = s.hover == .Gutter || s.hover is .Fold(_) || s.hover is .Sticky(_)
+    if !force && !requested && options.fold_controls != 1 && s.tabs[index].model.folds.is_empty() && catalog.scanner.is_none() { return false }
+    if !valid {
+        let rules = s.addons.fold_rules(language_id(file))
+        let scanner = editor.FoldScanner.new(s.tabs[index].model.buffer, size, rules)
+        s.tabs[index].folding = Folding { version, size, language: move file, limit: options.fold_limit, scanner: .Some(move scanner) }
+    }
+    let .Some(scanner) = std.mem.replace(mut s.tabs[index].folding.scanner, .None) else { return false }
+    let line_count = s.tabs[index].model.buffer.lines()
+    let now = s.render || force
+    if !scanner.advance(s.tabs[index].model.buffer, if now { line_count } else { 1024u64 }, if now { MAX_FILE + line_count } else { 65536u64 }) {
+        s.tabs[index].folding.scanner = .Some(move scanner)
+        return true
+    }
+    s.tabs[index].folding.source = scanner.finish(options.fold_limit)
+    s.tabs[index].combine_folding()
+    true
+}
+
+fn Workbench.refresh_folding(mut s: Workbench) -> bool {
+    if s.welcome || !s.has_file() { return false }
+    let active = s.active
+    let changed = s.ensure_folding(active, false)
+    if s.split is .Some(i) && i != active && s.ensure_folding(i, false) { changed = true }
+    changed
+}

@@ -1,0 +1,167 @@
+namespace bloodedit
+
+struct DebugPlan {
+    adapter: Program
+    kind: str
+    run: Program
+    inspector: bool = false
+    stop_on_entry: bool = false
+}
+
+fn debug_plan(home: str, language: str, program: str, root: str, name: str) -> Option<DebugPlan> needs { std.sys.Fs } {
+    let kind = if language == "python" { "debugpy" } else { language.clone() }
+    let inspector = false
+    let adapter = Program { title: kind.clone(), exe: "", dir: root.clone() }
+    if !home.is_empty() && read_config(join(home, "debug-adapters.json")) is .Some(config) &&
+        config.get_view(language) is .Some(spec) {
+        adapter.exe = string_field(spec, "command")
+        if adapter.exe.is_empty() { return .None }
+        let id = string_field(spec, "type")
+        if !id.is_empty() { kind = id.clone() }
+        if spec.get_view("args") is .Some(args) && args.is_array() {
+            for j in 0..args.len() {
+                let .Some(arg) = args.at_view(j) else { return .None }
+                adapter.args.push(arg.as_str() ?? return .None)
+            }
+        }
+    } else if kind == "debugpy" {
+        adapter.exe = if std.os.target() is .Windows { "python" } else { "python3" }
+        adapter.args = ["-I", "-m", "debugpy.adapter"]
+    } else if kind == "node" || kind == "pwa-node" || kind == "javascript" || kind == "typescript" {
+        inspector = true
+        adapter.exe = "node"
+        adapter.args = ["--inspect-brk=127.0.0.1:0", "--"]
+        kind = "node"
+    } else { return .None }
+    let run = Program { title: name.clone(), exe: program.clone(), dir: root.clone() }
+    .Some(DebugPlan { adapter: move adapter, kind: move kind, run: move run, inspector })
+}
+
+fn Workbench.debug_choices(mut s: Workbench) needs { std.sys.Fs } {
+    s.debug_plans.clear()
+    let file = if s.has_file() { s.tabs[s.active].path.clone() } else { "" }
+    let root = s.resource_root()
+    let workspace = !root.is_empty()
+    if !workspace && !file.is_empty() { root = parent(file) }
+    if root.is_empty() { return }
+    if !file.is_empty() {
+        let id = language_id(s.tabs[s.active].language_file())
+        if debug_plan(s.home, id, file, root, "Debug Current File") is .Some(plan) { s.debug_plans.push(move plan) }
+    }
+    if !workspace { return }
+    let .Some(config) = read_config(join(root, ".vscode/launch.json")) else { return }
+    let .Some(list) = config.get_view("configurations") else { return }
+    if !list.is_array() { return }
+    for i in 0..std.num.min(list.len(), 100u64) {
+        let .Some(item) = list.at_view(i) else { continue }
+        if string_field(item, "request") != "launch" { continue }
+        let name = string_field(item, "name")
+        let kind = string_field(item, "type")
+        let program = task_path(string_field(item, "program"), root, file)
+        if program.is_empty() || program.contains("\x24{") || kind.is_empty() { continue }
+        let path = if std.path.is_abs_in(std.path.host_flavor(), program) { clean(program) } else { clean(join(root, program)) }
+        let .Some(plan) = debug_plan(s.home, kind, path, root, name) else { continue }
+        plan.stop_on_entry = field(item, "stopOnEntry").as_bool() ?? false
+        let cwd = task_path(string_field(item, "cwd"), root, file)
+        if !cwd.is_empty() {
+            plan.run.dir = if std.path.is_abs_in(std.path.host_flavor(), cwd) { clean(cwd) } else { clean(join(root, cwd)) }
+        }
+        let valid = true
+        if item.get_view("args") is .Some(args) {
+            if !args.is_array() { continue }
+            for j in 0..args.len() {
+                let .Some(v) = args.at_view(j) else { valid = false; break }
+                let .Some(arg) = v.as_str() else { valid = false; break }
+                if arg.contains("\x24{command:") { valid = false; break }
+                plan.run.args.push(task_path(arg, root, file))
+            }
+        }
+        if valid { s.debug_plans.push(move plan) }
+    }
+}
+
+fn Workbench.debug_options(s: Workbench) -> Vec<Choice> {
+    let options: Vec<Choice> = []
+    for i in 0..s.debug_plans.len() {
+        let plan = s.debug_plans[i]
+        options.push(Choice { title: plan.run.title.clone(), detail: plan.run.command_line(), action: .DebugSelect(i) })
+    }
+    move options
+}
+
+fn Workbench.start_debug(mut s: Workbench) needs { std.sys.Fs } {
+    if s.debug.active {
+        if s.debug.paused { s.debug.control(.DebugStart) }
+        else { s.switch_to(.Run, false) }
+        return
+    }
+    s.debug.restart = false
+    s.debug_choices()
+    if s.debug_plans.is_empty() {
+        s.switch_to(.Run, false)
+        s.notice("No debug adapter for this file. Configure debug-adapters.json in your profile.")
+    } else if s.debug_plans.len() == 1 { s.select_debug(0) }
+    else { s.pick(.DebugConfig) }
+}
+
+fn Workbench.select_debug(mut s: Workbench, index: u64) {
+    if s.debug.active || index >= s.debug_plans.len() { return }
+    for tab in s.tabs {
+        if same_path(tab.path, s.debug_plans[index].run.exe) && tab.model.dirty() {
+            s.notice("Save your changes before starting the debugger.")
+            return
+        }
+    }
+    s.cancel()
+    s.mode = .ConfirmDebug
+    s.selected = index
+    s.first = 0
+}
+
+fn Workbench.confirm_debug(mut s: Workbench) {
+    if s.mode != .ConfirmDebug || s.selected >= s.debug_plans.len() { return }
+    let plan = s.debug_plans[s.selected].clone()
+    s.cancel()
+    let caught = s.debug.caught
+    let uncaught = s.debug.uncaught
+    let watches = if s.debug.restart { std.mem.replace(mut s.debug.watches, []) } else { [] }
+    s.debug = DebugSession { plan: .Some(move plan), start: true, caught, uncaught, watches: move watches }
+    s.switch_to(.Run, false)
+    s.panel_open(.DebugConsole, false)
+}
+
+// Keep all arguments visible for review, including long task commands.
+fn command_rows(value: str, cells: u64, mut rows: Vec<str>) {
+    let text = value.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    let at: u64 = 0
+    while at < text.len() && rows.len() < 500 {
+        let end = at + editor.display_byte(text[at..], cells, 4)
+        if end == at { break }
+        rows.push(text[at..end].clone())
+        at = end
+    }
+}
+
+fn Workbench.run_rows(s: Workbench, width: f32) -> Vec<str> {
+    let rows: Vec<str> = []
+    let cells = std.f32.max(22.0, (width - 66.0) / 7.15).to_u64()
+    let i = s.selected
+    if s.mode == .ConfirmDebug && i < s.debug_plans.len() {
+        let plan = s.debug_plans[i]
+        if plan.inspector { command_rows("Runtime  ${plan.adapter.command_line()}", cells, mut rows) }
+        else { command_rows("Adapter  ${plan.adapter.command_line()}", cells, mut rows) }
+        command_rows("Program  ${plan.run.command_line()}", cells, mut rows)
+        command_rows("Folder   ${plan.run.dir}", cells, mut rows)
+    } else if s.mode == .ConfirmRun && i < s.jobs.len() {
+        command_rows(s.jobs[i].command_line(), cells, mut rows)
+        command_rows("Folder   ${s.jobs[i].dir}", cells, mut rows)
+    }
+    move rows
+}
+
+fn run_visible(height: f32) -> u64 { std.num.clamp((std.f32.max(80.0, height - 220.0) / 20.0).to_u64(), 4u64, 15u64) }
+
+fn Workbench.scroll_confirm(mut s: Workbench, down: bool) {
+    let n = s.run_rows(std.f32.min(680.0, s.width - 44.0)).len()
+    s.first = shift_index(s.first, if down { 1.0 } else { -1.0 }, n - std.num.min(n, run_visible(s.height)))
+}

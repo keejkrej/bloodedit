@@ -1,0 +1,306 @@
+namespace bloodedit
+
+// Only read declarative contributions. No entry point, activation event,
+// extension command, workspace executable, or remote URL is evaluated.
+struct Extension {
+    id: str
+    name: str
+    publisher: str
+    version: str
+    root: str
+    description: str
+    builtin: bool
+    disabled: bool = false
+    managed: bool = false
+    languages: Vec<LanguageDeclaration> = []
+    title_width: f32 = 0.0
+    list_width: f32 = 0.0
+    list_name: str = ""
+    summary: str = ""
+    labels: Vec<str> = []
+    themes: u64 = 0
+    snippets: u64 = 0
+    grammars: u64 = 0
+}
+
+struct ThemeEntry {
+    id: str
+    label: str
+    light: bool
+    root: str
+    file: str
+}
+
+struct Snippet {
+    label: str
+    prefix: str
+    body: str
+    detail: str
+    scope: str
+    source: str
+}
+
+struct Addons {
+    items: Vec<Extension> = []
+    disabled: Vec<str> = []
+    themes: Vec<ThemeEntry> = []
+    grammars: Vec<GrammarSpec> = []
+    snippets: Vec<Snippet> = []
+    matches: Vec<u64> = []
+    filter: str = ""
+    collapsed: [bool; 3] = [false, false, false]
+    counts: [u64; 3] = [0, 0, 0]
+    gear: u64 = 0
+    bytes: u64 = 0
+}
+
+fn contribution_path(root: str, dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains(":") || rel.contains("\x00") { return .None }
+    let file = clean(join(dir, rel))
+    if !in_folder(file, root) { return .None }
+    let resolved = std.sys.Fs.resolve(file) ?? return .None
+    if !in_folder(resolved, root) { return .None }
+    .Some(move file)
+}
+
+fn joined_strings(value: std.json.Value, sep: str) -> str {
+    if !value.is_array() { return value.as_str() ?? "" }
+    let out = ""
+    for i in 0..value.len() {
+        let .Some(item) = value.at_view(i) else { continue }
+        let line = item.as_str() ?? return ""
+        if i > 0 { out.push(sep) }
+        out.push(line)
+    }
+    move out
+}
+
+fn Snippet.applies(snippet: Snippet, language: str) -> bool {
+    if snippet.scope.is_empty() || snippet.scope == language { return true }
+    for id in snippet.scope.split(",") {
+        if id.trim() == language { return true }
+    }
+    false
+}
+
+fn Addons.read_snippets(mut a: Addons, file: str, lang: str, source: str) needs { std.sys.Fs } {
+    if a.snippets.len() >= 5000 || a.bytes >= 8388608 { return }
+    let .Some(doc) = read_config(file) else { return }
+    if doc is .Object { keys, values } {
+        for j in 0..keys.len() {
+            let item = values.get(j)
+            let body = joined_strings(field(item, "body"), "\n")
+            if body.is_empty() || body.len() > 262144 { continue }
+            let prefix = joined_strings(field(item, "prefix"), "\n")
+            let label = keys.get(j)
+            let detail = joined_strings(field(item, "description"), " ")
+            let declared = if lang.is_empty() { string_field(item, "scope") } else { "" }
+            let scope = if lang.is_empty() { declared } else { lang }
+            for name in prefix.split("\n") {
+                if a.snippets.len() >= 5000 || a.bytes >= 8388608 { return }
+                if name.len() > 256 { continue }
+                a.bytes += body.len() + name.len() + label.len() + detail.len() + scope.len()
+                a.snippets.push(Snippet { label: label.clone(), prefix: name.clone(), body: body.clone(),
+                    detail: detail.clone(), scope: scope.clone(), source: source.clone() })
+            }
+        }
+    }
+}
+
+fn Addons.register(mut a: Addons, path: str, builtin: bool) -> bool needs { std.sys.Fs } {
+    if a.items.len() >= 256 { return false }
+    let root = absolute(path)
+    for installed in a.items { if same_path(root, installed.root) { return true } }
+    let .Some(doc) = read_config(join(root, "package.json")) else { return false }
+    let id = string_field(doc, "name")
+    if id.is_empty() || id.len() > 180 { return false }
+    let name = string_field(doc, "displayName")
+    if name.is_empty() || name.starts_with("%") { name = id.clone() }
+    let publisher = string_field(doc, "publisher")
+    let entry = Extension {
+        name: move name, publisher: publisher.clone(), version: string_field(doc, "version"),
+        root: root.clone(), id: "$publisher.$id", builtin, description: string_field(doc, "description")
+    }
+    entry.disabled = a.disabled.contains(entry.id)
+    entry.managed = !builtin && (field(doc, "bloodeditVSIX").as_bool() ?? false)
+    let theme_start = a.themes.len()
+    let bytes_start = a.bytes
+    let .Some(contributions) = doc.get_view("contributes") else { return false }
+    if contributions.get_view("themes") is .Some(themes) && themes.is_array() {
+        for i in 0..std.num.min(100u64, themes.len()) {
+            let .Some(spec) = themes.at_view(i) else { continue }
+            let .Some(file) = contribution_path(root, root, string_field(spec, "path")) else { continue }
+            let label = string_field(spec, "label")
+            let key = string_field(spec, "id")
+            if label.is_empty() { label = key.clone() }
+            if label.is_empty() || label.len() > 200 { continue }
+            let ui_theme = string_field(spec, "uiTheme")
+            entry.labels.push(label.clone())
+            a.themes.push(ThemeEntry { id: move key, label: move label, light: ui_theme == "vs" || ui_theme == "hc-light",
+                root: root.clone(), file: move file })
+            entry.themes += 1
+        }
+    }
+    let before = a.snippets.len()
+    if contributions.get_view("snippets") is .Some(snippets) && snippets.is_array() {
+        for i in 0..std.num.min(100u64, snippets.len()) {
+            let .Some(spec) = snippets.at_view(i) else { continue }
+            let .Some(file) = contribution_path(root, root, string_field(spec, "path")) else { continue }
+            a.read_snippets(file, string_field(spec, "language"), entry.id)
+        }
+    }
+    entry.snippets = a.snippets.len() - before
+    entry.read_languages(contributions, a.snippets.view_of()[before..])
+    a.read_grammars(mut entry, contributions)
+    if entry.themes == 0 && entry.snippets == 0 && entry.languages.is_empty() && entry.grammars == 0 { return false }
+    if entry.disabled {
+        a.themes.truncate(theme_start)
+        a.snippets.truncate(before)
+        a.bytes = bytes_start
+    }
+    a.items.push(move entry)
+    true
+}
+
+fn Addons.scan(mut a: Addons, dir: str, builtin: bool) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        if e.kind == .Dir { let _ = a.register(join(dir, e.name), builtin) }
+    }
+}
+
+fn extension_order(a: Extension, b: Extension) -> Ordering {
+    if a.builtin != b.builtin { return if a.builtin { .Greater } else { .Less } }
+    if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+}
+
+fn Extension.matches(e: Extension, term: str) -> bool {
+    if term.is_empty() { return true }
+    let label = std.text.lower("${e.name} ${e.id} ${e.description}")
+    for word in term.split(" ") {
+        if word.is_empty() { continue }
+        let ok = match word {
+            "@builtin" => e.builtin
+            "@installed" => !e.builtin
+            "@disabled" => e.disabled
+            "@enabled" => !e.disabled
+            "@category:themes" | "category:themes" => e.themes > 0
+            "@category:snippets" | "category:snippets" => e.snippets > 0
+            "@category:grammars" | "category:grammars" => e.grammars > 0
+            "@category:languages" | "category:languages" => !e.languages.is_empty()
+            _ => if word.starts_with("@id:") { std.text.lower(e.id) == word[4..] }
+                else if word.starts_with("@publisher:") { std.text.lower(e.publisher) == word[11..] }
+                else { label.contains(word) }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn Addons.grouped(a: Addons) -> bool {
+    a.filter.trim().is_empty() || std.text.lower(a.filter.trim()) == "@builtin"
+}
+
+fn Extension.group(e: Extension, empty: bool) -> u64 {
+    if empty && !e.builtin { 0 } else if e.themes > 0 { 1 } else { 2 }
+}
+
+fn Addons.search(mut a: Addons, filter: str) {
+    a.filter = filter.clone()
+    a.matches.clear()
+    a.counts = [0u64, 0u64, 0u64]
+    let term = std.text.lower(filter.trim())
+    let grouped = a.grouped()
+    if !grouped {
+        for i in 0..a.items.len() {
+            if a.items[i].matches(term) { a.matches.push(i) }
+        }
+        return
+    }
+    for group in 0..3u64 {
+        for i in 0..a.items.len() {
+            let item = a.items[i]
+            if item.group(term.is_empty()) != group || (!term.is_empty() && !item.builtin) { continue }
+            a.counts[group] += 1
+            if !a.collapsed[group] { a.matches.push(i) }
+        }
+    }
+}
+
+fn Workbench.discover(mut s: Workbench) needs { std.sys.Fs } {
+    let catalog = Addons { disabled: s.prefs.disabled_extensions.clone() }
+    if !s.home.is_empty() {
+        let folder = join(s.home, "snippets")
+        if (try std.sys.Fs.list(folder)).ok() is .Some(files) {
+            for file in files {
+                if file.kind != .File { continue }
+                let name = file.name
+                if name.ends_with(".code-snippets") { catalog.read_snippets(join(folder, name), "", "User") }
+                else if name.ends_with(".json") && name.len() > 5 {
+                    catalog.read_snippets(join(folder, name), name[0..name.len() - 5].clone(), "User")
+                }
+            }
+        }
+        catalog.scan(join(s.home, "extensions"), false)
+        let managed = join(s.home, "vsix")
+        if workspace_dir(managed, s.home) { catalog.scan(managed, false) }
+        for path in s.prefs.extension_paths { let _ = catalog.register(path, false) }
+    }
+    if !s.assets.is_empty() { catalog.scan(join(s.assets, "extensions"), true) }
+    catalog.items.sort_by(extension_order)
+    catalog.search(s.addons.filter)
+    s.addons = move catalog
+    s.grammars = GrammarCache {}
+    for i in 0..s.tabs.len() { s.detect_mode(i) }
+    s.language_top = 0
+    let name = s.theme_name.clone()
+    let _ = s.use_theme(name)
+}
+
+fn Workbench.load_extension(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    let chosen = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Load Extension Folder"), can_choose_files: false, can_choose_directories: true, allows_multiple: false
+    }) ?? { s.notice("The system file picker is unavailable."); return }
+    let .Some(paths) = chosen else { return }
+    for path in paths {
+        let root = absolute(path)
+        if !s.addons.register(root, false) { s.notice("No supported language, theme or snippet contributions found."); continue }
+        if !s.prefs.extension_paths.contains(root) { s.prefs.extension_paths.push(root.clone()); s.profile_dirty = true }
+        s.addons.items.sort_by(extension_order)
+        s.addons.search("")
+        s.language_top = 0
+        s.side = .Extensions
+        s.side_visible = true
+        s.cancel()
+        s.notice("Loaded contributions from ${base(root)}.")
+    }
+}
+
+fn Workbench.show_extension(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.addons.items.len() { return }
+    let e = s.addons.items[index]
+    let name = "Extension: ${e.name}"
+    let body = "# ${e.name}\n\n${e.id}  v${e.version}\n${e.root}\n\n${e.description}\n\n"
+    body.push("Bloodedit supports themes, snippets, languages, and JSON grammars. Extension code is disabled.\n")
+    if e.themes > 0 {
+        body.push("\n## Color Themes   (Ctrl+K Ctrl+T)\n\n")
+        for t in s.addons.themes { if t.root == e.root { body.push("- ${t.label}\n") } }
+    }
+    if e.snippets > 0 {
+        body.push("\n## Snippets   (F1 → Insert Snippet)\n\n")
+        for snippet in s.addons.snippets {
+            if snippet.source == e.id { body.push("- [${snippet.scope}] ${snippet.prefix}  ${snippet.label}\n") }
+        }
+    }
+    let root = e.root.clone()
+    s.cancel()
+    s.document(name, body, "extension")
+    if s.has_file() { s.tabs[s.active].extension = .Some(ExtensionPage { root: move root }) }
+}
+
+fn Workbench.insert_template(mut s: Workbench, range: editor.Selection, body: str) {
+    if !s.has_file() || s.tabs[s.active].readonly { return }
+    let file = s.tabs[s.active].name.clone()
+    if s.tabs[s.active].model.insert_snippet(range, body, file) { s.changed() }
+    else { s.notice("The snippet uses an unsupported transform or exceeds the size limit.") }
+}

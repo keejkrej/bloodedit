@@ -1,0 +1,133 @@
+namespace bloodedit
+
+priv fn highlight_fixture() -> Workbench {
+    let s = Workbench { welcome: false }
+    s.tabs.push(Tab { path: "/p/test.ts", name: "test.ts", model: editor.Model.new("note\nnote\nnote") })
+    s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript", current: .References, seq: 44 }
+    s.ls.highlights.enabled = true
+    s.ls.sync(s.tabs)
+    move s
+}
+
+test "symbol highlights are scoped, ordered, deduplicated and independent of references" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = highlight_fixture()
+        for _ in 0..3u64 { s.highlight_step() }
+        assert s.ls.highlights.query.id == 0
+        s.highlight_step()
+        assert s.ls.highlights.query.id == FIRST_HIGHLIGHT_REQUEST
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("textDocument/documentHighlight")
+        let response = """
+        {"id":600000000,"result":[
+          {"kind":2,"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":4}}},
+          {"kind":2,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}},
+          {"kind":3,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}},
+          {"kind":2,"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":999}}}
+        ]}
+        """
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.ls.highlights.query.jump == .NextHighlight
+        assert s.receive_language(std.json.Value.parse(response)?)
+        assert s.has_word_highlights()
+        assert s.ls.highlights.query.uses.len() == 2 && s.ls.highlights.query.uses[0].kind == 3
+        assert s.tabs[0].model.position().line == 3 && s.tabs[0].model.primary().empty()
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.tabs[0].model.position().line == 1
+        s.on_key(.F { n: 7 }, ui.Mods { shift: true })
+        assert s.tabs[0].model.position().line == 3
+        assert s.ls.current == .References && s.ls.seq == 44
+        assert s.ls.highlights.next == FIRST_HIGHLIGHT_REQUEST + 1
+        assert !s.tabs[0].model.dirty()
+    }
+}
+
+test "symbol highlights abandon stale cursor, editor version, disabled setting and cancelled request" {
+    provide { std.sys.Host } {
+        let s = highlight_fixture()
+        s.highlight_step(.NextHighlight)
+        let stale = std.json.Value.parse("{\"id\":600000000,\"result\":[]}")?
+        s.tabs[0].model.select(editor.Selection.at(6))
+        assert !s.receive_language(stale) && s.tabs[0].model.caret() == 6
+        s.highlight_step(.NextHighlight)
+        assert s.ls.highlights.query.id == FIRST_HIGHLIGHT_REQUEST + 1
+        let _ = s.tabs[0].model.insert("changed")
+        s.ls.sync(s.tabs)
+        s.highlight_step()
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("/cancelRequest")
+        assert !s.receive_language(std.json.Value.parse("{\"id\":600000001,\"result\":[]}")?)
+        s.editor_options.read(std.json.Value.parse("{\"editor.occurrencesHighlight\":\"off\"}")?)
+        s.highlight_step()
+        assert s.ls.highlights.query.sent == 0 && !s.has_word_highlights()
+        s.editor_options.read(std.json.Value.parse("{\"editor.occurrencesHighlight\":\"singleFile\"}")?)
+        s.highlight_step()
+        assert s.ls.highlights.query.sent != 0
+    }
+}
+
+test "symbol highlights validate UTF-16 ranges, reject another file and retry through standard LSP" {
+    provide { std.sys.Host } {
+        assert typescript_file_name("C:\\Users\\Me\\Some File.ts") == "c:/Users/Me/Some File.ts"
+        assert typescript_file_name("/Π/File.ts") == "/Π/File.ts"
+        let s = highlight_fixture()
+        s.tabs[0].model = editor.Model.new("😀 note")
+        s.tabs[0].model.select(editor.Selection.at(6))
+        s.ls.documents.clear()
+        s.ls.sync(s.tabs)
+        s.ls.capabilities = std.json.Value.parse("{\"executeCommandProvider\":{\"commands\":[\"typescript.tsserverRequest\"]}}")?
+        s.highlight_step(.NextHighlight)
+        let outgoing = s.ls.transport.out[s.ls.transport.out.len() - 1]
+        assert outgoing.contains("documentHighlights") && outgoing.contains("\"offset\":4")
+        let other = """
+        {"id":600000000,"result":{"command":"documentHighlights","success":true,"body":[{"file":"/p/other.ts","highlightSpans":[]}]}}
+        """
+        assert !s.receive_language(std.json.Value.parse(other)?)
+        s.highlight_step()
+        assert s.ls.highlights.query.id == FIRST_HIGHLIGHT_REQUEST + 1
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("textDocument/documentHighlight")
+        let response = """
+        {"id":600000001,"result":[
+           {"kind":2,"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}}},
+           {"kind":2,"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}}}
+        ]}
+        """
+        assert s.receive_language(std.json.Value.parse(response)?)
+        assert s.ls.highlights.query.uses.len() == 1 && s.ls.highlights.query.uses[0].span.anchor == 5
+    }
+}
+
+test "symbol highlights navigate whole words without a provider and unfold the target" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let s = Workbench { welcome: false }
+        s.tabs.push(Tab { path: "/p/note.blood", name: "note.blood", model: editor.Model.new("note\nnotes Note\n  note") })
+        s.tabs[0].model.folds.push(editor.Fold { first: 2, last: 3 })
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.tabs[0].model.folds.is_empty()
+        assert s.tabs[0].model.position() == editor.Position { line: 3, column: 3 }
+        s.on_key(.F { n: 7 }, ui.Mods { shift: true })
+        assert s.tabs[0].model.position() == editor.Position {}
+        assert !s.tabs[0].model.dirty()
+    }
+}
+
+test "symbol highlights retry invalidated results and keep a queued F7 through indexing" {
+    provide { std.sys.Host } {
+        let s = highlight_fixture()
+        s.highlight_step(.NextHighlight)
+        let busy = std.json.Value.parse("{\"id\":600000000,\"error\":{\"code\":-32801,\"message\":\"Content modified\"}}")?
+        assert !s.receive_language(busy)
+        assert !s.ls.highlights.query.complete && s.ls.highlights.query.jump == .NextHighlight
+        for _ in 0..5u64 { s.highlight_step() }
+        assert s.ls.highlights.query.id == 0
+        s.highlight_step()
+        assert s.ls.highlights.query.id == FIRST_HIGHLIGHT_REQUEST + 1
+        let available = """
+        {"id":600000001,"result":[
+          {"kind":3,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}},
+          {"kind":2,"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":4}}}
+        ]}
+        """
+        assert s.receive_language(std.json.Value.parse(available)?)
+        assert s.tabs[0].model.position().line == 3 && s.ls.highlights.query.jump == .None
+        assert s.ls.current == .References && s.ls.seq == 44
+    }
+}

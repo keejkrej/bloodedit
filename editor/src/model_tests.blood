@@ -1,0 +1,47 @@
+namespace editor
+
+test "typing coalesces but save points and divergent history remain distinct" {
+    let m = Model.new("Here")
+    assert !m.dirty()
+    m.goto(Position { column: 99 })
+    assert m.insert("!", true) && m.insert("!", true)
+    m.mark_saved()
+    assert m.insert("x", true) && m.dirty()
+    let rev = m.version
+    assert m.undo()
+    assert m.version > rev && !m.dirty() && m.buffer.text() == "Here!!"
+    assert m.undo() && m.dirty() && m.buffer.text() == "Here"
+    assert m.redo() && !m.dirty()
+    assert m.caret() == 6 && m.insert(".", true)
+    assert !m.redo() && m.dirty()
+    assert m.buffer.text() == "Here!!."
+}
+
+test "multi-cursor splice is atomic and restores direction and selections" {
+    let m = Model.new("α old\nold")
+    m.select(Selection { anchor: 6, caret: 3 })
+    assert m.add_cursor(Selection { anchor: 7, caret: 10 })
+    assert m.insert("🔴")
+    assert m.buffer.text() == "α 🔴\n🔴"
+    assert m.primary() == Selection.at(7)
+    assert m.selections[1] == Selection.at(12)
+    assert m.undo() && m.primary().caret == 3 && m.primary().anchor == 6
+    assert m.buffer.text() == "α old\nold"
+    assert m.redo()
+    let edits: Vec<Edit> = [Edit { lo: 0, hi: 2, text: "" }, Edit { lo: 2, hi: 4, text: "bad" }]
+    assert !m.apply(move edits)
+    assert m.buffer.text() == "α 🔴\n🔴"
+}
+
+test "format changes dirty the model without touching the text" {
+    let data = std.bytes.of_str("a\r\nb")
+    let m = Model.open(data, .LF)?
+    assert !m.dirty() && m.bytes() == data
+    m.eol = .LF
+    assert m.dirty() && m.bytes() == std.bytes.of_str("a\nb")
+    m.mark_saved()
+    m.encoding = .Utf8Bom
+    assert m.dirty()
+    m.encoding = .Utf8
+    assert !m.dirty()
+}

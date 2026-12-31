@@ -1,0 +1,77 @@
+namespace bloodedit
+
+fn node_tick(mut s: Workbench, mut host: DebugHost) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let _ = s.pump_debug(mut host, 5000000)
+    s.debug.active
+}
+
+test "Node Inspector launch, line breakpoint, locals, expansion, evaluate, next and exit" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        if std.sys.Env.var("BLOODEDIT_TEST_NODE").is_none() { std.r#test.skip("Set BLOODEDIT_TEST_NODE to enable local Node.js tests"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-node")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let entry = join(root, "fixture Ω.js")
+        std.sys.Fs.write(entry, std.bytes.of_str("function sum(a, b) {\n  const note = { value: a + b };\n  const doubled = note.value * 2;\n  return doubled;\n}\nconsole.log('answer:', sum(2, 3));\n"))?
+        let s = Workbench {}
+        assert s.open_file(entry)
+        s.command(.Breakpoint(3))
+        let host = DebugHost {}
+        defer host.close()
+        s.on_key(.F { n: 5 }, ui.Mods {})
+        assert s.mode == .ConfirmDebug && !s.debug.active && !s.debug.start
+        assert s.debug_plans[0].inspector && s.debug_plans[0].adapter.exe == "node"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.debug.start && s.mode == .Normal
+        let expanded = false
+        let found = false
+        for _ in 0..350u64 {
+            if !node_tick(mut s, mut host) { break }
+            for i in 0..s.debug.variables.len() {
+                let v = s.debug.variables[i]
+                if v.name == "value" && v.value == "5" { found = true }
+                if !expanded && v.name == "note" && v.ref_id > 0 {
+                    s.command(.Variable(i))
+                    expanded = true
+                    break
+                }
+            }
+            if found { break }
+        }
+        if !found {
+            std.sys.Stdio.eprintln("Paused=${s.debug.paused} expanded=$expanded status=${s.debug.status} started=${host.adapter.started} points=${host.adapter.points.len()}")
+            for point in host.adapter.points { std.sys.Stdio.eprintln("point=${point.id}") }
+            for line in s.debug.console { std.sys.Stdio.eprintln(line) }
+            for f in s.debug.frames { std.sys.Stdio.eprintln("${f.name} ${f.file}:${f.line}") }
+            for v in s.debug.variables { std.sys.Stdio.eprintln("${v.name} ${v.value}") }
+        }
+        assert s.debug.active && s.debug.paused && found
+        assert s.debug.frames[0].name == "sum" && same_path(s.debug.frames[0].file, entry)
+        assert s.debug.frames[0].line == 3 && s.breaks[0].verified
+        s.command(.DebugRepl)
+        s.on_text("note.value + 7")
+        s.on_key(.Enter, ui.Mods {})
+        for _ in 0..500u64 { if !node_tick(mut s, mut host) || s.debug.console.contains("12") { break } }
+        assert s.debug.console.contains("12")
+        s.on_key(.F { n: 10 }, ui.Mods {})
+        for _ in 0..500u64 {
+            if !node_tick(mut s, mut host) || (!s.debug.frames.is_empty() && s.debug.frames[0].line == 4) { break }
+        }
+        assert s.debug.paused && s.debug.frames[0].line == 4
+        s.command(.DebugStart)
+        for _ in 0..900u64 { if !node_tick(mut s, mut host) { break } }
+        assert !s.debug.active && s.debug.done && s.debug.console.contains("answer: 10")
+        assert s.debug.console.contains("Process exited with code 0.")
+    }
+}
+
+test "Node Inspector delegates only explicit frame evaluation and keeps getters lazy" {
+    let a = NodeAdapter {}
+    a.accept(std.json.Value.parse("{\"seq\":1,\"command\":\"variables\",\"arguments\":{\"variablesReference\":1}}")?)
+    assert a.outgoing.is_empty()
+    let props = std.json.Value.parse("[{\"name\":\"costly\",\"get\":{\"type\":\"function\"}},{\"name\":\"zero\",\"value\":{\"type\":\"number\",\"value\":0}}]")?
+    let text = a.properties(props)
+    assert text.contains("<getter>") && text.contains("\"value\":\"0\"") && a.outgoing.is_empty()
+    a.accept(std.json.Value.parse("{\"seq\":2,\"command\":\"evaluate\",\"arguments\":{\"expression\":\"abc\",\"frameId\":1}}")?)
+    assert a.outgoing.is_empty() && a.incoming.len() == 2
+}

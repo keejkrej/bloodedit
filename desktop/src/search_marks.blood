@@ -1,0 +1,284 @@
+namespace bloodedit
+
+@derive(Copy)
+struct SearchMark { line: u64, last: u64 = 0, selection: editor.Selection }
+
+fn result_order(a: Choice, b: Choice) -> Ordering {
+    if a.group != b.group { return a.group.cmp(b.group) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    a.ordinal.cmp(b.ordinal)
+}
+
+fn Workspace.match_file(mut work: Workspace, query: editor.Query, file: str, rel: str, text: str) {
+    if work.results.len() >= RESULT_LIMIT { return }
+    let hits = query.collect(text, RESULT_LIMIT - work.results.len())
+    if hits.is_empty() { return }
+    work.matched += 1
+    let b = editor.Buffer.new(text)
+    let group = std.text.lower(rel.replace("\\", "/"))
+    for j in 0..hits.len() {
+        let h = hits[j]
+        let pos = b.position(h.lo())
+        let start = b.start(pos.line)
+        // Avoid allocating a complete minified line for every match.
+        let lo = h.lo().saturating_sub(128)
+        if lo < start { lo = start }
+        while lo > start && !b.boundary(lo) { lo -= 1 }
+        let hi = std.num.min(b.end(pos.line), h.lo() + 256)
+        while hi > lo && !b.boundary(hi) { hi -= 1 }
+        let line = b.slice(lo, hi)
+        let (preview, before) = excerpt(line, h.lo() - lo, 250)
+        work.results.push(Choice {
+            title: move preview, path: file.clone(), detail: rel.clone(), group: group.clone(), pos
+            before, length: h.hi() - h.lo(), ordinal: j, group_size: hits.len()
+        })
+    }
+}
+
+fn Workbench.refresh_marks(mut s: Workbench, index: u64) {
+    if index >= s.tabs.len() || s.tabs[index].search_page.is_some() { return }
+    s.tabs[index].search_marks.clear()
+    if s.work.results.is_empty() || s.tabs[index].path.is_empty() || s.tabs[index].readonly { return }
+    let path = s.tabs[index].path
+    let b = s.tabs[index].model.buffer
+    let markers: Vec<SearchMark> = []
+    let i: u64 = 0
+    while i < s.work.results.len() {
+        let first = i
+        let hit_path = s.work.results[i].path
+        while i < s.work.results.len() && s.work.results[i].path == hit_path { i += 1 }
+        if !same_path(hit_path, path) { continue }
+        for j in first..i {
+            let item = s.work.results[j]
+            if item.pos.line > b.lines() { break }
+            let start = b.offset(item.pos)
+            let end = start + item.length
+            if !b.boundary(end) { continue }
+            markers.push(SearchMark { line: item.pos.line, last: result_end_line(b, item), selection: editor.Selection { anchor: start, caret: end } })
+        }
+        break
+    }
+    s.tabs[index].search_marks = move markers
+}
+
+fn Workbench.edit_search(mut s: Workbench, index: u64) {
+    if s.work.query.is_none() || index >= s.tabs.len() || s.tabs[index].path.is_empty() { return }
+    s.tabs[index].search_marks.clear()
+    s.tabs[index].search_pending = true
+    s.search_due = s.now_ns + 165000000
+}
+
+struct PendingSearch { index: u64, relative: str }
+
+// Re-query only edited files, and remove their previous results in a single
+// pass. Keep dismissed matches in unrelated files out of the result set.
+fn Workbench.refresh_edited_results(mut s: Workbench) {
+    s.search_due = 0
+    if s.work.canceled || s.work.query.is_none() { return }
+    if s.index_busy() || s.mode == .Review {
+        s.search_due = s.now_ns + 165000000
+        return
+    }
+    let pending: Vec<PendingSearch> = []
+    let changed = Set.new<str>()
+    for i in 0..s.tabs.len() {
+        if !s.tabs[i].search_pending { continue }
+        s.tabs[i].search_pending = false
+        let path = s.tabs[i].path
+        let key = git_key(path)
+        if path.is_empty() || s.tabs[i].readonly || changed.contains(key) { continue }
+        let relative = if s.work.from_tabs { join(s.quick_folder(path), base(path)) } else { s.tree.relative(path) }
+        if !s.work.from_tabs {
+            let member = if s.tree.grouped() { s.work.seen.contains(key) } else { s.work.seen.contains(indexed_relative(relative)) }
+            if !member || !s.tree.in_workspace(path) { continue }
+        }
+        if !s.work.matches_source(s.tree, path, relative) { continue }
+        let _ = changed.insert(move key)
+        pending.push(PendingSearch { index: i, relative: move relative })
+    }
+    if pending.is_empty() { return }
+    let .Some(query) = std.mem.replace(mut s.work.query, .None) else { return }
+    let old = std.mem.replace(mut s.work.results, [])
+    let remove = false
+    let last = ""
+    for item in move old {
+        if item.path != last {
+            last = item.path.clone()
+            remove = changed.contains(git_key(last))
+            if remove { s.work.matched = s.work.matched.saturating_sub(1) }
+        }
+        if !remove { s.work.results.push(move item) }
+    }
+    for update in pending {
+        let tab = s.tabs[update.index]
+        s.work.match_file(query, tab.path, update.relative, tab.model.buffer.text())
+    }
+    s.work.query = .Some(move query)
+    s.work.results.sort_by(result_order)
+    s.work.rebuild_rows()
+    s.selected = std.num.min(s.selected, s.work.results.len().saturating_sub(1))
+    for update in pending { s.refresh_marks(update.index) }
+}
+
+fn paint_result_marks(tab: Tab, marks: [SearchMark], l: Layout, map: RowProjection, first: u64, last: u64, mut p: Surface) {
+    if marks.len == 0 { return }
+    let count = map.total(tab.model.buffer.lines())
+    let h = l.content.h / (count + l.rows - 1).to_f32()
+    let color = if p.t.light { 0x87bbdfu32 } else { 0x285065u32 }
+    let previous: u64 = 0
+    for mark in marks {
+        let end = map.row(std.num.max(mark.line, mark.last))
+        if end <= previous { continue }
+        let begin = std.num.max(map.row(mark.line), previous + 1)
+        previous = end
+        let y = l.content.y + (begin - 1).to_f32() * h
+        let size = (end - begin + 1).to_f32() * h
+        p.box(rect(l.area.x + l.area.w - 10.0, y, 5.0, std.f32.max(3.0, size)), color)
+        if l.map_w > 0.0 && end >= first && begin <= last {
+            let from = std.num.max(begin, first)
+            let height = (std.num.min(end, last) - from + 1).to_f32() * 2.0
+            p.box(rect(l.content.x + l.content.w, l.content.y + (from - first).to_f32() * 2.0, l.map_w, height), color, 0.0, 0, 0.5)
+        }
+    }
+}
+
+// Resolve visible text widths in the host loop. Paint remains a pure scene
+// description, and widths do not have to be recomputed on cursor blink.
+fn Workbench.measure_labels(mut s: Workbench) -> bool needs { ui.WindowHost } {
+    let labels = language_picker(s.mode) || s.mode == .QuickOpen || s.mode == .Switcher || s.mode == .OpenRecent || s.mode == .HistoryFiles || s.mode == .HistoryEntries || s.mode == .Symbols || s.mode == .AllSymbols
+    let matches = s.side_visible && s.side == .Search && !s.work.results.is_empty()
+    let refs = s.side_visible && s.side == .References && !s.refs.list.results.is_empty()
+    let source = s.side_visible && s.side == .Source && s.repo.ready
+    let extensions = s.side_visible && s.side == .Extensions
+    if !labels && !matches && !refs && !source && !s.in_refactor() && !extensions && !s.has_file() { return false }
+    let meter = TextMeter { host: s.host }
+    let changed = false
+    if s.mode == .References {
+        let visible = std.num.max(4u64, (s.height / ROW).to_u64())
+        let last = std.num.min(s.peek.rows.len(), s.peek.scroll + visible)
+        for i in s.peek.scroll..last {
+            let g = s.peek.rows[i].group
+            if g >= s.peek.groups.len() || s.peek.groups[g].name_width > 0.0 { continue }
+            let file = s.peek.groups[g].file
+            let title = meter.measure(base(file), 13.0, ui.FACE_REGULAR)
+            let folder = meter.measure(parent(file), 11.7, ui.FACE_REGULAR)
+            s.peek.groups[g].name_width = std.f32.max(1.0, title)
+            s.peek.groups[g].folder_width = folder
+            changed = true
+        }
+    }
+    if s.mode == .QuickFix {
+        for i in s.fixes.first..std.num.min(s.fixes.first + 12, s.fixes.items.len()) {
+            if s.fixes.items[i].width > 0.0 { continue }
+            let width = meter.measure(s.fixes.items[i].title, 13.0, ui.FACE_REGULAR)
+            s.fixes.items[i].width = std.f32.max(1.0, width)
+            changed = true
+        }
+    }
+    if s.panel_visible && s.panel == .Problems && !s.problems.table {
+        let list = s.problem_rows()
+        let top = std.num.min(s.problem_top, list.len())
+        for at in top..std.num.min(top + 128, list.len()) {
+            let r = list[at]
+            if r.count != 0 || r.related != 0 || s.tabs[r.tab].issues[r.local].message_width > 0.0 { continue }
+            let message = single_line(s.tabs[r.tab].issues[r.local].text)
+            let width = meter.measure(message, 13.0, ui.FACE_REGULAR)
+            s.tabs[r.tab].issues[r.local].message_width = std.f32.max(1.0, width)
+            changed = true
+        }
+    }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].lenses.measure { s.tabs[i].lenses.measure_labels(mut meter); changed = true }
+        if s.tabs[i].measured_label == s.tabs[i].name { continue }
+        let name = s.tabs[i].name.clone()
+        s.tabs[i].label_width = meter.measure(name, 13.0, ui.FACE_REGULAR)
+        s.tabs[i].measured_label = move name
+        changed = true
+    }
+    if labels {
+        let stop = std.num.min(s.choices.len(), s.first + s.max_choices())
+        for i in s.first..stop {
+            if s.choices[i].title_width > 0.0 { continue }
+            let width = meter.measure(s.choices[i].title, 13.0, ui.FACE_REGULAR)
+            s.choices[i].title_width = std.f32.max(1.0, width)
+            changed = true
+        }
+    }
+    if source {
+        let side = s.dimensions().sidebar
+        if s.repo.measure_source(mut meter, side) { changed = true }
+    }
+    if extensions {
+        let start = s.language_top
+        let width = s.dimensions().sidebar.w - ACTIVITY - 90.0
+        let end = std.num.min(s.addons.matches.len(), start + 3 + (s.height / 72.0).to_u64())
+        for i in start..end {
+            let at = s.addons.matches[i]
+            if s.addons.items[at].measure_extension(mut meter, width) { changed = true }
+        }
+    }
+    if matches && s.work.measure_matches(mut meter, s.height) { changed = true }
+    if refs && s.refs.list.measure_matches(mut meter, s.height) { changed = true }
+    if s.in_refactor() && s.measure_refactor(mut meter) { changed = true }
+    changed
+}
+
+fn Workspace.measure_matches(mut w: Workspace, mut meter: TextMeter, height: f32) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let capacity = std.num.max(4u64, (height / ROW).to_u64())
+    let end_row = std.num.min(w.rows.len(), w.top + capacity)
+    for i in w.top..end_row {
+        let j = w.rows[i].index
+        if w.rows[i].kind == .File && w.results[j].file_width == 0.0 {
+            let width = meter.measure(base(w.results[j].path), 13.0, ui.FACE_REGULAR)
+            w.results[j].file_width = std.f32.max(1.0, width)
+            changed = true
+        }
+        if w.rows[i].kind != .Match { continue }
+        if w.results[j].title_width > 0.0 { continue }
+        let hit = w.results[j]
+        let text = hit.title
+        let end = std.num.min(text.len(), hit.before + hit.length)
+        while end > hit.before && !text.is_char_boundary(end) { end -= 1 }
+        let left = meter.measure(text[0..hit.before].clone(), 13.0, ui.FACE_REGULAR)
+        let width = meter.measure(text[hit.before..end].clone(), 13.0, ui.FACE_REGULAR)
+        w.results[j].match_left = left
+        w.results[j].match_width = width
+        w.results[j].title_width = 1.0
+        changed = true
+    }
+    changed
+}
+
+test "Search lists by folder and filename, measures matches and refreshes the changed unsaved editor" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-live-search")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let a = join(home, "a.txt")
+        let b = join(home, "README.md")
+        std.sys.Fs.write(a, std.bytes.of_str("find\n"))?
+        std.sys.Fs.write(b, std.bytes.of_str("🙂 find and find\n"))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(b)
+        s.command(.SearchFiles)
+        s.on_text("find")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 3 && s.work.results[0].path == a
+        assert s.tabs[0].search_marks.len() == 2 && s.tabs[0].search_marks[0].selection.lo() == 5
+        assert s.measure_labels() && !s.measure_labels()
+        assert s.work.results[2].match_left > s.work.results[1].match_left && s.work.results[2].match_width > 0.0
+        s.command(.DismissResult(0))
+        s.command(.Result(0))
+        assert s.tabs[0].model.selected() == "find"
+        s.on_text("replacement")
+        assert s.search_due > 0 && s.tabs[0].search_marks.is_empty()
+        handle(mut s, .RefreshResults)
+        assert s.work.results.len() == 1 && s.work.results[0].path == b
+        assert s.tabs[0].search_marks.len() == 1
+        assert s.tabs[0].search_marks[0].selection.lo() == 21
+        s.command(.DismissGroup(0))
+        assert s.tabs[0].search_marks.is_empty()
+        assert std.sys.Fs.read(b)? == std.bytes.of_str("🙂 find and find\n")
+    }
+}

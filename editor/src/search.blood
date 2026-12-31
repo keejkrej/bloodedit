@@ -1,0 +1,85 @@
+namespace editor
+
+@derive(Copy, Eq)
+pub struct FindOptions {
+    pub sensitive: bool = false
+    pub word: bool = false
+    pub regexp: bool = false
+    pub preserve: bool = false
+}
+
+pub struct Query { priv matcher: regex.Matcher, priv regexp: bool, priv preserve: bool }
+
+pub fn Query.compile(needle: str, opts: FindOptions) -> Option<Query> {
+    if needle.is_empty() || needle.len() > 4096 { return .None }
+    let pattern = if opts.sensitive { "(?m)" } else { "(?im)" }
+    if opts.regexp { pattern.push(needle) } else {
+        for cp in needle.chars() {
+            if cp < 128 && "\\.^$|?*+()[]{}".contains(needle_char(cp)) { pattern.push("\\") }
+            if std.text.Char.check(cp) is .Some(c) { pattern.push_char(c) }
+        }
+    }
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { word: opts.word, budget: .Runtime }) ?? return .None
+    .Some(Query { matcher: move matcher, regexp: opts.regexp, preserve: opts.preserve })
+}
+
+priv fn needle_char(cp: u32) -> str {
+    let c = ""
+    if std.text.Char.check(cp) is .Some(ch) { c.push_char(ch) }
+    move c
+}
+
+pub fn Query.collect(q: Query, hay: str, limit: u64, scope: Option<Selection> = .None) -> Vec<Selection> {
+    let hits: Vec<Selection> = []
+    let area = scope ?? Selection { caret: hay.len() }
+    let at = area.lo()
+    if at > hay.len() || !hay.is_char_boundary(at) { return move hits }
+    let end = std.num.min(area.hi(), hay.len())
+    while at <= end && hits.len() < limit {
+        let .Some(s) = regex.find_at(q.matcher, hay, at) else { break }
+        if s.hi > end { break }
+        if hay.is_char_boundary(s.lo) && hay.is_char_boundary(s.hi) {
+            hits.push(Selection { anchor: s.lo, caret: s.hi })
+        }
+        at = s.hi
+        if at == s.lo {
+            if at == hay.len() { break }
+            at += 1
+        }
+        while at < hay.len() && !hay.is_char_boundary(at) { at += 1 }
+    }
+    move hits
+}
+
+pub fn Model.replace_all(mut m: Model, q: Query, replacement: str, scope: Option<Selection> = .None) -> u64 {
+    let text = m.buffer.text()
+    let hits = q.collect(text, 100001, scope)
+    if hits.is_empty() || hits.len() > 100000 || replacement.len() > 67108864 / hits.len() { return 0 }
+    let changes: Vec<Edit> = []
+    let remaining: u64 = 67108864
+    for h in hits {
+        let .Some(value) = q.replacement(text, h, replacement) else { return 0 }
+        if value.len() > remaining { return 0 }
+        remaining -= value.len()
+        changes.push(Edit { lo: h.lo(), hi: h.hi(), text: move value })
+    }
+    if !m.apply(move changes) { m.selections.truncate(1); return 0 }
+    m.selections.truncate(1)
+    m.past[m.past.len() - 1].after.truncate(1)
+    hits.len()
+}
+
+test "literal find, case and whole word, multiline regex and empty advancement" {
+    let m = Model.new("yes a+b YES\nyesterday yes\n😻")
+    let .Some(q) = Query.compile("yes", FindOptions { word: true }) else { assert false; return }
+    assert m.replace_all(q, "no") == 3
+    assert m.buffer.text() == "no a+b no\nyesterday no\n😻"
+    assert m.undo()
+    let .Some(q2) = Query.compile("a+b", FindOptions {}) else { assert false; return }
+    assert q2.collect(m.buffer.text(), 50).len() == 1
+    let .Some(q3) = Query.compile("^", FindOptions { regexp: true }) else { assert false; return }
+    assert q3.collect(m.buffer.text(), 50).len() == 3
+    let .Some(q4) = Query.compile("yes", FindOptions { sensitive: true }) else { assert false; return }
+    assert q4.collect(m.buffer.text(), 50).len() == 3
+    assert Query.compile("[", FindOptions { regexp: true }).is_none()
+}

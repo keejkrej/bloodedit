@@ -1,0 +1,185 @@
+namespace bloodedit
+
+// Preserve opaque diagnostic codes and data for textDocument/codeAction.
+// A very large diagnostic can still appear in Problems without being echoed.
+fn limited_diagnostic(diagnostic: std.json.Value) -> str {
+    let encoded = diagnostic.encode()
+    if encoded.len() > 16384 { "" } else { move encoded }
+}
+
+fn action_request(tab: Tab, uri: str, action: Action) -> str {
+    let sel = tab.model.primary()
+    let start = tab.model.buffer.position(sel.lo())
+    let end = tab.model.buffer.position(sel.hi())
+    let diagnostics = ""
+    for issue in tab.issues {
+        if issue.diagnostic.is_empty() || issue.pos.line > end.line || issue.end.line < start.line { continue }
+        if diagnostics.len() >= 262144 { break }
+        if !diagnostics.is_empty() { diagnostics.push(",") }
+        diagnostics.push(issue.diagnostic)
+    }
+    let only = if action == .OrganizeImports { ",\"only\":[\"source.organizeImports\"]" } else { "" }
+    let range = "{\"start\":${wire_position(start)},\"end\":${wire_position(end)}}"
+    "{\"textDocument\":{\"uri\":$uri},\"range\":$range,\"context\":{\"diagnostics\":[$diagnostics],\"triggerKind\":1$only}}"
+}
+
+fn Workbench.begin_fix_review(mut s: Workbench, title: str, value: std.json.Value) -> bool needs { std.sys.Fs } {
+    s.review.clear()
+    if !s.rename_changes(value, true) {
+        s.review.clear()
+        s.notice("Cannot apply this action. Only valid workspace text edits can be reviewed.")
+        return false
+    }
+    s.review_atomic = true
+    s.review_title = title.clone()
+    s.show_refactor()
+    true
+}
+
+priv fn action_group(kind: str) -> str {
+    if kind.starts_with("refactor.rewrite") { "Rewrite" }
+    else if kind.starts_with("refactor.move") { "Move" }
+    else if kind.starts_with("refactor.extract") { "Extract" }
+    else if kind.starts_with("refactor.inline") { "Inline" }
+    else if kind.starts_with("refactor") { "Refactor" }
+    else if kind.starts_with("source") { "Source Action" }
+    else { "Quick Fix" }
+}
+
+fn LanguageClient.tsserver_request(c: LanguageClient) -> bool {
+    if !shares_server(c.language, "typescript") { return false }
+    let commands = field(field(c.capabilities, "executeCommandProvider"), "commands")
+    for i in 0..commands.len() {
+        if commands.at_view(i) is .Some(entry) && entry.as_str() == .Some("typescript.tsserverRequest") { return true }
+    }
+    false
+}
+
+// Use only the edit-producing TypeScript API. The server's applyRefactoring
+// command calls ensureFile before the client can review a proposed file.
+fn Workbench.supported_refactor(s: Workbench, item: std.json.Value) -> bool {
+    if !s.has_file() || !s.ls.tsserver_request() { return false }
+    let command = field(item, "command")
+    if string_field(command, "command") != "_typescript.applyRefactoring" { return false }
+    let args = field(command, "arguments")
+    if !args.is_array() || args.len() != 1 { return false }
+    let .Some(refactor) = args.at_view(0) else { return false }
+    let target = string_field(refactor, "file")
+    same_path(target, s.tabs[s.active].path) && !string_field(refactor, "refactor").is_empty()
+}
+
+fn Workbench.action_results(mut s: Workbench, list: std.json.Value, action: Action) needs { std.sys.Fs } {
+    let offers: Vec<CodeFix> = []
+    let provider = field(s.ls.capabilities, "codeActionProvider")
+    let resolve = field(provider, "resolveProvider").as_bool() ?? false
+    if list.is_array() {
+        for i in 0..std.num.min(list.len(), 100u64) {
+            let item = list.at(i) ?? continue
+            if !item.is_object() || item.get_view("disabled").is_some() { continue }
+            let title = limited(single_line(string_field(item, "title")), 190)
+            let kind = string_field(item, "kind")
+            if title.is_empty() { continue }
+            if action == .OrganizeImports && !kind.starts_with("source.organizeImports") { continue }
+            if action == .QuickFix && kind.starts_with("source.") { continue }
+            if !field(item, "edit").is_object() && !s.supported_refactor(item) &&
+                !(resolve && item.get_view("data").is_some() && item.get_view("command").is_none()) { continue }
+            offers.push(CodeFix { title: move title, group: action_group(kind), server: move item })
+        }
+    }
+    if action == .OrganizeImports && offers.len() == 1 {
+        let item = offers[0].server.clone()
+        s.resolved_fix(item)
+    } else {
+        s.present_fixes(move offers, action)
+    }
+}
+
+fn Workbench.resolved_fix(mut s: Workbench, item: std.json.Value) needs { std.sys.Fs } {
+    let title = limited(single_line(string_field(item, "title")), 190)
+    if item.get_view("edit") is .Some(edit) && edit.is_object() {
+        let _ = s.begin_fix_review(title, edit)
+        return
+    }
+    if s.supported_refactor(item) {
+        let command = field(item, "command")
+        s.ls.fix_title = title.clone()
+        let args = field(command, "arguments").at(0) ?? return
+        s.ls.fix_payload = "{\"command\":\"typescript.tsserverRequest\",\"arguments\":[\"getEditsForRefactor\",${args.encode()},{\"expectsResult\":true}]}"
+        s.ls.pending = .RunRefactor
+        s.ls.ticks = 0
+        return
+    }
+    s.notice("No supported text edit was returned for this action.")
+}
+
+// TypeScript's protocol counts lines and offsets from 1. Its synthetic
+// creation edit uses 0:0, which is invalid for any existing document.
+fn typescript_position(loc: std.json.Value, new_file: bool) -> Option<editor.Position> {
+    let line = number_field(loc, "line") ?? return .None
+    let column = number_field(loc, "offset") ?? return .None
+    if new_file {
+        if line != 0 || column != 0 { return .None }
+        return .Some(editor.Position {})
+    }
+    if line == 0 || column == 0 || line > 2147483647 || column > 2147483647 { return .None }
+    .Some(editor.Position { line, column })
+}
+
+// The TypeScript protocol sometimes describes a deletion through the
+// trailing LF as one column past the line end. The server sees LF text
+// from didOpen. Never round a surrogate or clamp an out-of-range edit.
+fn refactor_offset(m: editor.Model, pos: editor.Position, end: bool) -> Option<u64> {
+    let at = m.buffer.offset(pos)
+    let actual = m.buffer.position(at)
+    if actual == pos { return .Some(at) }
+    if end && actual.line == pos.line && pos.line < m.buffer.lines() && actual.column + 1 == pos.column &&
+        at == m.buffer.end(pos.line) { return .Some(at + 1) }
+    .None
+}
+
+fn refactor_edits(m: editor.Model, list: std.json.Value, new_file: bool) -> Option<Vec<editor.Edit>> {
+    let edits: Vec<editor.Edit> = []
+    for j in 0..list.len() {
+        let .Some(edit) = list.at_view(j) else { return .None }
+        let start = typescript_position(field(edit, "start"), new_file) ?? return .None
+        let end = typescript_position(field(edit, "end"), new_file) ?? return .None
+        let lo = refactor_offset(m, start, false) ?? return .None
+        let hi = refactor_offset(m, end, true) ?? return .None
+        let text = field(edit, "newText").as_str() ?? return .None
+        if lo > hi { return .None }
+        edits.push(editor.Edit { lo, hi, text: editor.normalized(text) })
+    }
+    .Some(move edits)
+}
+
+fn Workbench.add_refactor(mut s: Workbench, target: std.json.Value) -> bool needs { std.sys.Fs } {
+    let path = clean(string_field(target, "fileName"))
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || !in_folder(path, s.ls.root) { return false }
+    let .Some(changes) = target.get_view("textChanges") else { return false }
+    if !changes.is_array() || changes.len() == 0 || changes.len() > 50000 { return false }
+    let first = changes.at(0) ?? return false
+    let new_file = number_field(field(first, "start"), "line") == .Some(0)
+    if new_file && changes.len() != 1 { return false }
+    s.propose_edits(path, changes, .None, if new_file { .New } else { .Existing }, true)
+}
+
+fn Workbench.refactor_result(mut s: Workbench, result: std.json.Value) needs { std.sys.Fs } {
+    let changes = field(field(result, "body"), "edits")
+    if string_field(result, "command") != "getEditsForRefactor" || !(field(result, "success").as_bool() ?? false) ||
+        !changes.is_array() || changes.len() == 0 || changes.len() > 128 {
+        s.notice("The language server did not propose a text edit.")
+        return
+    }
+    s.review.clear()
+    for i in 0..changes.len() {
+        let target = changes.at(i) ?? .Null
+        if !s.add_refactor(target) {
+            s.review.clear()
+            s.notice("One of the proposed files or text edits is no longer valid. No changes applied.")
+            return
+        }
+    }
+    s.review_title = s.ls.fix_title.clone()
+    s.review_atomic = true
+    s.show_refactor()
+}

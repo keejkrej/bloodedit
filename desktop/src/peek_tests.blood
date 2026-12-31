@@ -1,0 +1,66 @@
+namespace bloodedit
+
+test "Peek Definition follows local aliased imports, previews dirty tabs and opens the result aside" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-peek")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let a = join(home, "a.ts")
+        let b = join(home, "b.ts")
+        let code = "import type { Foo as Bar } from './b.js';\nconst item: Bar = { id: 1 };\n"
+        std.sys.Fs.write(a, std.bytes.of_str(code))?
+        let contents = "export type Foo = { id: number };\n"
+        std.sys.Fs.write(b, std.bytes.of_str(contents))?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(home)
+        assert s.open_file(a)
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 14 })
+        s.on_key(.F { n: 12 }, ui.Mods { opt: true })
+        assert s.mode == .References && s.tabs.len() == 1 && s.choices.len() == 1
+        assert same_path(s.choices[0].path, b) && s.peek.display.is_some()
+        let l = s.dimensions()
+        let p = render(s, l)
+        let r = s.peek_area(l)
+        assert p.hit(r.x + 82.0, r.y + 35.0) == .PeekSource(1)
+        assert p.hit(r.x + r.w - 24.0, r.y + 35.0) == .PeekRow(0)
+        s.on_key(.Escape, ui.Mods {})
+        assert s.peek.display.is_none() && s.tabs.len() == 1 && s.tabs[0].model.position().line == 2
+        assert s.open_file(b)
+        s.on_text("// new line\n")
+        assert s.tabs[1].model.dirty()
+        s.activate(0)
+        s.command(.PeekDefinition)
+        assert s.mode == .References && s.peek.display.is_none() && s.choices[0].pos.line == 2
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.mode == .Normal && s.right && s.active == 1 && s.split == .Some(0)
+        assert s.tabs[1].model.dirty() && s.tabs[1].model.selected() == "Foo"
+        assert std.sys.Fs.read(b)? == std.bytes.of_str(contents)
+    }
+}
+
+test "Peek References orders results, skips duplicates and controls file groups with arrows and F4" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-peek-groups")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let a = join(home, "a.js")
+        let b = join(home, "b.js")
+        std.sys.Fs.write(a, std.bytes.of_str("const data = 1;\nuse(data);\n"))?
+        std.sys.Fs.write(b, std.bytes.of_str("use(data);\n"))?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(home)
+        assert s.open_file(a)
+        let first = Choice { title: "a", path: a.clone(), pos: editor.Position { line: 1, column: 7 }, highlight: 4 }
+        let next = Choice { title: "a", path: a.clone(), pos: editor.Position { line: 2, column: 5 }, highlight: 4 }
+        let last = Choice { title: "b", path: b.clone(), pos: editor.Position { line: 1, column: 5 }, highlight: 4 }
+        s.begin_peek([last, next.clone(), next.clone(), first], "References")
+        assert s.choices.len() == 3 && s.peek.groups.len() == 2 && s.peek.rows.len() == 4 && s.peek.cursor == 1
+        s.on_key(.Down, ui.Mods {})
+        assert s.selected == 1 && s.peek.cursor == 2
+        s.on_key(.Left, ui.Mods {})
+        s.on_key(.Left, ui.Mods {})
+        assert s.peek.rows.len() == 2
+        s.on_key(.F { n: 4 }, ui.Mods {})
+        assert s.selected == 2 && s.peek.display.is_some() && s.peek.rows.len() == 3
+        s.on_key(.Enter, ui.Mods {})
+        assert s.active == 1 && same_path(s.tabs[1].path, b) && s.tabs[1].model.selected() == "data"
+    }
+}

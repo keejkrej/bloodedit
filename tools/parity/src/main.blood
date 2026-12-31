@@ -1,0 +1,268 @@
+/// Differential test runner. Read generated traces on stdin. The Node driver
+/// computes the expected states with Code OSS and supplies UTF-16 ranges.
+namespace parity
+
+@derive(std.Json)
+struct Step {
+    start: editor.Position
+    end: editor.Position
+    removed: str
+    insert: str
+    after: str
+    probe_byte: u64
+    units: u64
+    length: u64
+    probe: editor.Position
+}
+
+@derive(Copy, std.Json)
+struct Guess {
+    spaces: bool
+    size: u64
+    detected_spaces: bool
+    detected_size: u64
+}
+
+@derive(std.Json)
+struct Trace {
+    guesses: Vec<Guess>
+    source: str
+    crlf: bool
+    normalized: str
+    eol: str
+    steps: Vec<Step>
+}
+
+@derive(std.Json)
+struct Replacement {
+    source: str
+    replacement: str
+    expected: str
+}
+
+@derive(std.Json)
+struct Block {
+    source: str
+    open: str
+    close: str
+    start: editor.Position
+    end: editor.Position
+    expected: str
+    anchor: editor.Position
+    caret: editor.Position
+}
+
+@derive(std.Json)
+struct Drag {
+    source: str
+    start: editor.Position
+    end: editor.Position
+    destination: editor.Position
+    copy: bool
+    expected: str
+    anchor: editor.Position
+    caret: editor.Position
+}
+
+@derive(std.Json)
+struct MergeExample {
+    source: str
+    choice: u64
+    count: u64
+    expected: str
+}
+
+@derive(std.Json)
+struct FoldLines {
+    first: u64
+    last: u64
+}
+
+@derive(std.Json)
+struct FoldTest {
+    levels: Vec<u64>
+    line: u64
+    first: u64
+    last: u64
+    a: u64
+    b: u64
+    indent: u64
+    source: str
+    tabSize: u64
+    offside: bool
+    limit: u64
+    opening: str
+    closing: str
+    ranges: Vec<FoldLines>
+}
+
+@derive(std.Json)
+struct Suite {
+    folds: Vec<FoldTest>
+    merges: Vec<MergeExample>
+    drags: Vec<Drag>
+    blocks: Vec<Block>
+    traces: Vec<Trace>
+    cases: Vec<Replacement>
+}
+
+fn compare(trace: Trace, index: u64) -> bool needs { std.sys.Stdio } {
+    let source = std.bytes.of_str(trace.source)
+    let m = editor.Model.open(source.view_of(), if trace.crlf { .CRLF } else { .LF }) ?? return false
+    if m.buffer.text() != trace.normalized || m.eol.label() != trace.eol {
+        std.sys.Stdio.eprintln("Trace $index: initial text or EOL differs.")
+        return false
+    }
+    for guess in trace.guesses {
+        let found = m.buffer.guess_indentation(editor.Indentation { size: guess.size, spaces: guess.spaces })
+        if found.spaces != guess.detected_spaces || found.size != guess.detected_size {
+            std.sys.Stdio.eprintln("Trace $index: indentation differs, got size ${found.size}, spaces ${found.spaces}.")
+            return false
+        }
+    }
+    for i in 0..trace.steps.len() {
+        let step = trace.steps[i]
+        let lo = m.buffer.offset(step.start)
+        let hi = m.buffer.offset(step.end)
+        if m.buffer.position(lo) != step.start || m.buffer.position(hi) != step.end || m.buffer.slice(lo, hi) != step.removed {
+            std.sys.Stdio.eprintln("Trace $index, edit $i: input range differs.")
+            return false
+        }
+        let _ = m.replace(lo, hi, step.insert)
+        if m.buffer.text() != step.after || m.buffer.lines() != step.after.split("\n").len() {
+            std.sys.Stdio.eprintln("Trace $index, edit $i: resulting text differs.")
+            return false
+        }
+        let crlf = m.eol == .CRLF
+        if m.buffer.unit_count(crlf) != step.length || m.buffer.byte_at_units(step.units, crlf) != step.probe_byte ||
+            m.buffer.units_at(step.probe_byte, crlf) != step.units {
+            std.sys.Stdio.eprintln("Trace $index, edit $i: UTF-16 file offset differs.")
+            return false
+        }
+        if m.buffer.position(step.probe_byte) != step.probe || m.buffer.offset(step.probe) != step.probe_byte {
+            std.sys.Stdio.eprintln("Trace $index, edit $i: UTF-16 probe differs.")
+            return false
+        }
+    }
+    while m.undo() {}
+    if m.buffer.text() != trace.normalized { std.sys.Stdio.eprintln("Trace $index: undo differs."); return false }
+    while m.redo() {}
+    if !trace.steps.is_empty() && m.buffer.text() != trace.steps[trace.steps.len() - 1].after {
+        std.sys.Stdio.eprintln("Trace $index: redo differs.")
+        return false
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(67108864) ?? return 2
+        let suite = std.json.decode_bytes<Suite>(input.view_of()) ?? {
+            std.sys.Stdio.eprintln("Invalid trace input.")
+            return 2
+        }
+        let guesses: u64 = 0
+        let edits: u64 = 0
+        let failures: u64 = 0
+        let guide_checks = 0u64
+        for i in 0..suite.folds.len() {
+            let item = suite.folds[i]
+            let data = editor.Buffer.new(item.source)
+            let rules = editor.FoldRules { offside: item.offside, start: item.opening.clone(), end: item.closing.clone() }
+            let guide = editor.GuideCache.new(item.tabSize, item.offside)
+            let active = guide.active(data, item.line, item.first, item.last)
+            guide_checks += 1
+            if active.first != item.a || active.last != item.b || active.level != item.indent {
+                if failures < 3 {
+                    std.sys.Stdio.eprintln("Active guide $i at ${item.line}: expected ${item.a}..${item.b} level ${item.indent}, got $active on ${std.json.encode(item.source)}")
+                }
+                failures += 1
+            }
+            for k in 0..item.levels.len() {
+                guide_checks += 1
+                let actual = guide.level(data, k + 1)
+                if actual != item.levels[k] {
+                    if failures < 3 { std.sys.Stdio.eprintln("Guide $i line ${k + 1}: expected ${item.levels[k]}, got $actual on ${std.json.encode(item.source)}") }
+                    failures += 1
+                }
+            }
+            let got = data.fold_ranges(item.tabSize, rules, item.limit)
+            let ok = got.len() == item.ranges.len()
+            for k in 0..std.num.min(got.len(), item.ranges.len()) {
+                if got[k].first != item.ranges[k].first || got[k].last != item.ranges[k].last { ok = false; break }
+            }
+            if !ok {
+                if failures < 3 {
+                    std.sys.Stdio.eprintln("Fold test $i: expected ${std.json.encode(item.ranges)} on ${std.json.encode(item.source)}")
+                    for r in got { std.sys.Stdio.eprintln("Got ${r.first}..${r.last}") }
+                }
+                failures += 1
+            }
+        }
+        for sample in suite.cases {
+            let got = editor.preserve_case(sample.source, sample.replacement)
+            if got != sample.expected {
+                if failures < 8 {
+                    std.sys.Stdio.eprintln("Preserve Case: ${sample.source} → ${sample.replacement}. Got '$got', expected '${sample.expected}'.")
+                }
+                failures += 1
+            }
+        }
+        for i in 0..suite.blocks.len() {
+            let b = suite.blocks[i]
+            let m = editor.Model.new(b.source)
+            let selection = editor.Selection { anchor: m.buffer.offset(b.start), caret: m.buffer.offset(b.end) }
+            m.select(selection)
+            let _ = m.block_comment(b.open, b.close)
+            let anchor = m.buffer.position(m.primary().anchor)
+            if m.buffer.text() != b.expected || m.position() != b.caret || anchor != b.anchor ||
+                !m.undo() || m.buffer.text() != b.source || m.primary() != selection || !m.redo() || m.buffer.text() != b.expected {
+                if failures < 8 {
+                    std.sys.Stdio.eprintln("Block comment $i. Input '${b.source}' selection ${selection.anchor}..${selection.caret}. Expected '${b.expected}' ${b.anchor.column}..${b.caret.column}, got '${m.buffer.text()}' ${anchor.column}..${m.position().column}.")
+                }
+                failures += 1
+            }
+        }
+        for i in 0..suite.merges.len() {
+            let item = suite.merges[i]
+            let model = editor.Model.new(item.source)
+            let scan = model.conflicts()
+            let choice: editor.Resolution = if item.choice == 0 { .Current } else if item.choice == 1 { .Incoming } else { .Both }
+            let changed = model.resolve_conflict(scan, choice)
+            let same = scan.conflicts.len() == item.count && model.buffer.text() == item.expected
+            let history = if item.count == 0 { !changed } else {
+                changed && model.undo() && model.buffer.text() == item.source && model.redo() && model.buffer.text() == item.expected
+            }
+            if !same || !history {
+                if failures < 8 { std.sys.Stdio.eprintln("Merge $i differs. Expected '${item.expected}', got '${model.buffer.text()}'.") }
+                failures += 1
+            }
+        }
+        for i in 0..suite.drags.len() {
+            let d = suite.drags[i]
+            let m = editor.Model.new(d.source)
+            let selection = editor.Selection { anchor: m.buffer.offset(d.start), caret: m.buffer.offset(d.end) }
+            m.select(selection)
+            let offset = m.buffer.offset(d.destination)
+            let changed = m.drop_selection(offset, d.copy)
+            let anchor = m.buffer.position(m.primary().anchor)
+            if !changed || m.buffer.text() != d.expected || m.position() != d.caret || anchor != d.anchor ||
+                !m.undo() || m.buffer.text() != d.source || m.primary() != selection || !m.redo() ||
+                m.buffer.text() != d.expected || m.position() != d.caret || m.buffer.position(m.primary().anchor) != d.anchor {
+                if failures < 8 {
+                    std.sys.Stdio.eprintln("Drag $i. Input '${d.source}', ${selection.anchor}..${selection.caret} to $offset. Expected '${d.expected}', got '${m.buffer.text()}'.")
+                }
+                failures += 1
+            }
+        }
+        let traces = suite.traces
+        for i in 0..traces.len() {
+            if !compare(traces[i], i) { failures += 1 }
+            edits += traces[i].steps.len()
+            guesses += traces[i].guesses.len()
+        }
+        if failures > 0 { return 1 }
+        std.sys.Stdio.write_out("Matched ${traces.len()} Code OSS traces with $guesses indentation checks, ${suite.folds.len()} fold maps, $guide_checks guides, ${suite.cases.len()} replacements, ${suite.blocks.len()} block comments, ${suite.drags.len()} drags, ${suite.merges.len()} conflict resolutions and $edits edits, probes, undo and redo.\n") ?? return 2
+        0
+    }
+}

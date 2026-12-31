@@ -1,0 +1,264 @@
+namespace bloodedit
+
+struct Suggestion {
+    label: str
+    detail: str = ""
+    icon: str = "symbol-string"
+    insert: str = ""
+    snippet: bool = false
+    contribution: Option<u64> = .None
+    documentation: str = ""
+    caret: Option<u64> = .None
+    range: Option<editor.Selection> = .None
+    wire: str = ""
+    extra: Vec<editor.Edit> = []
+}
+
+struct Assist {
+    origin: u64 = 0
+    document: u64 = 0
+    version: u64 = 0
+    items: Vec<Suggestion> = []
+    first: u64 = 0
+    selected: u64 = 0
+    prefix: str = ""
+    tip: str = ""
+    details: bool = false
+    anchor: u64 = 0
+}
+
+fn Assist.visible(a: Assist) -> bool { !a.items.is_empty() || !a.tip.is_empty() }
+
+fn Assist.step(mut a: Assist, down: bool, page: bool) {
+    let count = a.items.len()
+    if count == 0 { return }
+    let n = if page { 12u64 } else { 1u64 }
+    if down {
+        a.selected = if a.selected == count - 1 { 0u64 } else { std.num.min(count - 1, a.selected + n) }
+    } else {
+        a.selected = if a.selected == 0 { count - 1 } else { a.selected - std.num.min(a.selected, n) }
+    }
+    if a.selected < a.first { a.first = a.selected }
+    if a.selected >= a.first + 12 { a.first = a.selected - 11 }
+}
+
+fn Assist.snippet(mut a: Assist, label: str, left: str, right: str, detail: str) {
+    if !label.starts_with(a.prefix) { return }
+    for item in a.items { if item.label == label { return } }
+    a.items.push(Suggestion { label: label.clone(), icon: "symbol-structure", detail: detail.clone(),
+        insert: "$left$right", caret: .Some(left.len()) })
+}
+
+fn Assist.local(mut a: Assist, tab: Tab) {
+    let m = tab.model
+    let lang = ext(tab.language_file())
+    let js = lang == "js" || lang == "ts" || lang == "tsx" || lang == "jsx" || lang == "mjs"
+    let prefix = std.text.lower(a.prefix)
+    let indent = if m.spaces { " ".repeat(m.tab_size) } else { "\t" }
+    let line = m.buffer.line(m.position().line)
+    let pad = line[0..editor.indentation(line)].clone()
+    if js {
+        a.snippet("log", "console.log(", ");", "Log to the console")
+        a.snippet("fn", "function ", "() {\n$pad$indent\n$pad}", "Function statement")
+    }
+    if lang == "py" { a.snippet("print", "print(", ")", "Print to console") }
+    if lang == "blood" { a.snippet("fn", "fn ", "() {\n$pad$indent\n$pad}", "Function declaration") }
+    if lang == "rs" { a.snippet("println", "println!(\"", "\");", "Print a line") }
+    let seen = Set.new<str>()
+    for item in a.items { let _ = seen.insert(item.label.clone()) }
+    for word in m.words(a.prefix, 75) {
+        if seen.insert(word.clone()) { a.items.push(Suggestion { label: word.clone() }) }
+    }
+    let keywords = if js {
+        "const let var function class interface export import from default return if else switch case new typeof for while break continue null undefined true false try catch finally throw extends async await static this"
+    } else {
+        match lang {
+            "blood" => "namespace struct fn let mut move pub priv provide needs return if else for while match is enum fail fails try catch defer true false"
+            "py" => "def class return from import as if elif else for in while break continue yield try except raise with async await pass None True False"
+            "rs" => "fn let mut pub impl mod use enum struct trait match return self while for in loop if else true false async await unsafe move"
+            "go" => "package func type var const struct interface range map chan go defer import if else for select switch case return nil"
+            "c" | "cpp" | "cs" | "java" => "int long short char void bool double float class struct return public private static const default if else while break for switch case continue true false"
+            "json" | "jsonc" => "true false null"
+            _ => ""
+        }
+    }
+    for word in keywords.split(" ") {
+        if !word.is_empty() && word != a.prefix && std.text.lower(word).starts_with(prefix) && seen.insert(word.clone()) {
+            a.items.push(Suggestion { label: word.clone(), icon: "symbol-keyword", detail: "keyword" })
+        }
+    }
+}
+
+fn Workbench.suggest(mut s: Workbench, manual: bool) needs { std.sys.Fs } {
+    s.assist = Assist {}
+    if !s.has_file() || s.mode != .Normal || s.focus_tree || s.welcome { return }
+    let tab = s.tabs[s.active]
+    if tab.readonly || (!manual && tab.model.has_snippet()) || tab.model.selections.len() != 1 || !tab.model.primary().empty() { return }
+    let prefix = tab.model.completion_prefix()
+    if prefix.len() > 100 { return }
+    let cursor = tab.model.caret()
+    let a = Assist { anchor: cursor - prefix.len(), prefix: move prefix }
+    if s.complete_members(mut a) {
+        if a.items.is_empty() && manual { a.tip = "No suggestions." }
+        s.assist = move a
+        return
+    }
+    if !manual && (a.prefix.len() < 2 || !editor.identifier(a.prefix)) { return }
+    let language = language_id(tab.language_file())
+    let lower = std.text.lower(a.prefix)
+    for index in 0..s.addons.snippets.len() {
+        let snippet = s.addons.snippets[index]
+        if !snippet.prefix.is_empty() && snippet.applies(language) && std.text.lower(snippet.prefix).starts_with(lower) && !s.snippet_hidden(snippet) {
+            let detail = if snippet.label.is_empty() { snippet.detail.clone() } else { snippet.label.clone() }
+            a.items.push(Suggestion { label: snippet.prefix.clone(), detail: limited(detail, 80),
+                icon: "symbol-snippet", insert: snippet.body.clone(), snippet: true, contribution: .Some(index) })
+            if a.items.len() >= 80 { break }
+        }
+    }
+    if a.prefix.is_empty() { a.items.sort_by(suggestion_order) }
+    if manual && script_tab(tab) && "readonly".starts_with(lower) && ScriptFacts.read(tab).property_context(a.anchor) {
+        let options: Vec<Suggestion> = [Suggestion { label: "readonly", icon: "symbol-keyword", detail: "readonly" }]
+        for entry in a.items { options.push(entry.clone()) }
+        a.items = move options
+    } else { a.local(tab) }
+    if a.items.is_empty() && manual { a.tip = "No suggestions." }
+    s.assist = move a
+}
+
+fn Workbench.accept_suggestion(mut s: Workbench, index: u64) {
+    if !s.has_file() || s.tabs[s.active].readonly || index >= s.assist.items.len() { return }
+    if !s.suggestion_current() { s.assist = Assist {}; return }
+    if s.resolve_suggestion(index, true) { return }
+    let a = std.mem.replace(mut s.assist, Assist {})
+    let item = a.items[index]
+    let i = s.active
+    let cursor = s.tabs[i].model.caret()
+    if a.anchor > cursor || s.tabs[i].model.buffer.slice(a.anchor, cursor) != a.prefix { return }
+    let range = item.range ?? editor.Selection { anchor: a.anchor, caret: cursor }
+    let text = if item.insert.is_empty() { item.label.clone() } else { item.insert.clone() }
+    let file = s.tabs[i].name.clone()
+    let ok = if item.snippet { s.tabs[i].model.insert_snippet_edits(range, text, file, item.extra.clone()) }
+        else { s.tabs[i].model.complete(range, text, item.caret ?? text.len(), item.extra.clone()) }
+    if ok {
+        if item.contribution is .Some(n) { s.used_snippet(n) }
+        s.changed()
+    }
+    else { s.notice("The suggested edits overlap, are invalid, or use an unsupported snippet.") }
+}
+
+fn Workbench.suggest_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    if !s.assist.visible() { return false }
+    if key == .Escape { s.assist = Assist {}; return true }
+    if mods.cmd && (key == .Space || key == .Up || key == .Down) {
+        s.assist.details = if key == .Space { !s.assist.details } else { key == .Up }
+        return true
+    }
+    if !s.assist.items.is_empty() && !mods.cmd && !mods.opt && !mods.shift {
+        match key {
+            .Up | .Down | .PageUp | .PageDown => {
+                s.assist.step(key == .Down || key == .PageDown, key == .PageDown || key == .PageUp)
+                let index = s.assist.selected
+                let _ = s.resolve_suggestion(index, false)
+                return true
+            }
+            .Enter | .Tab => { let index = s.assist.selected; s.accept_suggestion(index); return true }
+            .Backspace => {
+                let _ = s.tabs[s.active].model.erase(true)
+                s.changed()
+                s.suggest(false)
+                return true
+            }
+            _ => {}
+        }
+    }
+    s.assist = Assist {}
+    false
+}
+
+fn cursor_popup(s: Workbench, l: Layout, anchor: u64, width: f32, height: f32, above: bool) -> ui.Rect {
+    let tab = s.tabs[s.active]
+    let line = tab.model.buffer.line_at(anchor)
+    let col = tab.model.visual(anchor)
+    let x = l.content.x
+    let y = l.content.y
+    let rows = viewport(tab, tab.view(), l, s.wrapped(tab))
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.line == line && col_in_band(row.band, col, l.columns) {
+            x = tab.column_x(l, row, col)
+            y += i.to_f32() * l.line_h + row.extra
+            break
+        }
+    }
+    let w = std.f32.min(width, l.w - 24.0)
+    x = std.f32.clamp(x - 2.0, 8.0, l.w - w - 8.0)
+    if (above && y >= height + 12.0) || y + l.line_h + height > l.h - STATUS {
+        y = std.f32.max(4.0, y - height - 2.0)
+    } else { y += l.line_h + 2.0 }
+    rect(x, y, w, height)
+}
+
+fn Workbench.suggest_box(s: Workbench, l: Layout) -> ui.Rect {
+    let n = std.num.min(12u64, s.assist.items.len())
+    let rh = std.f32.clamp(l.line_h, 19.0, 30.0)
+    let h = n.to_f32() * rh + 2.0
+    let box = cursor_popup(s, l, s.assist.anchor, 432.0, h, false)
+    box.x += 2.0
+    box.y -= 2.0
+    box
+}
+
+fn suggest_ink(t: Theme, icon: str) -> u32 {
+    match icon {
+        "symbol-method" | "symbol-function" => symbol_color(t, "method")
+        "symbol-field" | "symbol-constant" | "symbol-variable" | "symbol-interface" => symbol_color(t, "variable")
+        "symbol-class" | "symbol-enum" => symbol_color(t, "class")
+        _ => t.text
+    }
+}
+
+fn draw_suggest(s: Workbench, l: Layout, mut p: Surface) {
+    let a = s.assist
+    if !s.has_file() || !a.visible() { return }
+    p.next()
+    let t = p.t
+    if s.showing_documentation() && s.documentation.page.height > 0.0 { draw_documentation(s, l, mut p); return }
+    if !a.tip.is_empty() { draw_signature(s, l, a.anchor, a.tip, true, mut p); return }
+    let n = std.num.min(12u64, a.items.len())
+    let rh = std.f32.clamp(l.line_h, 19.0, 30.0)
+    let r = s.suggest_box(l)
+    let font = std.f32.min(l.font, 20.0)
+    let size = std.f32.round(font * 0.9)
+    shadow(mut p, r)
+    for i in 0..n {
+        let index = i + a.first
+        if index >= a.items.len() { break }
+        let row = rect(r.x + 1.0, r.y + 1.0 + i.to_f32() * rh, r.w - 2.0, rh)
+        let item = a.items[index]
+        let active = index == a.selected
+        let fg = if active { t.active } else { t.code }
+        if active || p.hover == .Suggestion(index) {
+            p.box(row, if active { t.suggest } else { t.hover }, 4.0, if active { t.focus } else { 0 })
+        }
+        let icon = if item.snippet { "symbol-snippet" } else { item.icon.clone() }
+        p.icon(rect(row.x, row.y, 20.0, rh), icon, if active { fg } else { suggest_ink(t, icon) })
+        let w = std.f32.min(row.w - 22.0, editor.display_width(item.label, 4).to_f32() * l.cell + 4.0)
+        let title = rect(row.x + 21.0, row.y, w, rh)
+        p.text(title, item.label, fg, font, if active { BOLD_CODE } else { CODE })
+        if !a.prefix.is_empty() && item.label.len() >= a.prefix.len() && item.label.is_char_boundary(a.prefix.len()) {
+            let matching = item.label[0..a.prefix.len()].clone()
+            if std.text.lower(matching) == std.text.lower(a.prefix) {
+                p.text(title, matching, if t.light { 0x0066bf } else { 0x9cdcfe }, font, BOLD_CODE)
+            }
+        }
+        if active || item.snippet || icon == "symbol-structure" {
+            p.text(rect(row.x + w + 23.0, row.y, row.w - w - 33.0, rh), item.detail, fg, size, if active { BOLD_CODE } else { CODE }, .Right)
+        }
+        p.target(row, .Suggestion(index))
+    }
+    if a.items.len() > n && (a.first != 0 || p.hover is .Suggestion(_)) {
+        let dy = r.h / a.items.len().to_f32()
+        p.box(rect(r.x + r.w - 7.0, r.y + a.first.to_f32() * dy, 5.0, dy * n.to_f32()), t.secondary, 2.0, 0, 0.65)
+    }
+    if a.details && a.selected < a.items.len() { draw_suggestion_detail(s, l, r, a.items[a.selected], mut p) }
+}

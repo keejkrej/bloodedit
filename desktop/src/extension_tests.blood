@@ -1,0 +1,289 @@
+namespace bloodedit
+
+test "Code OSS packs supply themes and linked TypeScript snippet completions" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        assert s.addons.items.len() == 58
+        assert s.addons.themes.len() == 19
+        assert s.addons.snippets.len() > 100
+        let themes = s.theme_choices()
+        assert themes.len() == 19
+        for choice in themes { assert s.use_theme(choice.title) }
+        s.pick(.Theme, "Monokai")
+        s.accept(0)
+        assert s.prefs.color_theme == "Monokai"
+        let palette = s.custom_theme ?? Theme {}
+        assert palette.editor == 0x272822 && palette.code == 0xf8f8f2
+        assert tone(palette, .Keyword) == 0xf92672
+        assert tone(palette, .Comment) == 0x88846f
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.on_text("f")
+        s.on_text("o")
+        s.on_text("r")
+        assert s.assist.items[0].label == "for"
+        s.on_key(.Tab, ui.Mods {})
+        assert s.tabs[0].model.has_snippet()
+        assert s.tabs[0].model.selections.len() == 4
+        s.on_text("i")
+        s.on_key(.Tab, ui.Mods {})
+        assert s.tabs[0].model.selected() == "array"
+        s.on_text("notes")
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("note")
+        s.on_key(.Tab, ui.Mods {})
+        assert !s.tabs[0].model.has_snippet()
+        assert s.tabs[0].model.buffer.line(1) == "for (let i = 0; i < notes.length; i++) {"
+        assert s.tabs[0].model.buffer.line(2) == "    const note = notes[i];"
+        assert s.tabs[0].model.position().line == 3
+        s.command(.Activity(.Extensions))
+        s.on_text("monokai")
+        assert s.addons.matches.len() == 2
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[s.active].readonly && s.tabs[s.active].model.buffer.text().contains("Color Themes")
+    }
+}
+
+test "user snippet scope, JSONC themes, include boundaries and language server snippets" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-addons")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = join(dir, "pack")
+        std.sys.Fs.create_dir(root)?
+        let snippets = join(dir, "snippets")
+        std.sys.Fs.create_dir(snippets)?
+        let pack = """
+            {"name":"demo","publisher":"dev","main":"ignored.js","contributes":{
+                "themes":[{"label":"Mint","path":"./theme.json","uiTheme":"vs"},
+                {"label":"Escapes","path":"../outside.json"},{"label":"Cycle","path":"./cycle.json"}]}}
+            """
+        std.sys.Fs.write(join(root, "package.json"), std.bytes.of_str(pack))?
+        std.sys.Fs.write(join(root, "theme.json"), std.bytes.of_str("{\"include\":\"./base.json\",\"colors\":{\"editor.foreground\":\"#214\",},}"))?
+        std.sys.Fs.write(join(root, "base.json"), std.bytes.of_str("{\"colors\":{\"editor.background\":\"#efe\"}}"))?
+        std.sys.Fs.write(join(root, "cycle.json"), std.bytes.of_str("{\"include\":\"cycle.json\"}"))?
+        std.sys.Fs.write(join(dir, "outside.json"), std.bytes.of_str("{}"))?
+        let source = "{\"Print\":{\"scope\":\"ruby, python\", \"prefix\":[\"show\",\"log\"],\"body\":\"print(\x24{1:msg})\x240\"}}"
+        std.sys.Fs.write(join(snippets, "global.code-snippets"), std.bytes.of_str(source))?
+        let s = Workbench { home: dir.clone() }
+        s.prefs.extension_paths.push(root.clone())
+        s.discover()
+        assert s.addons.themes.len() == 2 && s.addons.snippets.len() == 2
+        assert !s.use_theme("Escapes") && !s.use_theme("Cycle")
+        assert s.use_theme("Mint")
+        let t = s.custom_theme ?? Theme {}
+        assert t.light && t.editor == 0xeeffee && t.code == 0x221144
+        assert css_rgb("#f008", 0x000000) == .Some(0x880000)
+        assert css_rgb("#invalid", 0).is_none()
+        s.new_file()
+        assert s.snippet_choices().is_empty()
+        s.tabs[0].lang = "py"
+        s.pick(.Snippets, "show")
+        s.accept(0)
+        assert s.tabs[0].model.buffer.text() == "print(msg)" && s.tabs[0].model.selected() == "msg"
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.tabs[0].model.has_snippet()
+        s.command(.Undo)
+        let completions = std.json.Value.parse("[{\"label\":\"method\", \"insertTextFormat\":2, \"insertText\":\"method(\x24{1:arg})\"}]")?
+        s.language_suggestions(completions)
+        s.accept_suggestion(0)
+        assert s.tabs[0].model.selected() == "arg"
+    }
+}
+
+test "theme navigation previews and cancels without changing the saved theme" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        handle(mut s, .Do(.ChooseTheme))
+        assert s.choices[s.selected].title == "Dark 2026"
+        let down = Msg.Key { key: .Down, mods: ui.Mods {} }
+        handle(mut s, down.clone())
+        assert s.preview_name == "Abyss" && s.theme_name == "Dark 2026"
+        let color = render(s, s.dimensions()).t.editor
+        assert color != theme(false).editor
+        handle(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert s.preview_name.is_empty() && s.prefs.color_theme.is_empty()
+        assert render(s, s.dimensions()).t.editor == theme(false).editor
+        handle(mut s, .Do(.ChooseTheme))
+        handle(mut s, move down)
+        handle(mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.theme_name == "Abyss" && s.prefs.color_theme == "Abyss"
+        assert render(s, s.dimensions()).t.editor == color
+    }
+}
+
+
+test "filter, manage and switch a color theme from its extension tab" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        s.command(.ExtensionSearch(1))
+        assert s.addons.matches.len() == 58 && s.addons.counts[1] == 10 && s.addons.counts[2] == 48
+        s.command(.ExtensionGroup(1))
+        assert s.addons.matches.len() == 48
+        assert s.addons.association("SKILL.md").suffix == language_suffix("skill")
+        assert s.addons.association("build.agent.md").suffix == language_suffix("chatagent")
+        assert s.addons.association("README.md").suffix == language_suffix("markdown")
+        s.command(.ExtensionGroup(1))
+        s.on_text(" Monokai")
+        assert s.addons.matches.len() == 2
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Down, ui.Mods {})
+        assert s.selected == 1
+        let n = s.addons.matches[1]
+        assert s.addons.items[n].id == "vscode.theme-monokai"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && s.tabs[0].extension.is_some()
+        let p = render(s, s.dimensions())
+        let l = s.dimensions()
+        assert p.hit(l.area.x + 82.0, l.area.y + 211.0) == .ExtensionTab(0)
+        s.on_key(.Right, ui.Mods {})
+        assert render(s, l).hit(l.area.x + 295.0, l.area.y + 350.0) == .ExtensionApply(0)
+        s.command(.ExtensionApply(0))
+        assert s.theme_name == "Monokai"
+        s.command(.ExtensionGear(n))
+        assert s.mode == .Menu(29) && s.choices[1].action == .ExtensionTheme(n)
+        s.accept(2)
+        assert s.theme_name == "Dark 2026" && s.prefs.disabled_extensions.contains("vscode.theme-monokai")
+        assert !s.use_theme("Monokai") && s.tabs[0].extension.is_some()
+        s.command(.ExtensionSearch(3))
+        assert s.addons.matches.len() == 1 && s.addons.matches[0] == n
+        s.command(.ExtensionId(n))
+        assert s.test_clipboard == "vscode.theme-monokai"
+        s.command(.ExtensionToggle(n))
+        assert s.prefs.disabled_extensions.is_empty() && s.addons.matches.is_empty()
+        s.command(.ExtensionTheme(n))
+        assert s.choices[s.selected].title == "Monokai"
+        s.accept(s.selected)
+        assert s.theme_name == "Monokai"
+    }
+}
+
+test "declarative packs resolve file names, longest suffix, line comments and snippets without running code" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-language-declarations")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let pack = join(home, "custom")
+        std.sys.Fs.create_dir(pack)?
+        let manifest = """
+            {"name":"demo","publisher":"dev","main":"never.js","contributes":{
+                "languages":[{"id":"demo","aliases":["Demo Language"],"extensions":[".demo.json"],"filenames":["Demo"],"configuration":"./demo.json"}],
+                "snippets":[{"language":"demo","path":"./snippets.json"}]}}
+            """
+        std.sys.Fs.write(join(pack, "package.json"), std.bytes.of_str(manifest))?
+        std.sys.Fs.write(join(pack, "snippets.json"), std.bytes.of_str("{\"Message\":{\"prefix\":\"demo\",\"body\":\"hello\"}}"))?
+        std.sys.Fs.write(join(pack, "demo.json"), std.bytes.of_str("{\"comments\":{\"lineComment\":\";;\"}}"))?
+        let file = join(home, "outline.demo.json")
+        std.sys.Fs.write(file, std.bytes.of_str("name = 1"))?
+        let s = Workbench { assets: absolute("desktop/assets"), home: home.clone() }
+        s.prefs.extension_paths.push(pack.clone())
+        s.discover()
+        assert s.addons.association("Dockerfile").suffix == "dockerfile"
+        assert s.addons.association("Dockerfile").line_comment == "#"
+        assert s.addons.association("tsconfig.json").suffix == "jsonc"
+        assert s.addons.association("file.cTs").suffix == "ts"
+        assert s.addons.association("README.MD").suffix == "md"
+        assert s.addons.association("Makefile").suffix == "makefile"
+        assert s.open_file(file)
+        assert s.tabs[0].language_name() == "Demo Language"
+        assert s.tabs[0].comment_marker() == ";;"
+        assert s.snippet_choices().len() == 1
+        s.command(.Comment)
+        assert s.tabs[0].model.buffer.text() == ";; name = 1"
+        s.addons.search("@installed @enabled @category:languages @id:dev.demo")
+        assert s.addons.matches.len() == 1
+        let n = s.addons.matches[0]
+        s.command(.ExtensionToggle(n))
+        assert s.snippet_choices().is_empty()
+        assert s.tabs[0].language_name() == "JSON"
+        s.tabs[0].lang = "py"
+        s.command(.ExtensionToggle(n))
+        assert s.tabs[0].language_name() == "Python" && s.tabs[0].comment_marker() == "#"
+        s.command(.Extension(n))
+        s.command(.ExtensionTab(2))
+        let l = s.dimensions()
+        let action = render(s, l).hit(l.area.x + 265.0, l.area.y + 303.0)
+        assert action is .ExtensionSnippet(_)
+        s.command(action)
+        assert s.test_clipboard == "hello"
+        assert s.tabs[0].model.buffer.text() == ";; name = 1"
+    }
+}
+
+
+test "comment commands honor a block-only language and the selected editor mode" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        s.new_file()
+        s.tabs[0].lang = "html"
+        s.on_text("  <p>Hi</p>")
+        s.command(.Comment)
+        assert s.tabs[0].model.buffer.text() == "  <!-- <p>Hi</p> -->"
+        s.command(.RemoveComment)
+        assert s.tabs[0].model.buffer.text() == "  <p>Hi</p>"
+        s.tabs[0].lang = "ts"
+        s.tabs[0].model.select(editor.Selection { anchor: 5, caret: 7 })
+        s.on_key(.Char { ch: 65 }, ui.Mods { opt: true, shift: true })
+        assert s.tabs[0].model.buffer.text() == "  <p>/* Hi */</p>"
+        assert s.tabs[0].model.selected() == "Hi"
+        s.command(.Undo)
+        s.tabs[0].lang = "py"
+        s.command(.BlockComment)
+        assert s.tabs[0].model.buffer.text() == "  <p>\"\"\" Hi \"\"\"</p>"
+        // For a two-character selection surrounded by symmetric triple
+        // quotes the upstream command adds a second pair. Undo removes one.
+        s.command(.BlockComment)
+        assert s.tabs[0].model.buffer.text() == "  <p>\"\"\" \"\"\" Hi \"\"\" \"\"\"</p>"
+        s.command(.Undo)
+        s.command(.Undo)
+        s.command(.SelectAll)
+        s.command(.BlockComment)
+        s.command(.BlockComment)
+        assert s.tabs[0].model.buffer.text() == "  <p>Hi</p>"
+        s.tabs[0].lang = "yaml"
+        s.command(.BlockComment)
+        assert s.tabs[0].model.buffer.text() == "  <p>Hi</p>"
+    }
+}
+
+test "snippet picker sorts triggers and lets one contribution opt out of suggestion lists" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.command(.Snippets)
+        assert s.choices.len() > s.max_choices()
+        assert s.choices[0].title == "async arrow function"
+        assert s.choices[0].detail == "Async Function Expression"
+        assert s.choices[0].container == "TypeScript Language Basics"
+        let l = s.dimensions()
+        let box = field_box(l, .Snippets, 0)
+        let surface = render(s, l)
+        let at = surface.hit(box.x + box.w - 14.0, box.y + 52.0)
+        assert at is .ToggleSnippet(_)
+        s.command(at)
+        assert s.prefs.hidden_snippets.len() == 1 && s.mode == .Snippets
+        let serialized = std.json.encode(s.prefs)
+        let prefs: Preferences = std.json.decode(serialized)?
+        assert prefs.hidden_snippets == s.prefs.hidden_snippets
+        s.cancel()
+        s.on_text("async")
+        let visible = false
+        for item in s.assist.items { if item.label == "async arrow function" { visible = true } }
+        assert !visible
+        s.tabs[0].model.select_all()
+        s.command(.Snippets)
+        s.accept(0)
+        assert s.tabs[0].model.buffer.text().contains("async") && s.tabs[0].model.has_snippet()
+        s.command(at)
+        assert s.prefs.hidden_snippets.is_empty() && s.prefs.recent_snippets.len() == 1
+        s.pick(.Snippets)
+        let second = s.choices[1].title.clone()
+        s.accept(1)
+        s.pick(.Snippets)
+        assert s.choices[0].title == second && s.prefs.recent_snippets.len() == 2
+    }
+}

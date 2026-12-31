@@ -1,0 +1,72 @@
+namespace bloodedit
+
+fn fold_key(key: str) -> Action {
+    match key {
+        "0" => .FoldCommand(.All)
+        "l" => .FoldCommand(.Toggle)
+        "[" => .FoldCommand(.Recursive(true))
+        "]" => .FoldCommand(.Recursive(false))
+        "shift+l" => .FoldCommand(.ToggleRecursive)
+        "-" => .FoldCommand(.Other(true))
+        "=" => .FoldCommand(.Other(false))
+        "/" => .FoldCommand(.Comments)
+        "8" => .FoldCommand(.Regions(true))
+        "9" => .FoldCommand(.Regions(false))
+        "," => .FoldCommand(.Manual)
+        "." => .FoldCommand(.Remove)
+        "1" => .FoldCommand(.Level(1))
+        "2" => .FoldCommand(.Level(2))
+        "3" => .FoldCommand(.Level(3))
+        "4" => .FoldCommand(.Level(4))
+        "5" => .FoldCommand(.Level(5))
+        "6" => .FoldCommand(.Level(6))
+        "7" => .FoldCommand(.Level(7))
+        "j" => .ExpandAll
+        _ => .None
+    }
+}
+
+fn fold_id(task: FoldTask) -> str {
+    match task {
+        .All => "editor.foldAll"
+        .Toggle => "editor.toggleFold"
+        .Recursive(true) => "editor.foldRecursively"
+        .Recursive(false) => "editor.unfoldRecursively"
+        .ToggleRecursive => "editor.toggleFoldRecursively"
+        .Other(true) => "editor.foldAllExcept"
+        .Other(false) => "editor.unfoldAllExcept"
+        .Comments => "editor.foldAllBlockComments"
+        .Regions(true) => "editor.foldAllMarkerRegions"
+        .Regions(false) => "editor.unfoldAllMarkerRegions"
+        .Manual => "editor.createFoldingRangeFromSelection"
+        .Remove => "editor.removeManualFoldingRanges"
+        .Parent => "editor.gotoParentFold"
+        .Next => "editor.gotoNextFold"
+        .Previous => "editor.gotoPreviousFold"
+        .Imports => "editor.toggleImportFold"
+        .Level(n) => "editor.foldLevel$n"
+        .Here => "editor.fold", .Open => "editor.unfold", .Expand => "editor.unfoldAll"
+    }
+}
+
+fn fold_commands(mut commands: Vec<Choice>, keys: bool) {
+    commands.push(item("Fold All", .FoldCommand(.All), "Ctrl+K Ctrl+0"))
+    commands.push(item("Toggle Fold", .FoldCommand(.Toggle), "Ctrl+K Ctrl+L"))
+    commands.push(item("Fold Recursively", .FoldCommand(.Recursive(true)), "Ctrl+K Ctrl+["))
+    commands.push(item("Unfold Recursively", .FoldCommand(.Recursive(false)), "Ctrl+K Ctrl+]"))
+    commands.push(item("Toggle Fold Recursively", .FoldCommand(.ToggleRecursive), "Ctrl+K Ctrl+Shift+L"))
+    commands.push(item("Fold All Except Selected", .FoldCommand(.Other(true)), "Ctrl+K Ctrl+-"))
+    commands.push(item("Unfold All Except Selected", .FoldCommand(.Other(false)), "Ctrl+K Ctrl+="))
+    commands.push(item("Fold All Block Comments", .FoldCommand(.Comments), "Ctrl+K Ctrl+/"))
+    commands.push(item("Fold All Regions", .FoldCommand(.Regions(true)), "Ctrl+K Ctrl+8"))
+    commands.push(item("Unfold All Regions", .FoldCommand(.Regions(false)), "Ctrl+K Ctrl+9"))
+    commands.push(item("Create Folding Range from Selection", .FoldCommand(.Manual), "Ctrl+K Ctrl+,"))
+    commands.push(item("Remove Manual Folding Ranges", .FoldCommand(.Remove), "Ctrl+K Ctrl+."))
+    for n in 1..=7u64 { commands.push(item("Fold Level $n", .FoldCommand(.Level(n)), "Ctrl+K Ctrl+$n")) }
+    if !keys {
+        commands.push(item("Go to Parent Fold", .FoldCommand(.Parent)))
+        commands.push(item("Go to Next Fold", .FoldCommand(.Next)))
+        commands.push(item("Go to Previous Fold", .FoldCommand(.Previous)))
+        commands.push(item("Toggle Import Fold", .FoldCommand(.Imports)))
+    }
+}

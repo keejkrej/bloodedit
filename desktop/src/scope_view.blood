@@ -1,0 +1,63 @@
+namespace bloodedit
+
+fn bracket_byte(c: u8, angle: bool) -> bool {
+    c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || (angle && (c == 60 || c == 62))
+}
+
+fn scoped_spans(text: str, token: textmate.Token, ink: ScopeInk, t: Theme,
+    mut state: ColorState, mut runs: Vec<InkSpan>) {
+    let pos = token.lo
+    let brackets = t.colorize && ink.kind != .Comment && ink.kind != .StringLit
+    while pos < token.hi {
+        let start = pos
+        let c = text.byte(pos)
+        pos += 1
+        let kind = ink.kind
+        let rgb = ink.color
+        if c == 9 || c == 32 {
+            kind = .Space
+            while pos < token.hi && (text.byte(pos) == 9 || text.byte(pos) == 32) { pos += 1 }
+        } else if brackets && bracket_byte(c, ink.angle) {
+            if c == 40 || c == 91 || c == 123 || c == 60 {
+                rgb = bracket_color(t, state.depth)
+                state.depth += 1
+            } else {
+                state.depth = state.depth.saturating_sub(1)
+                rgb = bracket_color(t, state.depth)
+            }
+        } else {
+            while pos < token.hi {
+                let b = text.byte(pos)
+                if b == 9 || b == 32 || (brackets && bracket_byte(b, ink.angle)) { break }
+                pos += 1
+            }
+        }
+        let link = kind == .StringLit && (text[start..pos].starts_with("https://") || text[start..pos].starts_with("http://"))
+        runs.push(InkSpan { lo: start, hi: pos, ink: rgb, kind, bold: ink.bold, italic: ink.italic,
+            underline: link || ink.underline, strike: ink.strike })
+    }
+}
+
+fn GrammarCache.colored(cache: GrammarCache, tab: Tab, line: u64, text: str, t: Theme, focused: bool,
+    mut state: ColorState, mut runs: Vec<InkSpan>) -> bool {
+    let page = cache.pages[if focused { 0u64 } else { 1u64 }]
+    if page.id == 0 || tab.document_id != page.id || page.slot >= cache.loaded.len() ||
+        page.version != tab.model.version || line < page.rows.first { return false }
+    let i = line - page.rows.first
+    if i >= page.rows.rows.len() { return false }
+    let row = page.rows.rows[i]
+    if row.limited || row.source != text || cache.loaded[page.slot].key != page.key { return false }
+    let palette = cache.loaded[page.slot].inks
+    runs.clear()
+    let embedded = false
+    for token in row.tokens {
+        if token.scope >= palette.len() { return false }
+        if palette[token.scope].script { embedded = true }
+        scoped_spans(text, token, palette[token.scope], t, mut state, mut runs)
+    }
+    let file_script = state.script
+    if embedded { state.script = true }
+    state.script_line(text, t, mut runs)
+    state.script = file_script
+    true
+}

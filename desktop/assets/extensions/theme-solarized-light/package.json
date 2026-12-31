@@ -1,0 +1,18 @@
+{
+  "name": "theme-solarized-light",
+  "displayName": "Solarized Light Theme",
+  "description": "Solarized light theme for Visual Studio Code",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "themes": [
+      {
+        "id": "Solarized Light",
+        "label": "Solarized Light",
+        "uiTheme": "vs",
+        "path": "./themes/solarized-light-color-theme.json"
+      }
+    ]
+  }
+}

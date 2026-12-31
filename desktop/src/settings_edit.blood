@@ -1,0 +1,118 @@
+namespace bloodedit
+
+// Splice only the requested value into nested JSONC. The byte ranges are
+// obtained from the source so comments and other extensions' keys survive.
+fn put_property(source: str, keys: [str], depth: u64, value: str, newline: str) -> Option<str> {
+    if depth >= keys.len { return .Some(value.clone()) }
+    let list = object_properties(source) ?? return .None
+    let name = keys[depth]
+    if list.find_key(name) is .Some(i) {
+        let field = list.fields[i]
+        let edit = put_property(source[field.lo..field.hi], keys, depth + 1, value, newline) ?? return .None
+        return .Some("${source[..field.lo]}$edit${source[field.hi..]}")
+    }
+    let indent = ""
+    for _ in 0..depth { indent.push("    ") }
+    let nested = put_property("{}", keys, depth + 1, value, newline) ?? return .None
+    let after = list.open + 1
+    let result = source[..after].clone()
+    result.push("$newline$indent    ${std.json.encode(name)}: $nested")
+    if !list.fields.is_empty() { result.push(",") }
+    if after < source.len() && source.byte(after) != 13 && source.byte(after) != 10 { result.push("$newline$indent") }
+    result.push(source[after..])
+    .Some(move result)
+}
+
+fn update_settings(source: str, keys: [str], value: str) -> Option<str> {
+    if keys.len == 0 || keys.len > 3 || source.len() > SEARCH_BYTES || jsonc(source).is_none() { return .None }
+    let newline = if source.contains("\r\n") { "\r\n" } else { "\n" }
+    let next = put_property(source, keys, 0, value, newline) ?? return .None
+    if next.len() > SEARCH_BYTES || jsonc(next).is_none() { return .None }
+    .Some(move next)
+}
+
+fn Workbench.workspace_file(s: Workbench) -> str {
+    if !s.tree.workspace.is_empty() { return s.tree.workspace.clone() }
+    if s.tree.root.is_empty() || s.tree.grouped() { return "" }
+    join(s.tree.root, ".vscode/settings.json")
+}
+
+fn Workbench.write_setting(mut s: Workbench, project: bool, section: str, key: str, value: str) -> bool needs { std.sys.Fs } {
+    if s.render || key.is_empty() || key.len() > 512 || section.len() > 256 { return false }
+    if !project && (!s.ensure_home() || s.user_settings.blocked || !s.store_user_settings()) {
+        s.notice("Save or repair your user settings before changing this setting.")
+        return false
+    }
+    let file = if project { s.workspace_file() } else { join(s.home, "settings.json") }
+    let multi = project && !s.tree.workspace.is_empty()
+    if file.is_empty() { s.notice("Save the workspace to a file before editing workspace settings."); return false }
+    if project && !multi {
+        let directory = parent(file)
+        if !(try std.sys.Fs.lstat(directory)).is_ok() {
+            std.sys.Fs.create_dir(directory) ?? { s.notice("Cannot create .vscode."); return false }
+        }
+        if !workspace_dir(directory, s.tree.root) { s.notice("Cannot update a linked settings directory."); return false }
+    }
+    let tab = for i in 0..s.tabs.len() { if same_path(s.tabs[i].path, file) { break i } } else { s.tabs.len() }
+    if tab < s.tabs.len() && (s.tabs[tab].model.dirty() || s.tabs[tab].external) {
+        s.notice("Save your pending settings file edits first.")
+        return false
+    }
+    let expected = if project { s.resources.stamp } else { s.user_settings.stamp }
+    if expected != file_stamp(file) { s.notice("Settings changed on disk. Reload the file first."); return false }
+    let original = ""
+    if expected.is_some() {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? { s.notice("Cannot read settings."); return false }
+        original = bytes.to_str() ?? { s.notice("Settings must use UTF-8."); return false }
+        if !project && original != s.user_settings.source || multi && original != s.tree.source {
+            s.notice("Settings changed on disk. Reload the file first.")
+            return false
+        }
+    }
+    let source = if expected.is_some() { original.clone() } else if project { "{\n}\n" } else {
+        patch_settings("{\n}\n", Preferences {}.settings_json(), s.prefs.settings_json()) ?? return false
+    }
+    let keys: Vec<str> = []
+    if multi { keys.push("settings") }
+    if !section.is_empty() { keys.push(section.clone()) }
+    keys.push(key.clone())
+    let .Some(next) = update_settings(source, keys, value) else {
+        s.notice("Check the settings file for invalid JSON or duplicate keys.")
+        return false
+    }
+    if !save_settings_file(file, expected, original, next, !project) {
+        s.notice("Settings could not be updated. Check for other edits or a read-only file.")
+        return false
+    }
+    if tab < s.tabs.len() {
+        if (try Tab.load(file)).ok() is .Some(updated) { s.replace_disk(tab, updated.clone()) }
+    }
+    if project {
+        if multi { s.tree.source = next.clone() }
+        s.reapply_settings()
+    } else { let _ = s.read_user_settings(false) }
+    true
+}
+
+fn save_settings_file(file: str, expected: Option<FileMark>, before: str, next: str, profile: bool) -> bool needs { std.sys.Fs } {
+    if profile {
+        let .Some(guard) = std.sys.Fs.try_lock_path(file) ?? return false else { return false }
+        defer guard.release()
+        return replace_settings_file(file, expected, before, next)
+    }
+    replace_settings_file(file, expected, before, next)
+}
+
+fn replace_settings_file(file: str, expected: Option<FileMark>, before: str, next: str) -> bool needs { std.sys.Fs } {
+    if expected != file_stamp(file) { return false }
+    if expected.is_none() {
+        let fd = std.sys.Fs.open(file, .CreateNew) ?? return false
+        let ok = (try std.sys.Fs.write_all(fd, std.bytes.of_str(next))).is_ok()
+        let closed = (try std.sys.Fs.close(move fd)).is_ok()
+        return ok && closed
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? return false
+    if data.view_of() != std.bytes.of_str(before) { return false }
+    std.sys.Fs.write(file, std.bytes.of_str(next)) ?? return false
+    true
+}

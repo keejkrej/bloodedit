@@ -1,0 +1,103 @@
+namespace bloodedit
+
+fn ScriptMember.detail(m: ScriptMember) -> str {
+    if m.method { return "(method) ${m.name}${m.value}" }
+    let label = if m.optional { "${m.name}?" } else { m.name.clone() }
+    "(property) $label: ${m.value}"
+}
+
+fn external_members(tab: Tab, at: editor.Position) -> Vec<ScriptMember> {
+    let facts = ScriptFacts.read(tab)
+    let name = tab.word(tab.model.buffer.offset(at))
+    let open = facts.record(name) ?? return []
+    facts.members(tab, open, false)
+}
+
+// Resolve a receiver immediately to the left of a member access. We deliberately
+// decline complex expressions here and defer to a full language server.
+fn Workbench.script_members(s: Workbench, anchor: u64) -> Vec<ScriptMember> needs { std.sys.Fs } {
+    let tab = s.tabs[s.active]
+    if !script_tab(tab) || anchor < 2 || !tab.model.buffer.boundary(anchor - 1) || tab.model.buffer.slice(anchor - 1, anchor) != "." { return [] }
+    let f = ScriptFacts.read(tab)
+    let end = f.before(anchor)
+    if end < 2 || !f.is_token(end - 1, ".") || f.words[end - 1].hi != anchor { return [] }
+    let n = if end > 2 && f.is_token(end - 2, "?") { end - 3 } else { end - 2 }
+    if n > 0 && f.is_token(n - 1, ".") { return [] }
+    let tok = f.words[n]
+    let b = f.binding(tok.value, n + 1) ?? return []
+    if b.object is .Some(open) {
+        return f.members(tab, open, b.index + 1 < f.words.len() && f.is_token(b.index + 1, "="))
+    }
+    let name = b.value.clone()
+    if (try name.find("<")).ok() is .Some(at) { name = name[0..at].trim().clone() }
+    if !editor.identifier(name) { return [] }
+    if f.record(name) is .Some(open) { return f.members(tab, open, false) }
+    let entry = s.imported_definition(name) ?? return []
+    if s.peek_tab(entry.path) is .Some(i) { return external_members(s.tabs[i], entry.pos) }
+    let source = Tab.load(entry.path) ?? return []
+    external_members(source, entry.pos)
+}
+
+fn Workbench.member_definition(s: Workbench, at: u64) -> Option<Choice> needs { std.sys.Fs } {
+    let tab = s.tabs[s.active]
+    let name = tab.word(at)
+    if name.is_empty() { return .None }
+    let anchor = tab.model.buffer.identifier_at(at).lo()
+    for member in s.script_members(anchor) {
+        if member.name == name {
+            return .Some(Choice { title: member.detail(), pos: member.pos, path: member.file.clone(), length: member.name.len() })
+        }
+    }
+    .None
+}
+
+fn script_tip(tab: Tab, at: u64) -> str {
+    if !script_tab(tab) { return "" }
+    let word = tab.word(at)
+    if word.is_empty() { return "" }
+    let f = ScriptFacts.read(tab)
+    let at_word = tab.model.buffer.identifier_at(at).lo()
+    let k = f.before(at_word)
+    if k >= f.words.len() || f.words[k].lo != at_word || !f.is_token(k, word) || (k > 0 && f.is_token(k - 1, ".")) { return "" }
+    let b = f.binding(word, k + 1) ?? return ""
+    if b.value.is_empty() { return "" }
+    "${b.kind} ${b.name}: ${b.value}"
+}
+
+fn ScriptFacts.property_context(f: ScriptFacts, at: u64) -> bool {
+    let k = f.before(at)
+    if k == 0 { return false }
+    let scope = if f.is_token(k - 1, "{") { k } else { f.words[k - 1].scope }
+    if scope == 0 { return false }
+    if !f.is_token(k - 1, "{") && !f.is_token(k - 1, ";") && !f.is_token(k - 1, ",") { return false }
+    let i = scope - 1
+    while i > scope.saturating_sub(24) {
+        i -= 1
+        if f.is_token(i, "interface") || f.is_token(i, "type") { return true }
+        if f.is_token(i, "{") || f.is_token(i, "}") || f.is_token(i, ";") || f.is_token(i, ")") { break }
+    }
+    false
+}
+
+fn suggestion_order(a: Suggestion, b: Suggestion) -> Ordering {
+    let first = std.text.lower(a.label)
+    let second = std.text.lower(b.label)
+    if first == second { return a.label.cmp(b.label) }
+    first.cmp(second)
+}
+
+fn Workbench.complete_members(s: Workbench, mut a: Assist) -> bool needs { std.sys.Fs } {
+    let members = s.script_members(a.anchor)
+    if members.is_empty() { return false }
+    let lower = std.text.lower(a.prefix)
+    let m = s.tabs[s.active].model
+    let range = m.buffer.identifier_at(m.caret())
+    let replace = editor.Selection { anchor: a.anchor, caret: std.num.max(m.caret(), range.hi()) }
+    for member in members {
+        if !lower.is_empty() && !std.text.lower(member.name).starts_with(lower) { continue }
+        a.items.push(Suggestion { label: member.name.clone(), detail: member.detail(),
+            icon: if member.method { "symbol-method" } else { "symbol-field" }, range: .Some(replace) })
+    }
+    a.items.sort_by(suggestion_order)
+    true
+}

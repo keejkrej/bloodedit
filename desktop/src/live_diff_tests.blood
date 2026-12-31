@@ -1,0 +1,132 @@
+namespace bloodedit
+
+test "working-tree comparisons share unsaved edits, typing, Undo, Save and single change staging with their source" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Requires Git"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-live-diff")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert local_history_command(exe, root, ["init", "--template=", "-q", "-b", "main"])
+        assert local_history_command(exe, root, ["config", "--local", "core.autocrlf", "false"])
+        let path = join(root, "first.txt")
+        std.sys.Fs.write(path, b"one\ntwo\nthree\nfour\nfive\n")?
+        assert local_history_command(exe, root, ["add", "."])
+        assert local_history_command(exe, root, ["commit", "-qm", "Starting point"])
+        std.sys.Fs.write(path, b"ONE\ntwo\nthree\nfour\nfive\n")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.tabs[0].model.goto(editor.Position { line: 5 })
+        s.on_text("unsaved ")
+        s.command(.Activity(.Source))
+        s.git()
+        s.command(.Diff(0))
+        s.git()
+        assert s.in_diff() && s.active == 1 && s.live_index() == .Some(0)
+        assert s.tabs[1].comparison is .Some(d) && d.live && d.changes.len() == 2 && d.new.line(5) == "unsaved five"
+        let l = s.dimensions()
+        let right = comparison_layout(l, true)
+        let x = right.content.x + 3.0 * l.cell
+        let y = right.content.y + 4.0
+        s.pointer(.DiffText(true), x, y, 1, ui.Mods {}, .Left)
+        s.on_text("!")
+        assert s.tabs[0].model.buffer.line(1) == "ONE!" && s.tabs[0].model.dirty()
+        assert s.tabs[1].comparison is .Some(updated) && updated.new.line(1) == "ONE!"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.line(1) == "ONE"
+        s.command(.Redo)
+        s.command(.DiffRestore(0))
+        assert s.tabs[0].model.buffer.line(1) == "one" && s.tabs[0].model.buffer.line(5) == "unsaved five"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.line(1) == "ONE!"
+        s.command(.DiffStage(1))
+        s.git()
+        assert s.message == "Staged one change."
+        assert s.repo.staged() == 1 && s.tabs[1].comparison is .Some(staged) && staged.changes.len() == 1
+        assert s.repo.baseline(path) == .Some("one\ntwo\nthree\nfour\nunsaved five\n")
+        assert std.sys.Fs.read(path)? == b"ONE\ntwo\nthree\nfour\nfive\n"
+        s.on_key(.Char { ch: 115 }, ui.Mods { cmd: true })
+        assert s.active == 1 && !s.tabs[0].model.dirty() && !s.tabs[1].model.dirty()
+        assert std.sys.Fs.read(path)? == b"ONE!\ntwo\nthree\nfour\nunsaved five\n"
+        s.git()
+        s.command(.Diff(0))
+        s.git()
+        assert s.in_diff() && !s.editing_comparison()
+        s.on_text("blocked")
+        assert !s.tabs[0].model.dirty()
+        s.command(.SelectAll)
+        s.command(.Copy)
+        assert (s.clip_read() ?? "") == "one\ntwo\nthree\nfour\nunsaved five\n"
+    }
+}
+
+test "a comparison with no open editor creates its source on demand and protects a concurrent edit on save" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-diff-conflict")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "sample.txt")
+        std.sys.Fs.write(path, b"hello world\n")?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(root)
+        s.compare("test", "hello\n", "hello world\n", "a", "b", path, "sample.txt")
+        let .Some(d) = std.mem.replace(mut s.tabs[0].comparison, .None) else { assert false; return }
+        d.live = true
+        s.tabs[0].comparison = .Some(move d)
+        s.on_text("new ")
+        assert s.tabs.len() == 2 && s.active == 0 && s.tabs[1].model.dirty()
+        assert s.tabs[1].model.buffer.text() == "new hello world\n"
+        std.sys.Fs.write(path, b"other process\n")?
+        s.command(.Save)
+        assert s.active == 1 && s.mode == .Conflict && s.tabs[1].model.dirty()
+        assert std.sys.Fs.read(path)? == b"other process\n"
+        s.command(.Cancel)
+        s.command(.Undo)
+        assert s.tabs[1].model.buffer.text() == "hello world\n"
+        s.activate(0)
+        assert s.refresh_comparison()
+        assert s.tabs[0].comparison is .Some(fresh) && fresh.new.text() == "hello world\n"
+    }
+}
+
+test "F7 changes the edit target, reactivation restores it and the final blank line has a caret" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-diff-f7")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let path = join(home, "sample.txt")
+        let current = "before\nONE\ngap\nTWO\n"
+        std.sys.Fs.write(path, std.bytes.of_str(current))?
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.folder(home)
+        assert s.open_file(path)
+        s.tabs[0].model.select_all()
+        s.compare("test", "before\none\ngap\ntwo\n", current, "a", "b", path, "sample.txt")
+        let id = s.doc_key(0)
+        let .Some(d) = std.mem.replace(mut s.tabs[1].comparison, .None) else { assert false; return }
+        d.live = true
+        d.target = id
+        d.disk = s.tabs[0].stamp
+        d.version = s.tabs[0].model.version
+        d.editor_rows()
+        d.focus_change()
+        assert d.rows.len() == 5 && d.rows[4].new == 5 && d.current_line() == 2
+        s.tabs[1].comparison = .Some(move d)
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.tabs[1].comparison is .Some(view) && view.current_line() == 4
+        s.on_text("second ")
+        assert s.tabs[0].model.buffer.text() == "before\nONE\ngap\nsecond TWO\n"
+        s.command(.PreviousChange)
+        s.on_text("first ")
+        assert s.tabs[0].model.buffer.line(2) == "first ONE"
+        s.activate(0)
+        s.tabs[0].model.select_all()
+        s.activate(1)
+        s.on_text("🙂")
+        assert s.tabs[0].model.buffer.line(2) == "first 🙂ONE"
+        s.on_key(.End, ui.Mods { cmd: true })
+        assert s.tabs[1].comparison is .Some(at_end) && at_end.current_line() == 5
+        s.on_text("tail")
+        assert s.tabs[0].model.buffer.line(5) == "tail"
+        s.command(.DiffPosition)
+        assert s.active == 0 && s.tabs[0].model.position() == editor.Position { line: 5, column: 5 }
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(current)
+    }
+}

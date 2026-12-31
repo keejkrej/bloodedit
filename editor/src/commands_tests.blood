@@ -1,0 +1,58 @@
+namespace editor
+
+test "vertical movement preserves preferred display column" {
+    let m = Model.new("\t🇩🇪hi\nx\n12345678")
+    m.goto(Position { column: 6 })
+    assert m.visual(m.caret()) == 6
+    m.navigate(.Down, false)
+    assert m.position() == Position { line: 2, column: 2 }
+    m.navigate(.Down, true)
+    assert m.position() == Position { line: 3, column: 7 }
+    assert m.selected() == "\n123456"
+    m.navigate(.Left, false)
+    assert m.caret() == m.buffer.end(2)
+    m.navigate(.Top, false)
+    m.navigate(.Home, false)
+    assert m.caret() == 1
+    m.navigate(.Home, false)
+    assert m.caret() == 0
+}
+
+test "typing a pair, splitting it and backspacing by indentation" {
+    let m = Model.new("    if ok ")
+    m.navigate(.End, false)
+    assert m.type_text("{")
+    assert m.buffer.text() == "    if ok {}"
+    assert m.newline()
+    assert m.buffer.text() == "    if ok {\n        \n    }"
+    assert m.position() == Position { line: 2, column: 9 }
+    assert m.erase(true)
+    assert m.position().column == 5
+    assert m.undo() && m.undo() && m.erase(true)
+    assert m.buffer.text() == "    if ok "
+}
+
+test "line commands preserve a backward selection" {
+    let m = Model.new("first\n    test\nlast")
+    m.select(Selection { anchor: 14, caret: 10 })
+    assert m.toggle_comment("//")
+    assert m.buffer.text() == "first\n    // test\nlast"
+    assert m.selected() == "test"
+    assert m.toggle_comment("//") && m.tab(true)
+    assert m.buffer.text() == "first\ntest\nlast"
+    assert m.move_lines(true)
+    assert m.buffer.text() == "first\nlast\ntest"
+    assert !m.move_lines(true) && m.copy_lines(false)
+    assert m.buffer.text() == "first\nlast\ntest\ntest"
+    assert m.delete_lines() && m.buffer.text() == "first\nlast\ntest"
+}
+
+test "select next occurrence and replace from all cursors" {
+    let m = Model.new("one + one + one")
+    assert m.next_occurrence() && m.next_occurrence() && m.next_occurrence()
+    assert !m.next_occurrence()
+    assert m.insert("三")
+    assert m.buffer.text() == "三 + 三 + 三"
+    assert m.undo()
+    assert m.selections.len() == 3
+}

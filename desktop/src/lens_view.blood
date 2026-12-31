@@ -1,0 +1,48 @@
+namespace bloodedit
+
+fn LensPage.measure_labels(mut page: LensPage, mut meter: TextMeter) needs { ui.WindowHost } {
+    for i in 0..page.items.len() {
+        if page.items[i].width > 0.0 || page.items[i].label.is_empty() { continue }
+        let width = meter.measure(page.items[i].label, 12.0, ui.FACE_REGULAR)
+        page.items[i].width = width
+    }
+    page.measure = false
+}
+
+fn paint_code_lens(tab: Tab, row: ViewRow, text: str, l: Layout, y: f32, focused: bool, interactive: bool, mut p: Surface) {
+    if !tab.has_code_lenses() || row.lens <= 0.0 { return }
+    if l.merge_lens && tab.has_conflicts() && tab.conflicts.at(row.line) is .Some(i) &&
+        tab.conflicts.conflicts[i].first == row.line { return }
+    let top = y - row.lens
+    if top < l.content.y - 0.01 { return }
+    let first = tab.lenses.first(row.line)
+    let indent = editor.display_width(text[0..editor.indentation(text)], tab.model.tab_size)
+    let x = l.content.x + std.f32.round((indent.to_f32() - row.band.left.to_f32()) * l.cell)
+    let scale = row.lens / 16.0
+    let edge = l.content.x + l.content.w
+    let name_size = 12.0 * scale
+    let divider = 9.5 * scale
+    let shown = 0u64
+    for n in first..tab.lenses.items.len() {
+        let lens = tab.lenses.items[n]
+        if lens.line != row.line || x >= edge { break }
+        if lens.label.is_empty() { continue }
+        if shown > 0 {
+            if x >= l.content.x { p.text(rect(x, top, divider, row.lens), "|", p.t.secondary, name_size, ui.FACE_REGULAR, .Center) }
+            x += divider
+        }
+        let width = if lens.width > 0.0 { lens.width * scale } else { editor.display_width(lens.label, 4).to_f32() * name_size * 0.5 }
+        if x >= l.content.x && x + 3.0 < edge {
+            let at = rect(x, top, std.f32.min(width + 1.0, edge - x), row.lens)
+            let action = Action.OpenCodeLens(n, !focused)
+            let enabled = interactive && !lens.locations.is_empty()
+            let hover = enabled && p.hover == action
+            let color = if hover { if p.t.light { p.t.link } else { 0x3a94bc } } else { p.t.secondary }
+            p.text(at, lens.label, color, name_size)
+            if enabled { p.target(at, action) }
+            if hover { p.box(rect(x, y - 2.0, at.w, 1.0), color) }
+        }
+        x += width
+        shown += 1
+    }
+}

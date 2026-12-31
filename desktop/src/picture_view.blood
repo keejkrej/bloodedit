@@ -1,0 +1,75 @@
+namespace bloodedit
+
+fn picture_bytes(n: u64) -> str {
+    if n < 1024 { return "${n}B" }
+    let mb = n >= 1048576
+    let factor = if mb { 1048576u64 } else { 1024u64 }
+    let units = if mb { "MB" } else { "KB" }
+    let value = (n * 100 + factor / 2) / factor
+    "${value / 100}.${value / 10 % 10}${value % 10}$units"
+}
+
+fn picture_status(tab: Tab, pic: Picture, w: f32, start: f32, y: f32, mut p: Surface) {
+    let end = w - 47.0
+    if end - start < 70.0 { return }
+    p.text(rect(end - 67.0, y, 67.0, 24.0), picture_bytes(tab.original.len()), p.t.secondary, 12.0, ui.FACE_REGULAR, .Right)
+    if end - start < 150.0 { return }
+    let dims = "${pic.width}x${pic.height}"
+    p.text(rect(end - 132.0, y, 80.0, 24.0), dims, p.t.secondary, 12.0, ui.FACE_REGULAR, .Right)
+    if end - start < 225.0 { return }
+    let x = end - 69.0 - dims.len().to_f32() * 6.4
+    let at = rect(x - 86.0, y, 92.0, 24.0)
+    if p.hover == .ImageZoom { p.box(at, p.t.hover, 4.0) }
+    p.text(rect(x - 81.0, y, 81.0, 24.0), zoom_label(pic.zoom), p.t.secondary, 12.0, ui.FACE_REGULAR, .Right)
+    p.target(at, .ImageZoom)
+}
+
+fn transparency_grid(at: ui.Rect, mut p: Surface) {
+    let color = if p.t.light { 0xe6e6e6u32 } else { 0x141414u32 }
+    let cell = if at.w * at.h > 4000000.0 { 16.0f32 } else { 8.0f32 }
+    let y = 0.0f32
+    let odd = false
+    while y < at.h {
+        let x = if odd { 0.0f32 } else { cell }
+        while x < at.w {
+            p.box(rect(at.x + x, at.y + y, std.f32.min(cell, at.w - x), std.f32.min(cell, at.h - y)), color)
+            x += cell * 2.0
+        }
+        odd = !odd
+        y += cell
+    }
+}
+
+fn draw_picture(s: Workbench, tab: Tab, pic: Picture, r: ui.Rect, mut p: Surface, focused: bool) {
+    let area = picture_area(r)
+    if area.w < 1.0 || area.h < 1.0 { return }
+    let frame = if focused { s.image_main } else { s.image_other }
+    let edge = if !focused || s.focus_tree || s.in_terminal() { 0u32 }
+        else if p.t.focus == 0x377794 { 0x2d6d8au32 } else { p.t.focus }
+    p.box(area, p.t.editor, 0.0, edge)
+    p.target(area, .ImageBody(!focused))
+    if frame.document != tab.document_id || frame.revision != tab.model.version { return }
+    if frame.failed {
+        p.text(area, "An error occurred while loading the image.", p.t.text, 13.0, ui.FACE_REGULAR, .Center)
+        return
+    }
+    if frame.id.is_none() || frame.crop != pic.crop(area) { return }
+    let at = pic.bounds(area)
+    if pic.alpha { transparency_grid(at, mut p) }
+    let layer = p.layers.len() - 1
+    p.layers[layer].images.push(PictureMark { at, id: frame.id, name: tab.name.clone() })
+    if !focused || area.w < 185.0 || area.h < 46.0 || s.mode != .Normal || !inside(area, s.mouse_x, s.mouse_y) { return }
+    p.next()
+    let x = area.x + area.w - 184.0
+    let y = area.y + 8.0
+    let tools = rect(x, y, 164.0, 32.0)
+    p.box(tools, p.t.popup, 6.0, p.t.border)
+    p.target(tools, .Separator)
+    p.button(rect(x + 4.0, y + 4.0, 24.0, 24.0), "zoom-out", .ImageOut)
+    let label = rect(x + 28.0, y + 4.0, 82.0, 24.0)
+    if p.hover == .ImageZoom { p.box(label, p.t.hover, 4.0) }
+    p.text(label, zoom_label(pic.zoom), p.t.text, 12.0, ui.FACE_REGULAR, .Center)
+    p.target(label, .ImageZoom)
+    p.button(rect(x + 110.0, y + 4.0, 24.0, 24.0), "zoom-in", .ImageIn)
+    p.button(rect(x + 136.0, y + 4.0, 24.0, 24.0), "screen-normal", .ImageScale(0))
+}

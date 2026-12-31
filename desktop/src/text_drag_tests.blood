@@ -1,0 +1,77 @@
+namespace bloodedit
+
+test "text drag delays clicks, preserves selection on escape and supports Ctrl on release" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("drop me\nhere")
+        let sel = editor.Selection { anchor: 0, caret: 4 }
+        s.tabs[0].model.select(sel)
+        let l = s.dimensions()
+        let x = l.content.x + 2.0 * l.cell
+        let y = l.content.y + 0.5 * l.line_h
+        let down = Msg.Down { action: .Edit, x, y, clicks: 1, mods: ui.Mods {}, button: .Left }
+        let release = Msg.PointerUp { x, y, action: .Edit, copy: false }
+        let hover = Msg.Move { x: l.content.x, y: y + l.line_h, action: .Edit }
+        handle(mut s, down.clone())
+        assert s.drag == .TextMove && s.tabs[0].model.primary() == sel
+        handle(mut s, release)
+        assert s.tabs[0].model.caret() == 2 && s.tabs[0].model.primary().empty()
+        s.tabs[0].model.select(sel)
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        assert s.text_drag.moved && s.text_drag.target == .Some(8)
+        handle(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert s.drag == .None && s.tabs[0].model.primary() == sel
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        handle(mut s, .CopyDrag(true))
+        assert s.text_drag.copy
+        let _ = render(s, l)
+        handle(mut s, .PointerUp { x: l.content.x, y: y + l.line_h, action: .Edit, copy: true })
+        assert s.tabs[0].model.buffer.text() == "drop me\ndrophere" && s.tabs[0].model.selected() == "drop"
+        s.command(.Undo)
+        handle(mut s, down.clone())
+        handle(mut s, hover.clone())
+        handle(mut s, .PointerUp { x: l.content.x, y: y + l.line_h, action: .Edit, copy: false })
+        assert s.tabs[0].model.buffer.text() == " me\ndrophere" && s.tabs[0].model.selected() == "drop"
+        s.command(.Undo)
+        handle(mut s, down.clone())
+        let _ = s.tabs[0].model.insert("later")
+        handle(mut s, hover.clone())
+        assert s.drag == .None && s.tabs[0].model.buffer.text() == "later me\nhere"
+        s.tabs[0].model.select(sel)
+        s.editor_options.drag_drop = false
+        handle(mut s, down.clone())
+        assert s.drag == .Edit && s.tabs[0].model.primary().empty()
+    }
+}
+
+test "text drag across split editors uses passive offsets and links undo across models" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("from")
+        s.new_file()
+        s.on_text("to")
+        s.activate(0)
+        s.create_group(1, false)
+        s.tabs[0].model.select_all()
+        let l = s.dimensions()
+        let right = l.inactive(s.minimap)
+        let x = right.content.x + 2.0 * l.cell
+        let y = l.content.y + 0.5 * l.line_h
+        let down = Msg.Down { action: .Edit, x: l.content.x + l.cell, y, clicks: 1, mods: ui.Mods {}, button: .Left }
+        handle(mut s, down.clone())
+        handle(mut s, .Move { x, y, action: .OtherEdit })
+        assert s.text_drag.moved && s.text_drag.other && s.text_drag.target == .Some(2)
+        handle(mut s, .PointerUp { x, y, action: .OtherEdit, copy: false })
+        assert s.active == 1 && s.tabs[0].model.buffer.len() == 0
+        assert s.tabs[1].model.buffer.text() == "tofrom" && s.tabs[1].model.selected() == "from"
+        s.command(.Undo)
+        assert s.mode == .Normal && s.tabs[0].model.buffer.text() == "from" && s.tabs[1].model.buffer.text() == "to"
+        s.other_group()
+        s.command(.Redo)
+        assert s.tabs[0].model.buffer.len() == 0 && s.tabs[1].model.buffer.text() == "tofrom"
+    }
+}

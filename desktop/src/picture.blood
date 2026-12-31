@@ -1,0 +1,177 @@
+// Zoom levels and fit behavior adapted from VS Code's imageViewer.ts.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+namespace bloodedit
+
+const PICTURE_LIMIT: u64 = 16777216
+
+fn picture_caps() -> image.Caps { image.Caps { max_pixels: PICTURE_LIMIT, max_chunks: 4096 } }
+fn picture_path(path: str) -> bool {
+    match ext(path) {
+        "png" | "jpg" | "jpeg" | "jfif" | "webp" | "bmp" | "gif" | "qoi" | "ppm" | "tga" | "tif" | "tiff" => true
+        _ => false
+    }
+}
+
+// Read the header on open. The runner decodes only files actually on screen.
+fn Tab.load_editor(path: str) -> Tab needs { std.sys.Fs } fails { OpenError } {
+    if ext(path) == "svg" {
+        let doc = Tab.load(path)?
+        let _ = doc.open_vector()
+        return move doc
+    }
+    if !picture_path(path) { return Tab.load(path)? }
+    let st = std.sys.Fs.stat(path) ?? fail .Missing
+    if st.kind != .File { fail .Unreadable }
+    if st.len > MAX_FILE { fail .Large }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_FILE) ?? fail .Unreadable
+    let header = image.inspect(bytes.view_of(), picture_caps()) catch {
+        image.Error.PixelLimit { .. } => fail .Large
+        _ => return Tab.load(path)?
+    }
+    let pic = Picture { width: header.w.to_u64(), height: header.h.to_u64(), alpha: header.has_alpha }
+    Tab { path: path.clone(), name: base(path), model: editor.Model.new(""), picture: .Some(pic), readonly: true,
+        lang: "image", original: std.bytes.Bytes.into_vec(move bytes), existed: true, stamp: .Some(FileMark.of(st)) }
+}
+
+@derive(Copy)
+struct Picture {
+    width: u64
+    height: u64
+    alpha: bool = false
+    vector: bool = false
+    source_revision: u64 = 0
+    zoom: f32 = 0.0
+    cx: f32 = 0.5
+    cy: f32 = 0.5
+}
+
+@derive(Copy, Eq)
+struct PhotoCrop {
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+}
+
+fn picture_area(r: ui.Rect) -> ui.Rect {
+    rect(r.x + 1.0, r.y + TABS + CRUMBS, r.w - 2.0, r.h - TABS - CRUMBS - 1.0)
+}
+
+fn Picture.scale(pic: Picture, area: ui.Rect) -> f32 {
+    if pic.zoom > 0.0 { return pic.zoom }
+    std.f32.min(1.0, std.f32.min(std.f32.max(1.0, area.w - 20.0) / pic.width.to_f32(),
+        std.f32.max(1.0, area.h - 20.0) / pic.height.to_f32()))
+}
+
+fn crop_axis(center: f32, length: u64, visible: f32, scale: f32) -> (u64, u64) {
+    let count = std.num.max(1u64, std.num.min(length, (visible / scale).to_u64()))
+    let origin = center * length.to_f32() - count.to_f32() * 0.5
+    (std.f32.round(std.f32.clamp(origin, 0.0, (length - count).to_f32())).to_u64(), count)
+}
+
+fn Picture.crop(pic: Picture, area: ui.Rect) -> PhotoCrop {
+    let scale = pic.scale(area)
+    let (x, w) = crop_axis(pic.cx, pic.width, area.w, scale)
+    let (y, h) = crop_axis(pic.cy, pic.height, area.h, scale)
+    PhotoCrop { x, y, w, h }
+}
+
+fn Picture.bounds(pic: Picture, area: ui.Rect) -> ui.Rect {
+    let scale = pic.scale(area)
+    let crop = pic.crop(area)
+    let w = std.f32.min(area.w, std.f32.max(1.0, std.f32.round(scale * crop.w.to_f32())))
+    let h = std.f32.min(area.h, std.f32.max(1.0, std.f32.round(scale * crop.h.to_f32())))
+    rect(area.x + std.f32.round((area.w - w) * 0.5), area.y + std.f32.round((area.h - h) * 0.5), w, h)
+}
+
+fn pan_axis(center: f32, delta: f32, length: u64, visible: u64, scale: f32) -> f32 {
+    let half = visible.to_f32() * 0.5 / length.to_f32()
+    std.f32.clamp(center + delta / (scale * length.to_f32()), half, 1.0 - half)
+}
+
+fn Picture.pan(mut pic: Picture, area: ui.Rect, dx: f32, dy: f32) {
+    let crop = pic.crop(area)
+    let scale = pic.scale(area)
+    pic.cx = pan_axis(pic.cx, dx, pic.width, crop.w, scale)
+    pic.cy = pan_axis(pic.cy, dy, pic.height, crop.h, scale)
+}
+
+fn next_zoom(value: f32, increase: bool) -> f32 {
+    let levels: Vec<f32> = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0]
+    let prev = 0.1f32
+    for level in levels {
+        if increase && level > value { return level }
+        if level < value { prev = level }
+    }
+    if increase { 20.0 } else { prev }
+}
+
+fn zoom_label(zoom: f32) -> str {
+    if zoom == 0.0 { "Whole Image" } else { "${std.f32.round(zoom * 100.0).to_u64()}%" }
+}
+
+fn image_zooms() -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    for value in [1000u64, 500, 200, 100, 50, 20, 0] {
+        list.push(Choice { title: zoom_label(value.to_f32() / 100.0), action: .ImageScale(value) })
+    }
+    move list
+}
+
+fn Workbench.picture_move(mut s: Workbench, other: bool, action: Action, dx: f32, dy: f32) {
+    if !s.has_file() { return }
+    let l = s.dimensions()
+    let i = if other { s.split ?? return } else { s.active }
+    let .Some(pic) = s.tabs[i].picture else { return }
+    let area = picture_area(if other { l.other } else { l.area })
+    match action {
+        .ImageIn | .ImageOut => { pic.zoom = next_zoom(pic.scale(area), action == .ImageIn) }
+        .ImageScale(value) => { pic.zoom = value.to_f32() / 100.0 }
+        _ => {}
+    }
+    pic.pan(area, dx, dy)
+    s.tabs[i].picture = .Some(pic)
+}
+
+fn Workbench.picture_wheel(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods) -> bool {
+    if !s.has_file() || s.welcome || s.mode != .Normal { return false }
+    let l = s.dimensions()
+    let other = s.split.is_some() && inside(picture_area(l.other), x, y)
+    if !other && !inside(picture_area(l.area), x, y) { return false }
+    let i = if other { s.split ?? return false } else { s.active }
+    if s.tabs[i].picture.is_none() { return false }
+    if mods.cmd { s.picture_move(other, if dy < 0.0 { .ImageIn } else { .ImageOut }, 0.0, 0.0) }
+    else if mods.shift { s.picture_move(other, .None, dy + dx, 0.0) }
+    else { s.picture_move(other, .None, dx, dy) }
+    true
+}
+
+fn Workbench.picture_key(mut s: Workbench, key: ui.KeyIn, action: Action) -> bool {
+    if !s.has_file() || s.tabs[s.active].picture.is_none() { return false }
+    if action == .ResetZoom { s.picture_move(false, .ImageScale(0), 0.0, 0.0); return true }
+    if action == .FontUp || action == .FontDown {
+        s.picture_move(false, if action == .FontUp { .ImageIn } else { .ImageOut }, 0.0, 0.0)
+        return true
+    }
+    match key {
+        .Up => s.picture_move(false, .None, 0.0, -40.0)
+        .Down => s.picture_move(false, .None, 0.0, 40.0)
+        .Left => s.picture_move(false, .None, -40.0, 0.0)
+        .Right => s.picture_move(false, .None, 40.0, 0.0)
+        .Home => s.picture_move(false, .ImageScale(0), 0.0, 0.0)
+        _ => return false
+    }
+    true
+}
+
+fn Workbench.copy_image(mut s: Workbench) needs { ui.desktop.Host } {
+    if !s.has_file() || s.tabs[s.active].picture.is_none() { return }
+    let tab = s.tabs[s.active]
+    let .Some(pic) = tab.picture else { return }
+    let pixels: Vec<u8> = []
+    if !tab.decode_picture(pic, 1, mut pixels) { s.notice("Cannot decode the image."); return }
+    let decoded = image.Image { w: pic.width.to_u32(), h: pic.height.to_u32(), pixels: move pixels }
+    let png = image.png_encode(decoded) ?? { s.notice("Cannot encode the image."); return }
+    ui.desktop.clipboard_write_png(png) ?? { s.notice("Cannot copy the image to the clipboard."); return }
+    s.clipboard_line = ""
+}

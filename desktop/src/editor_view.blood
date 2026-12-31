@@ -1,0 +1,282 @@
+namespace bloodedit
+
+fn tone(t: Theme, kind: syntax.Tone) -> u32 {
+    let custom = t.tokens.lookup(kind)
+    if custom != UNSET_RGB { return custom }
+    if t.light {
+        return match kind {
+            .Keyword | .Deletion => 0xcf222e
+            .StringLit => 0x0a3069
+            .Comment => 0x6e7781
+            .Number => 0x098658
+            .Constant | .Info => 0x0550ae
+            .Function => 0x8250df
+            .Property | .Parameter => 0x953800
+            .Type | .Addition => 0x116329
+            .Operator => 0x000000
+            _ => 0x1f2328
+        }
+    }
+    match kind {
+        .Keyword | .Deletion => 0xff7b72
+        .StringLit => 0xa5d6ff
+        .Comment => 0x8b949e
+        .Number => 0xb5cea8
+        .Operator => 0xd4d4d4
+        .Constant | .Info => 0x79c0ff
+        .Function => 0xd2a8ff
+        .Property | .Parameter => 0xffa657
+        .Type | .Addition => 0x7ee787
+        .Variable | .Plain => 0xc9d1d9
+        _ => t.code
+    }
+}
+
+fn language(name: str) -> str {
+    let extension = ext(name)
+    if extension == "txt" || extension == "md" || extension.is_empty() { return "text" }
+    if syntax.lang_from_name(extension) is .Plain { return "generic" }
+    move extension
+}
+
+fn bracket_color(t: Theme, depth: u64) -> u32 {
+    match depth % 3 {
+        0 => if t.light { 0x0431fa } else { 0xffd700 }
+        1 => if t.light { 0x319331 } else { 0xda70d6 }
+        _ => if t.light { 0x7b3814 } else { 0x179fff }
+    }
+}
+
+fn span_color(t: Theme, token: str, kind: syntax.Tone, mut depth: u64) -> u32 {
+    if t.colorize && token.len() == 1 && kind != .Comment && kind != .StringLit {
+        if "{[(".contains(token) {
+            depth += 1
+            return bracket_color(t, depth - 1)
+        }
+        if ")]}".contains(token) {
+            if depth > 0 { depth -= 1 }
+            return bracket_color(t, depth)
+        }
+    }
+    tone(t, kind)
+}
+
+@derive(Copy)
+struct InkSpan { lo: u64, hi: u64, ink: u32, kind: syntax.Tone, bold: bool = false, italic: bool = false, underline: bool = false, strike: bool = false, swatch: Option<u64> = .None, inlay: u64 = 0 }
+
+fn emit_color(mut runs: Vec<InkSpan>, text: str, t: Theme, kind: syntax.Tone,
+    lo: u64, hi: u64, mut state: ColorState) {
+    if hi <= lo { return }
+    let token = text[lo..hi]
+    let ink = span_color(t, token, kind, mut state.depth)
+    if t.colorize && state.script && token == "<" && type_arguments(text, lo) {
+        ink = bracket_color(t, state.depth)
+        state.depth += 1
+        state.angles += 1
+    }
+    if t.colorize && state.angles > 0 && token == ">" && (lo == 0 || text.byte(lo - 1) != 61) {
+        state.angles -= 1
+        state.depth = state.depth.saturating_sub(1)
+        ink = bracket_color(t, state.depth)
+    }
+    if t.tokens.plain == UNSET_RGB && kind == .Keyword {
+        if token == "string" || token == "number" || token == "boolean" || token == "void" {
+            ink = if t.light { 0x267f99 } else { 0x4ec9b0 }
+        } else if token == "readonly" || token == "new" || token == "of" {
+            ink = if t.light { 0x0000ff } else { 0x569cd6 }
+        } else if token == "import" || token == "from" || token == "type" || token == "for" || token == "export"
+            || token == "continue" || token == "break" || token == "if" || token == "return" || token == "else" || token == "while" {
+            ink = if t.light { 0xaf00db } else { 0xc586c0 }
+        }
+    }
+    if t.tokens.plain == UNSET_RGB && kind == .Type { ink = if t.light { 0x267f99 } else { 0x4ec9b0 } }
+    if (kind == .Plain || kind == .Variable) && hi < text.len() && text.byte(hi) == 58 { ink = tone(t, .Property) }
+    if (kind == .Property || kind == .Keyword) && hi < text.len() && text.byte(hi) == 40 &&
+        lo > 0 && text.byte(lo - 1) == 46 { ink = tone(t, .Function) }
+    runs.push(InkSpan { lo, hi, ink, kind })
+}
+
+fn color_runs(text: str, spans: [syntax.Span], t: Theme, mut state: ColorState, mut runs: Vec<InkSpan>) {
+    runs.clear()
+    for span in spans {
+        let start = span.start
+        // The lexer may coalesce consecutive punctuation. Color delimiters
+        // once before splitting a line into independently painted screen rows.
+        if span.end > start + 1 && (span.tone == .Operator || span.tone == .Punctuation || span.tone == .Plain) {
+            for j in span.start..span.end {
+                let b = text.byte(j)
+                if b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 ||
+                    (state.script && ((b == 60 && type_arguments(text, j)) || (b == 62 && state.angles > 0))) {
+                    emit_color(mut runs, text, t, span.tone, start, j, mut state)
+                    emit_color(mut runs, text, t, span.tone, j, j + 1, mut state)
+                    start = j + 1
+                }
+            }
+        }
+        emit_color(mut runs, text, t, span.tone, start, span.end, mut state)
+    }
+    state.script_line(text, t, mut runs)
+}
+
+fn highlight(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, sel: editor.Selection, ink: u32, edge: u32 = 0) {
+    let start = tab.model.buffer.start(row.line)
+    let end = tab.model.buffer.end(row.line)
+    if sel.hi() < start || sel.lo() > end || sel.empty() { return }
+    let from = tab.model.visual(std.num.max(sel.lo(), start))
+    let to = tab.model.visual(std.num.min(sel.hi(), end)) + if sel.hi() > end { 1u64 } else { 0u64 }
+    let left = row.band.left
+    let a = std.num.max(from, left)
+    let z = std.num.min(to, if row.band.final_row { left + l.columns } else { row.band.right })
+    if a < z {
+        let x = tab.column_x(l, row, a)
+        let end = std.f32.min(l.content.x + l.content.w, tab.column_x(l, row, z))
+        if x >= end { return }
+        let box = rect(x, y, end - x, l.line_h)
+        if edge == 0 { p.box(box, ink, 1.0) }
+        else {
+            p.box(box, edge)
+            p.box(rect(box.x + 2.0, box.y + 2.0, box.w - 4.0, box.h - 4.0), ink)
+        }
+    }
+}
+
+fn col_in_band(b: editor.Band, col: u64, columns: u64) -> bool {
+    col >= b.left && (col < b.right || b.final_row && col <= b.left + columns)
+}
+
+@derive(Copy)
+struct LineGuides {
+    depth: u64 = 0
+    active: u64 = 0
+}
+
+fn paint_line(mut p: Surface, l: Layout, tab: Tab, text: str, spans: [InkSpan],
+    row: ViewRow, y: f32, size: f32, whitespace: bool, interactive: bool = false, origin: u64 = 0, guides: Option<LineGuides> = .None) {
+    let t = p.t
+    let x = l.content.x
+    let tab_size = tab.model.tab_size
+    let left = row.band.left
+    let right = if row.band.final_row { left + l.columns } else { row.band.right }
+    let info = guides ?? LineGuides {}
+    if guides.is_none() && t.guides && origin == 0 {
+        let prefix = editor.indentation(text)
+        let cells = editor.display_width(text[0..prefix], tab_size)
+        info.depth = (cells + tab_size - 1) / tab_size
+    }
+    let stop = std.num.min(info.depth * tab_size, right)
+    let col = left - left % tab_size
+    while col < stop {
+        if col >= left {
+            let ink = if col / tab_size + 1 == info.active { t.active_guide } else { t.guide }
+            p.box(rect(x + (col - left).to_f32() * l.cell, y, 1.0, l.line_h), ink)
+        }
+        col += tab_size
+    }
+    col = origin
+    for span in spans {
+        if col >= right { break }
+        if span.inlay != 0 {
+            if col >= left && span.inlay <= tab.inlays.hints.len() {
+                let hint = tab.inlays.hints[span.inlay - 1]
+                let at = x + (col - left).to_f32() * l.cell
+                paint_inlay(mut p, hint, span.inlay - 1, at, y, l, size, interactive)
+                x += hint.width(l)
+            }
+            continue
+        }
+        if span.swatch is .Some(index) {
+            if col >= left {
+                let at = x + (col - left).to_f32() * l.cell
+                if at + l.swatch <= l.content.x + l.content.w {
+                    draw_swatch(mut p, swatch_box(l, at, y), span.ink, index, interactive)
+                }
+                x += l.swatch
+            }
+            continue
+        }
+        let token = text[span.lo..span.hi]
+        let next = col
+        if span.kind == .Space {
+            for i in span.lo..span.hi {
+                let tab_char = text.byte(i) == 9
+                if whitespace && next >= left && next < right {
+                    let px = x + (next - left).to_f32() * l.cell
+                    if tab_char { p.text(rect(px, y, l.cell * 2.0, l.line_h), "→", t.secondary, size, l.face) }
+                    else { p.box(rect(px + l.cell * 0.45, y + l.line_h * 0.5, 1.6, 1.6), t.secondary) }
+                }
+                next += if tab_char { tab_size - next % tab_size } else { 1 }
+            }
+        } else {
+            next += editor.display_width(token, tab_size)
+            if next > left && col < right {
+                let a = if col < left { editor.display_byte(token, left - col, tab_size) } else { 0u64 }
+                let z = if next > right { editor.display_byte(token, right - col, tab_size) } else { token.len() }
+                let at = x + (std.num.max(col, left) - left).to_f32() * l.cell
+                if z > a {
+                    let end = l.content.x + l.content.w
+                    let font = if span.bold { l.strong } else if span.italic && l.face == CODE && std.os.target() is .Windows { ITALIC_CODE } else { l.face }
+                    p.owned_text(rect(at, y, end - at + 2.0, l.line_h), token[a..z].clone(), span.ink, size, font)
+                    if span.underline || span.strike {
+                        let w = std.f32.min(end - at, (std.num.min(next, right) - std.num.max(col, left)).to_f32() * l.cell)
+                        if span.underline { p.box(rect(at, y + l.line_h - 2.0, w, 1.0), span.ink) }
+                        if span.strike { p.box(rect(at, y + l.line_h * 0.53, w, 1.0), span.ink) }
+                    }
+                }
+            }
+        }
+        col = next
+    }
+    if tab.is_folded(row.line) && row.band.final_row && col >= left && col + 3 < right {
+        let box = rect(x + (col - left).to_f32() * l.cell + 2.0, y, l.cell * 1.8, l.line_h)
+        p.icon(box, "ellipsis", t.secondary, 14.0)
+        p.target(box, .Fold(row.line))
+    }
+}
+
+fn paint_map_line(mut p: Surface, l: Layout, text: str, spans: [syntax.Span], slot: u64, tab_size: u64,
+    band: editor.Band = editor.Band { left: 0, right: 1000000, final_row: true }) {
+    let start = l.content.x + l.content.w + 8.0
+    let y = l.content.y + slot.to_f32() * 2.0
+    let right = std.num.min(band.right, band.left + std.f32.max(0.0, l.map_w - 8.0).to_u64())
+    let col = 0u64
+    let at = 0u64
+    for span in spans {
+        if col >= right { break }
+        let a = col
+        while at < span.end && at < text.len() && col < right {
+            let c = text.byte(at)
+            if c == 9 { col += tab_size - col % tab_size; at += 1 }
+            else if c < 128 { col += 1; at += 1 }
+            else {
+                let cluster = std.text.cluster_in(text, at, text.len())
+                col += cluster.width
+                at = cluster.end
+            }
+        }
+        let lo = std.num.max(a, band.left)
+        let hi = std.num.min(col, right)
+        if span.tone == .Space || hi <= lo || span.start >= text.len() { continue }
+        let ink = tone(p.t, span.tone)
+        let first = text.byte(span.start)
+        let shift = if first == 46 || first == 44 || first == 95 { 0.85f32 } else { 0.15f32 }
+        p.box(rect(start + (lo - band.left).to_f32(), y + shift, (hi - lo).to_f32(), 1.05), ink, 0.0, 0, 0.43)
+    }
+}
+
+fn paint_caret(mut p: Surface, l: Layout, row: ViewRow, tab: Tab, y: f32, caret: u64, mark: str, size: f32, style: u64) {
+    if tab.model.buffer.line_at(caret) != row.line { return }
+    let at = tab.model.visual(caret)
+    if !col_in_band(row.band, at, l.columns) { return }
+    let cx = tab.column_x(l, row, at)
+    if cx > l.content.x + l.content.w { return }
+    let t = p.t
+    if !mark.is_empty() {
+        p.next()
+        let w = std.f32.min(l.content.x + l.content.w - cx, editor.display_width(mark, 4).to_f32() * l.cell)
+        p.box(rect(cx, y, w, l.line_h), t.selected)
+        p.text(rect(cx, y, w, l.line_h), mark, t.code, size, l.face)
+        p.box(rect(cx, y + l.line_h - 1.0, w, 1.0), t.active)
+    } else if style == 1 { p.box(rect(cx, y, l.cell, l.line_h), t.active, 0.0, 0, 0.46) }
+    else if style == 2 { p.box(rect(cx, y + l.line_h - 2.0, l.cell, 2.0), t.active) }
+    else { p.box(rect(cx, y, 1.5, l.line_h), t.active) }
+}

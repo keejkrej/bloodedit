@@ -1,0 +1,311 @@
+namespace bloodedit
+
+// The inline renderer stays on the source tab. An adjacent preview has its
+// own view, keyed by an editor identity that survives Save As and tab moves.
+struct Markdown {
+    side: bool = false
+    source: u64 = 0
+    file: str = ""
+    version: u64 = 0
+    measured: bool = false
+    host: u64 = 0
+    page: MdPage = MdPage {}
+    offset: f32 = 0.0
+    last_top: u64 = 0
+    grip: f32 = 0.0
+    assets: Vec<MdAsset> = []
+    checked: u64 = 0
+}
+
+fn Tab.is_markdown(tab: Tab) -> bool {
+    if !tab.lang.is_empty() { return tab.lang == "md" || tab.lang == "markdown" || tab.lang == "mdx" }
+    label(tab.name) == "Markdown"
+}
+
+fn Workbench.wrapped(s: Workbench, tab: Tab) -> bool {
+    if tab.wrap_override is .Some(enabled) { return enabled }
+    if tab.options is .Some(o) { return o.wrap }
+    if tab.is_markdown() { s.markdown_wrap } else { s.wrap }
+}
+
+fn Workbench.doc_key(mut s: Workbench, i: u64) -> u64 {
+    if s.tabs[i].document_id == 0 {
+        s.next_document += 1
+        s.tabs[i].document_id = s.next_document
+    }
+    s.tabs[i].document_id
+}
+
+fn Workbench.doc_index(s: Workbench, id: u64, file: str) -> Option<u64> {
+    for i in 0..s.tabs.len() { if id != 0 && s.tabs[i].document_id == id { return .Some(i) } }
+    if !file.is_empty() {
+        for i in 0..s.tabs.len() { if same_path(s.tabs[i].path, file) { return .Some(i) } }
+    }
+    .None
+}
+
+fn Workbench.open_markdown(mut s: Workbench, side: bool, offset: f32 = 0.0) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = s.active
+    if s.tabs[i].markdown.is_some() {
+        if !s.show_markdown_source(i, .None) || !side { return }
+        i = s.active
+    }
+    if !s.tabs[i].is_markdown() { s.notice("Open a Markdown file to preview it."); return }
+    if s.tabs[i].model.buffer.len() > MARKDOWN_LIMIT { s.notice("Markdown preview supports files up to 512 KiB."); return }
+    s.cancel()
+    s.assist = Assist {}
+    s.focus_tree = false
+    s.console.focus = false
+    s.tabs[i].model.end_snippet()
+    s.tabs[i].preview = false
+    let doc = s.doc_key(i)
+    let file = s.tabs[i].path.clone()
+    let preview = Markdown { side, source: doc, file: file.clone(), offset, last_top: if offset > 0.0 { s.tabs[i].top } else { 0u64 } }
+    if !side && !s.tabs[i].views.shared { s.tabs[i].markdown = .Some(move preview); return }
+    preview.side = true
+    let dest = s.tabs.len()
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].markdown is .Some(m) && m.side && (m.source == doc || !file.is_empty() && same_path(m.file, file)) {
+            dest = j
+            break
+        }
+    }
+    if s.split.is_some() { s.other_group() }
+    if dest == s.tabs.len() {
+        s.tabs.push(Tab { path: "", name: "Preview ${s.tabs[i].name}", lang: "markdown-preview",
+            model: editor.Model.new(""), readonly: true, markdown: .Some(move preview) })
+    }
+    s.activate(dest)
+    if s.split.is_none() { s.create_group(i, true) }
+    if !file.is_empty() { s.tree.reveal(file) }
+}
+
+fn Workbench.show_markdown_source(mut s: Workbench, i: u64, at: Option<u64>) -> bool needs { std.sys.Fs } {
+    if i >= s.tabs.len() { return false }
+    let .Some(m) = s.tabs[i].markdown else { return false }
+    let file = m.file.clone()
+    let side = m.side
+    let existing = s.doc_index(m.source, file)
+    if !side { s.tabs[i].markdown = .None }
+    if existing is .Some(j) {
+        if !s.in_group(j, s.right) { s.other_group() }
+        s.tabs[j].markdown = .None
+        s.activate(j)
+    } else {
+        if file.is_empty() { s.notice("The source document is no longer open."); return false }
+        if s.split.is_some() && s.active == i { s.other_group() }
+        if !s.open_file(file) { return false }
+    }
+    if at is .Some(pos) {
+        let j = s.active
+        let line = s.tabs[j].model.buffer.line_at(std.num.min(pos, s.tabs[j].model.buffer.len()))
+        s.tabs[j].model.goto(editor.Position { line, column: 1 })
+    }
+    s.reveal()
+    true
+}
+
+fn md_area(r: ui.Rect, side: bool) -> ui.Rect {
+    let top = if side { TABS } else { TABS + CRUMBS }
+    rect(r.x + 1.0, r.y + top, r.w - 2.0, r.h - top - 1.0)
+}
+
+fn MdPage.region_at(page: MdPage, y: f32) -> Option<u64> {
+    if page.regions.is_empty() { return .None }
+    let lo = 0u64
+    let hi = page.regions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if page.regions[mid].y <= y { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(lo.saturating_sub(1))
+}
+
+fn MdPage.offset_for(page: MdPage, byte: u64) -> f32 {
+    if byte == 0 { return 0.0 }
+    let y = 0.0f32
+    for part in page.regions {
+        if part.first > byte { break }
+        y = part.y
+        if part.last > byte {
+            return y + (part.bottom - y) * (byte - part.first).to_f32() / (part.last - part.first).to_f32()
+        }
+    }
+    y
+}
+
+// scrollBeyondLastLine reserves a viewport minus one line below the document.
+fn Markdown.limit(m: Markdown, h: f32) -> f32 {
+    std.f32.max(0.0, m.page.height - std.f32.min(h, MD_LINE) - 14.0)
+}
+
+fn Workbench.measure_markdown(mut s: Workbench, i: u64, area: ui.Rect) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if i >= s.tabs.len() || s.tabs[i].markdown.is_none() || area.w <= 1.0 { return false }
+    let .Some(m) = std.mem.replace(mut s.tabs[i].markdown, .None) else { return false }
+    let box = md_area(area, m.side)
+    let changed = false
+    if s.doc_index(m.source, m.file) is .Some(j) {
+        let id = s.doc_key(j)
+        let tab = s.tabs[j]
+        let top = if s.split == .Some(j) && j != s.active { s.other.top } else { tab.top }
+        let rebuild = !m.measured || m.source != id || m.version != tab.model.version || m.host != s.host || m.page.width != box.w
+        if m.file != tab.path { m.file = tab.path.clone(); rebuild = true }
+        if !rebuild && !m.assets.is_empty() {
+            let poll = s.now_ns > m.checked + 1200000000
+            if poll { m.checked = s.now_ns }
+            for asset in m.assets {
+                if asset.modified(s, poll) { rebuild = true; break }
+            }
+        }
+        if rebuild {
+            let text = if tab.model.buffer.len() <= MARKDOWN_LIMIT { tab.model.buffer.text() }
+                else { "Markdown preview supports files up to 512 KiB." }
+            let blocks = markdown_blocks(text)
+            m.assets = s.place_images(m.file, mut blocks, m.assets)
+            m.checked = s.now_ns
+            m.page = markdown_layout(blocks, box.w, s.host)
+            m.version = tab.model.version
+            m.source = id
+            m.host = s.host
+            m.measured = true
+            changed = true
+        }
+        if top != m.last_top {
+            m.offset = m.page.offset_for(tab.model.buffer.start(top))
+            m.last_top = top
+            changed = true
+        }
+        if m.side && changed {
+            let name = "Preview ${tab.name}"
+            s.tabs[i].name = move name
+        }
+    }
+    let offset = std.f32.clamp(m.offset, 0.0, m.limit(box.h))
+    if m.offset != offset { m.offset = offset; changed = true }
+    s.tabs[i].markdown = .Some(move m)
+    changed
+}
+
+fn Workbench.refresh_markdown(mut s: Workbench) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !s.has_file() { return false }
+    let i = s.active
+    let j = s.split ?? i
+    if s.tabs[i].markdown.is_none() && (j >= s.tabs.len() || s.tabs[j].markdown.is_none()) { return false }
+    let l = s.dimensions()
+    let changed = s.measure_markdown(i, l.area)
+    if j != i && s.measure_markdown(j, l.other) { changed = true }
+    changed
+}
+
+fn Markdown.bar(m: Markdown, r: ui.Rect) -> Scrollbar {
+    let area = md_area(r, m.side)
+    let track = rect(area.x + area.w - 15.0, area.y + 17.0, 14.0, area.h - 34.0)
+    scrollbar(track, m.offset.to_u64(), std.num.max(1u64, area.h.to_u64()), m.limit(area.h).to_u64(), false)
+}
+
+fn Workbench.scroll_markdown(mut s: Workbench, i: u64, distance: f32, exact: bool = false) {
+    if i >= s.tabs.len() { return }
+    let l = s.dimensions()
+    let .Some(m) = std.mem.replace(mut s.tabs[i].markdown, .None) else { return }
+    let area = md_area(if i == s.active { l.area } else { l.other }, m.side)
+    let y = if exact { distance } else { m.offset + distance }
+    m.offset = std.f32.clamp(y, 0.0, m.limit(area.h))
+    if m.side && m.page.region_at(m.offset) is .Some(k) && s.doc_index(m.source, m.file) is .Some(j) && (j == s.active || s.split == .Some(j)) {
+        let block = m.page.regions[k]
+        let top = if m.offset < MD_LINE { 1u64 } else { s.tabs[j].model.buffer.line_at(block.first) }
+        m.last_top = top
+        if s.active == j { s.tabs[j].top = top; s.tabs[j].sub = 0 }
+        else {
+            let view = s.other
+            view.top = top
+            view.sub = 0
+            s.scroll_other(view)
+        }
+    }
+    s.tabs[i].markdown = .Some(move m)
+}
+
+fn Workbench.drag_markdown(mut s: Workbench, i: u64, x: f32, y: f32, begin: bool) {
+    if i >= s.tabs.len() { return }
+    let l = s.dimensions()
+    let .Some(m) = std.mem.replace(mut s.tabs[i].markdown, .None) else { return }
+    let bar = m.bar(if i == s.active { l.area } else { l.other })
+    if begin { m.grip = bar.grip(x, y); s.drag = .MdScroll(i) }
+    let value = bar.value(x, y, m.grip)
+    s.tabs[i].markdown = .Some(move m)
+    s.scroll_markdown(i, value.to_f32(), true)
+}
+
+fn Workbench.markdown_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) {
+    let i = s.active
+    let h = std.f32.max(MD_LINE, s.dimensions().content.h - MD_LINE)
+    match key {
+        .Home => s.scroll_markdown(i, 0.0, true)
+        .End => s.scroll_markdown(i, 1.0e8, true)
+        .Up => s.scroll_markdown(i, -MD_LINE)
+        .Down => s.scroll_markdown(i, MD_LINE)
+        .PageUp => s.scroll_markdown(i, -h)
+        .PageDown => s.scroll_markdown(i, h)
+        .Space => s.scroll_markdown(i, if mods.shift { -h } else { h })
+        _ => {}
+    }
+}
+
+fn Workbench.markdown_point(mut s: Workbench, i: u64, y: f32, clicks: u32) needs { std.sys.Fs } {
+    if i >= s.tabs.len() { return }
+    s.cancel()
+    s.focus_tree = false
+    if i != s.active && s.split == .Some(i) { s.other_group() }
+    if clicks < 2 { return }
+    let .Some(m) = s.tabs[i].markdown else { return }
+    let area = md_area(s.dimensions().area, m.side)
+    let pos = m.page.region_at(y - area.y + m.offset) ?? return
+    let byte = m.page.regions[pos].first
+    let _ = s.show_markdown_source(i, .Some(byte))
+}
+
+fn markdown_path(file: str, link: str, tree: Explorer) -> Option<str> needs { std.sys.Fs } {
+    if file.is_empty() || link.is_empty() { return .None }
+    let path = ""
+    std.enc.push_percent_decode(mut path, link) ?? return .None
+    if path.is_empty() || path.contains("\x00") || path.starts_with("/") || path.contains("\\") ||
+        path.contains(":") || path.contains("?") { return .None }
+    let dir = parent(file)
+    let local = clean(join(dir, path))
+    if !tree.in_workspace(local) && !in_folder(local, dir) { return .None }
+    let resolved = absolute(local)
+    if tree.in_workspace(resolved) || in_folder(resolved, dir) { .Some(resolved) } else { .None }
+}
+
+fn Workbench.markdown_link(mut s: Workbench, i: u64, k: u64) needs { std.sys.Fs, ui.desktop.Host } {
+    if i >= s.tabs.len() { return }
+    let .Some(m) = s.tabs[i].markdown else { return }
+    if k >= m.page.items.len() { return }
+    let link = m.page.items[k].link.clone()
+    if link.starts_with("https://") || link.starts_with("http://") {
+        if !s.render { ui.desktop.open_url(link) ?? s.notice("Cannot open this link in the browser.") }
+        return
+    }
+    let parts = link.split("#")
+    let anchor = ""
+    if parts.len() > 1 { std.enc.push_percent_decode(mut anchor, parts[1]) ?? return }
+    anchor = std.text.lower(anchor)
+    if link.starts_with("#") {
+        if anchor.is_empty() { s.scroll_markdown(i, 0.0, true); return }
+        let y = for part in m.page.regions { if part.anchor == anchor { break part.y } } else { -1.0f32 }
+        if y >= 0.0 { s.scroll_markdown(i, y - 10.0, true) }
+        else { s.notice("No heading matches this link.") }
+        return
+    }
+    let path = markdown_path(m.file, parts[0], s.tree) ?? { s.notice("This link does not point to a local workspace file."); return }
+    if m.side && i == s.active && s.split.is_some() { s.other_group() }
+    s.remember()
+    if !s.open_file(path) || anchor.is_empty() { return }
+    let tab = s.tabs[s.active]
+    if !tab.is_markdown() || tab.model.buffer.len() > MARKDOWN_LIMIT { return }
+    let blocks = markdown_blocks(tab.model.buffer.text())
+    let at = for b in blocks { if b.kind is .Heading(_) && md_slug(b.runs) == anchor { break b.at } } else { return }
+    s.tabs[s.active].model.select(editor.Selection.at(at))
+    s.reveal()
+}

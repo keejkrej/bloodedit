@@ -1,0 +1,80 @@
+namespace bloodedit
+
+@derive(Copy)
+struct PhotoFrame {
+    id: ui.ImageId = ui.ImageId.none()
+    document: u64 = 0
+    revision: u64 = 0
+    scale: u64 = 1
+    crop: PhotoCrop = PhotoCrop {}
+    failed: bool = false
+}
+
+// One CPU decode buffer and GPU image per visible editor group. Keep these out
+// of the view model and reuse the GPU slot while zooming or switching tabs.
+struct PhotoTexture {
+    frame: PhotoFrame = PhotoFrame {}
+    pixels: Vec<u8> = []
+}
+
+fn PhotoTexture.clear(mut cache: PhotoTexture, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    if cache.frame.document == 0 { return false }
+    let id = cache.frame.id
+    if !id.is_none() { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } }
+    cache.frame = PhotoFrame {}
+    cache.pixels = []
+    true
+}
+
+fn crop_pixels(pixels: [u8], width: u64, crop: PhotoCrop) -> Vec<u8> {
+    let patch: Vec<u8> = Vec.with_capacity(crop.w * crop.h * 4)
+    for row in crop.y..crop.y + crop.h {
+        let start = (row * width + crop.x) * 4
+        patch.push_bytes(pixels[start..start + crop.w * 4])
+    }
+    move patch
+}
+
+fn PhotoTexture.upload(mut cache: PhotoTexture, mut r: ui.app.Runner<ui.app.Main, Msg>,
+    tab: Tab, pic: Picture, area: ui.Rect) -> bool needs { ui.WindowHost } {
+    let doc = tab.document_id
+    let rev = tab.model.version
+    let crop = pic.crop(area)
+    let scale = pic.render_scale(area)
+    if cache.frame.document == doc && cache.frame.revision == rev && cache.frame.scale == scale {
+        if cache.frame.failed || cache.frame.crop == crop { return false }
+    } else {
+        if !tab.decode_picture(pic, scale, mut cache.pixels) {
+            let _ = cache.clear(mut r)
+            cache.frame = PhotoFrame { document: doc, revision: rev, scale, failed: true }
+            return true
+        }
+    }
+    let prev = cache.frame.id
+    let id = ui.ImageId.none()
+    if crop.w == pic.width && crop.h == pic.height {
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(prev, cache.pixels, crop.w * scale, crop.h * scale) }
+    } else {
+        let view = PhotoCrop { x: crop.x * scale, y: crop.y * scale, w: crop.w * scale, h: crop.h * scale }
+        let patch = crop_pixels(cache.pixels, pic.width * scale, view)
+        let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(prev, patch, view.w, view.h) }
+    }
+    if id.is_none() { let _ = cache.clear(mut r) }
+    cache.frame = PhotoFrame { id, document: doc, revision: rev, scale, crop, failed: id.is_none() }
+    true
+}
+
+fn Workbench.refresh_picture(mut s: Workbench, mut r: ui.app.Runner<ui.app.Main, Msg>, mut cache: PhotoTexture,
+    other: bool) -> bool needs { ui.WindowHost } {
+    let i = if other { s.split ?? s.tabs.len() } else { s.active }
+    let changed = false
+    if !s.welcome && i < s.tabs.len() { s.update_vector(i) }
+    if !s.welcome && i < s.tabs.len() && s.tabs[i].picture is .Some(pic) {
+        let _ = s.doc_key(i)
+        let l = s.dimensions()
+        let area = picture_area(if other { l.other } else { l.area })
+        changed = cache.upload(mut r, s.tabs[i], pic, area)
+    } else { changed = cache.clear(mut r) }
+    if other { s.image_other = cache.frame } else { s.image_main = cache.frame }
+    changed
+}

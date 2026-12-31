@@ -1,0 +1,96 @@
+namespace bloodedit
+
+test "inline suggestions are ephemeral and can be cycled, typed through, accepted piecemeal and undone" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("example.ts", ""))
+        s.activate(0)
+        let input = "const groups = [];\n  const green = 5;\nconst gr"
+        s.on_text(input)
+        s.command(.InlineTrigger)
+        assert s.inline_visible() && s.ghost.items.len() == 2
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.content.x + 9.0 * l.cell, l.content.y + 2.5 * l.line_h) == .InlineGhost
+        assert s.tabs[0].model.buffer.text() == input && s.ghost.items[0] == "een = 5;"
+        s.on_key(.Char { ch: 93 }, ui.Mods { opt: true })
+        assert s.ghost.selected == 1
+        s.on_key(.Right, ui.Mods { cmd: true })
+        assert s.tabs[0].model.buffer.text().ends_with("const groups") && s.inline_visible()
+        s.on_text(" = ")
+        assert s.ghost.items.len() == 1 && s.ghost.items[0] == "[];"
+        s.on_key(.Tab, ui.Mods {})
+        assert !s.inline_visible() && s.tabs[0].model.buffer.text().ends_with("const groups = [];")
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text().ends_with("const groups = ")
+        s.command(.InlineTrigger)
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.inline_visible() && s.tabs[0].model.buffer.text().ends_with("const groups = ")
+        s.command(.InlineTrigger)
+        s.on_text("other")
+        assert !s.inline_visible() && s.tabs[0].model.buffer.text().ends_with("const groups = other")
+        let unbound = false
+        let visible = false
+        for binding in s.command_list(true) {
+            if binding.shortcut.is_empty() { unbound = true }
+            else { assert !unbound }
+            if binding.action == .InlineWord { visible = binding.detail.contains("inlineSuggestionVisible") }
+        }
+        assert visible && unbound
+    }
+}
+
+test "inline language responses respect UTF-16 ranges, versions and active editors" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-inline")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = join(dir, "note.ts")
+        std.sys.Fs.write(path, b"")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(dir)
+        assert s.open_file(path)
+        s.on_text("😀 ab")
+        s.ls = LanguageClient { ready: true, running: true, language: "typescript", root: dir.clone(),
+            capabilities: std.json.Value.parse("{\"inlineCompletionProvider\":true}")? }
+        s.command(.InlineTrigger)
+        assert s.ls.pending == .InlineTrigger
+        s.ls.dispatch(s.tabs[0])
+        assert s.ls.transport.out.len() == 1 && s.ls.transport.out[0].contains("textDocument/inlineCompletion")
+        let message = std.json.Value.parse("""
+            {"id":2,"result":{"items":[
+                {"insertText":"elsewhere","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}}},
+                {"insertText":{"kind":"snippet","value":"hello"}},
+                {"insertText":"abc();\\nnext","range":{"start":{"line":0,"character":3},"end":{"line":0,"character":5}}},
+                {"insertText":"abc();\\nnext"},
+                {"insertText":"abd"}
+            ]}}
+            """)?
+        assert s.receive_language(message)
+        assert s.inline_visible() && s.ghost.items.len() == 2 && s.ghost.items[0] == "c();\nnext"
+        assert s.inline_region(s.dimensions()).h == s.dimensions().line_h
+        s.command(.InlineLine)
+        assert s.tabs[0].model.buffer.text() == "😀 abc();\n" && s.inline_visible()
+        s.command(.InlineAccept)
+        assert s.tabs[0].model.buffer.text() == "😀 abc();\nnext"
+        s.command(.Undo)
+        assert !s.inline_visible()
+        s.on_text("ab")
+        s.command(.InlineTrigger)
+        s.ls.dispatch(s.tabs[0])
+        assert s.tabs[0].model.insert("X")
+        let late = std.json.Value.parse("{\"id\":3,\"result\":[{\"insertText\":\"abXY\"}]}")?
+        assert !s.receive_language(late)
+        assert !s.inline_visible()
+        s.clear_inline()
+        s.queue_inline()
+        assert s.ghost.due != 0
+        s.now_ns = s.ghost.due
+        s.poll_inline()
+        assert s.ls.pending == .InlineAuto
+        s.ls.dispatch(s.tabs[0])
+        assert s.ls.transport.out[2].contains("\"triggerKind\":2")
+        s.new_file()
+        let next = std.json.Value.parse("{\"id\":4,\"result\":[{\"insertText\":\"new\"}]}")?
+        assert !s.receive_language(next) && !s.inline_visible()
+    }
+}

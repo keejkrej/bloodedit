@@ -1,0 +1,43 @@
+{
+  "name": "groovy",
+  "displayName": "Groovy Language Basics",
+  "description": "Provides snippets, syntax highlighting and bracket matching in Groovy files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "snippets": [
+      {
+        "language": "groovy",
+        "path": "./snippets/groovy.code-snippets"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "groovy",
+        "scopeName": "source.groovy",
+        "path": "./syntaxes/groovy.tmLanguage.json"
+      }
+    ],
+    "languages": [
+      {
+        "id": "groovy",
+        "aliases": [
+          "Groovy",
+          "groovy"
+        ],
+        "extensions": [
+          ".groovy",
+          ".gvy",
+          ".gradle",
+          ".jenkinsfile",
+          ".nf"
+        ],
+        "filenames": [
+          "Jenkinsfile"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

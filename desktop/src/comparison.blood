@@ -1,0 +1,306 @@
+namespace bloodedit
+
+const MAX_COMPARE: u64 = 4194304
+
+@derive(Copy)
+struct ComparedLine {
+    old: u64 = 0
+    new: u64 = 0
+    changed: bool = false
+}
+
+struct DiffSpan {
+    start: u64
+    end: u64
+    prior_start: u64
+    prior_end: u64
+}
+
+struct Comparison {
+    // When the left side is a file or a history entry, refreshing the Git
+    // index must never replace it. The right side can still share an editor.
+    fixed_base: bool = false
+    spans: Vec<DiffSpan> = []
+    old: editor.Buffer
+    new: editor.Buffer
+    before: str
+    after: str
+    path: str
+    lang: str
+    rows: Vec<ComparedLine> = []
+    changes: Vec<u64> = []
+    added: u64 = 0
+    removed: u64 = 0
+    top: u64 = 0
+    centered: bool = false
+    left: u64 = 0
+    selected: u64 = 0
+    inline: bool = false
+    code: str = ""
+    live: bool = false
+    target: u64 = 0
+    version: u64 = 0
+    disk: Option<FileMark> = .None
+    index: Option<FileMark> = .None
+    focus: Option<DiffSelection> = .None
+}
+
+fn Comparison.create(a: str, b: str, before: str, after: str, path: str, lang: str) -> Option<Comparison> {
+    if a.len() > MAX_COMPARE || b.len() > MAX_COMPARE { return .None }
+    let d = Comparison { old: editor.Buffer.new(a), new: editor.Buffer.new(b),
+        before: before.clone(), after: after.clone(), path: path.clone(), lang: lang.clone() }
+    if d.old.lines() + d.new.lines() > 200000 { return .None }
+    let edits = diff.diff_lines(a, b)
+    let i: u64 = 0
+    while i < edits.len() {
+        let run = edits[i]
+        i += 1
+        if run.op == .Equal {
+            for j in 0..run.a_len {
+                d.rows.push(ComparedLine { old: run.a_start + j + 1, new: run.b_start + j + 1 })
+            }
+            continue
+        }
+        let removed = run.a_len
+        let added = run.b_len
+        while i < edits.len() && edits[i].op != .Equal {
+            removed += edits[i].a_len
+            added += edits[i].b_len
+            i += 1
+        }
+        d.changes.push(d.rows.len())
+        d.spans.push(DiffSpan {
+            start: d.new.start(run.b_start + 1), end: d.new.start(run.b_start + 1 + added)
+            prior_start: d.old.start(run.a_start + 1), prior_end: d.old.start(run.a_start + 1 + removed)
+        })
+        d.added += added
+        d.removed += removed
+        d.align(run.a_start, run.b_start, removed, added)
+    }
+    if !d.changes.is_empty() { d.top = d.changes[0] - std.num.min(4u64, d.changes[0]) }
+    .Some(move d)
+}
+
+fn Comparison.reveal_change(mut d: Comparison, visible: u64) {
+    if d.selected >= d.changes.len() { return }
+    let row = d.changes[d.selected]
+    d.top = row.saturating_sub(visible.saturating_sub(1) / 2)
+    d.centered = d.top > 0
+    d.left = 0
+}
+
+fn Comparison.step(mut d: Comparison, down: bool, visible: u64) {
+    if d.changes.is_empty() { return }
+    let count = d.changes.len()
+    d.selected = if down { (d.selected + 1) % count } else { (d.selected + count - 1) % count }
+    d.reveal_change(visible)
+    d.focus_change()
+}
+
+fn Workbench.in_diff(s: Workbench) -> bool {
+    if !s.has_file() { return false }
+    if s.tabs[s.active].comparison is .Some(d) { return !d.inline }
+    false
+}
+
+fn Workbench.compare(mut s: Workbench, name: str, a: str, b: str, before: str, after: str, path: str, lang: str) needs { std.sys.Fs } {
+    let .Some(d) = Comparison.create(a, b, before, after, path, lang) else {
+        s.notice("Compare supports files up to 4 MiB each and 200,000 lines in total.")
+        return
+    }
+    let patch = diff.format_unified(a, b, before, after, 3)
+    let text = patch.to_str() ?? return
+    if text.len() > MAX_FILE { s.notice("The comparison is too large to display."); return }
+    s.join_groups()
+    s.document(name, text, "diff")
+    d.reveal_change(s.dimensions().rows)
+    s.tabs[s.active].comparison = .Some(move d)
+    s.tabs[s.active].preview = false
+}
+
+fn Workbench.compare_files(mut s: Workbench, left: str, right: str) -> bool needs { std.sys.Fs } {
+    let first = Tab.load(absolute(left)) ?? { s.notice("Cannot read the first file."); return false }
+    let second = Tab.load(absolute(right)) ?? { s.notice("Cannot read the second file."); return false }
+    let a = if s.peek_tab(first.path) is .Some(i) { s.tabs[i].model.buffer.text() } else { first.model.buffer.text() }
+    let b = if s.peek_tab(second.path) is .Some(i) { s.tabs[i].model.buffer.text() } else { second.model.buffer.text() }
+    let title = "${first.name} ↔ ${second.name}"
+    s.compare(title, a, b, first.name, second.name, second.path, second.language_file())
+    s.link_file_diff(title, second.path)
+}
+
+fn Workbench.compare_saved(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() || !s.tabs[s.active].existed { s.notice("Save the active file first."); return }
+    let path = s.tabs[s.active].path.clone()
+    let .Some(disk) = (try Tab.load(path)).ok() else { s.notice("Cannot read the saved file."); return }
+    let a = disk.model.buffer.text()
+    let b = s.tabs[s.active].model.buffer.text()
+    let name = base(path)
+    let title = "$name (Saved ↔ Editor)"
+    s.compare(title, a, b, "Saved", "Editor", path, name)
+    let _ = s.link_file_diff(title, path)
+}
+
+fn Workbench.diff_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !s.in_diff() { return false }
+    let l = s.dimensions()
+    let i = s.active
+    let handled = true
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return false }
+    {
+        let limit = d.rows.len() - std.num.min(1u64, d.rows.len())
+        let page = std.num.max(1u64, l.rows - 1)
+        if key == .Up || key == .Down || key == .PageUp || key == .PageDown || key == .Home || key == .End { d.centered = false }
+        match key {
+            .Up => d.top -= std.num.min(1u64, d.top)
+            .Down => d.top = std.num.min(limit, d.top + 1)
+            .PageUp => d.top -= std.num.min(page, d.top)
+            .PageDown => d.top = std.num.min(limit, d.top + page)
+            .Home => d.top = 0
+            .End => d.top = d.rows.len() - std.num.min(l.rows, d.rows.len())
+            .Left => d.left -= std.num.min(3u64, d.left)
+            .Right => d.left = std.num.min(200000u64, d.left + 3)
+            .F { n: 7 } => d.step(!mods.shift, l.rows)
+            _ => handled = false
+        }
+        s.tabs[i].comparison = .Some(move d)
+        return handled
+    }
+}
+
+fn Workbench.diff_scroll(mut s: Workbench, amount: f32, horizontal: f32) {
+    if !s.in_diff() { return }
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    if amount != 0.0 { d.centered = false }
+    d.top = shift_index(d.top, amount, d.rows.len() - std.num.min(1u64, d.rows.len()))
+    d.left = shift_index(d.left, horizontal, 200000)
+    s.tabs[i].comparison = .Some(move d)
+}
+
+fn Workbench.jump_comparison(mut s: Workbench, line: u64, column: u64 = 1) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let .Some(d) = s.tabs[s.active].comparison else { return }
+    if d.path.is_empty() { return }
+    let target = d.path.clone()
+    s.jump(Choice { title: "", path: move target, pos: editor.Position { line: std.num.max(1u64, line), column } })
+}
+
+// Find the differing UTF-8 byte interval without ever slicing a code point.
+fn changed_span(a: str, b: str) -> (u64, u64) {
+    let common = std.num.min(a.len(), b.len())
+    let left: u64 = 0
+    while left < common && a.byte(left) == b.byte(left) { left += 1 }
+    while left > 0 && !a.is_char_boundary(left) { left -= 1 }
+    let suffix: u64 = 0
+    while left + suffix < common && a.byte(a.len() - 1 - suffix) == b.byte(b.len() - 1 - suffix) { suffix += 1 }
+    while suffix > 0 && !a.is_char_boundary(a.len() - suffix) { suffix -= 1 }
+    (left, a.len() - suffix)
+}
+
+fn Workbench.change_diff(mut s: Workbench, action: Action) {
+    if !s.has_file() { return }
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    if action == .ToggleDiff { d.inline = !d.inline }
+    else { d.inline = false; d.step(action == .NextChange, s.dimensions().rows) }
+    if !d.inline { s.join_groups() }
+    s.tabs[i].comparison = .Some(move d)
+}
+
+fn Workbench.drag_diff(mut s: Workbench, y: f32) {
+    if !s.in_diff() { return }
+    let l = s.dimensions()
+    let i = s.active
+    let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
+    let bar = d.scrollbar(l, false)
+    let next = bar.value(bar.track.x, y, s.grip)
+    if next != d.top { d.top = next; d.centered = false }
+    s.tabs[i].comparison = .Some(move d)
+}
+
+test "side by side comparison groups replacements, aligns insertions and jumps safely" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.compare("test", "alpha\nbravo\nq\nx\n", "aΩ\nmore\nbravo\nq\nzzz\n", "HEAD", "Working Tree", "", "sample.txt")
+        assert s.in_diff() && s.tabs[0].readonly
+        let .Some(d) = s.tabs[0].comparison else { assert false; return }
+        assert d.rows.len() == 5 && d.rows[0].changed && d.rows[1].old == 0
+        assert d.rows[2].old == 2 && d.rows[2].new == 3 && !d.rows[2].changed
+        assert d.changes.len() == 2
+        assert changed_span("aa😀bb", "aa😁bb") == (2u64, 6u64)
+        s.on_key(.F { n: 7 }, ui.Mods {})
+        assert s.tabs[0].comparison is .Some(next) && next.selected == 1
+        s.command(.PreviousChange)
+        assert s.tabs[0].comparison is .Some(prev) && prev.selected == 0
+        s.command(.ToggleDiff)
+        assert !s.in_diff() && s.tabs[0].model.buffer.text().contains("+zzz")
+        s.command(.ToggleDiff)
+        let l = s.dimensions()
+        let screen = render(s, l)
+        assert screen.hit(l.area.x + l.area.w - 8.0, l.content.y + 35.0) == .DiffScroll
+        assert s.in_diff() && !s.tabs[0].model.dirty()
+    }
+}
+
+// Keep inserted lines opposite a gap when they are next to an edit. Bound
+// the alignment matrix to small change blocks and fall back to linear pairing.
+fn line_penalty(a: str, b: str) -> u64 {
+    let n = std.num.max(a.len(), b.len())
+    if n == 0 { return 0 }
+    let (left, end) = changed_span(a, b)
+    100 - 100 * (left + a.len() - end) / n
+}
+
+fn Comparison.align(mut d: Comparison, first: u64, second: u64, removed: u64, added: u64) {
+    if removed == 0 || added == 0 || removed * added > 2048 || removed + added > 128 {
+        for j in 0..std.num.max(removed, added) {
+            let old = if j < removed { first + j + 1 } else { 0u64 }
+            let new_line = if j < added { second + j + 1 } else { 0u64 }
+            d.rows.push(ComparedLine { old, new: new_line, changed: true })
+        }
+        return
+    }
+    let old_text: Vec<str> = []
+    let new_text: Vec<str> = []
+    for j in 0..removed { old_text.push(d.old.line(first + j + 1).trim().clone()) }
+    for j in 0..added { new_text.push(d.new.line(second + j + 1).trim().clone()) }
+    let costs: Vec<u64> = []
+    let cols = added + 1
+    let gap: u64 = 56
+    for i in 0..removed + 1 {
+        for j in 0..cols {
+            if i == 0 || j == 0 { costs.push((i + j) * gap); continue }
+            let k = i * cols + j
+            let paired = costs[k - cols - 1] + line_penalty(old_text[i - 1], new_text[j - 1])
+            let skipped = std.num.min(costs[k - 1], costs[k - cols]) + gap
+            costs.push(std.num.min(skipped, paired))
+        }
+    }
+    let back: Vec<ComparedLine> = []
+    let i = removed
+    let j = added
+    while i > 0 || j > 0 {
+        let k = i * cols + j
+        if j > 0 && costs[k] == costs[k - 1] + gap {
+            back.push(ComparedLine { new: second + j, changed: true })
+            j -= 1
+        } else if i > 0 && costs[k] == costs[k - cols] + gap {
+            back.push(ComparedLine { old: first + i, changed: true })
+            i -= 1
+        } else {
+            back.push(ComparedLine { old: first + i, new: second + j, changed: true })
+            i -= 1
+            j -= 1
+        }
+    }
+    while !back.is_empty() { let row = back.pop() ?? break; d.rows.push(row) }
+}
+
+test "insertions adjacent to replacements leave room for their closest matching line" {
+    let .Some(d) = Comparison.create("const key = 'Other';\n", "if (hidden) continue;\nconst key = 'Inbox';\n", "a", "b", "", "a.ts") else {
+        assert false
+        return
+    }
+    assert d.rows.len() == 2 && d.rows[0].old == 0 && d.rows[0].new == 1
+    assert d.rows[1].old == 1 && d.rows[1].new == 2
+}

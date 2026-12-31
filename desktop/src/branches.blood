@@ -1,0 +1,270 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum BranchMode { Switch, From, Detached, Graph }
+
+struct BranchPicker {
+    mode: BranchMode = .Switch
+    items: Vec<Choice> = []
+    root: str = ""
+    // Keep both the name and the object we offered. A ref or HEAD can
+    // change in another worktree while a picker or confirmation is open.
+    current: str = ""
+    head: str = ""
+    source: str = ""
+    revision: str = ""
+    target: str = ""
+    name: str = ""
+    detach: bool = false
+}
+
+fn commit_age(now: i64, timestamp: i64) -> str {
+    if now <= timestamp || timestamp < 0 { return "now" }
+    let elapsed = now - timestamp
+    let units: [str; 6] = ["year", "month", "day", "hour", "minute", "second"]
+    let seconds: [i64; 6] = [31536000, 2592000, 86400, 3600, 60, 1]
+    for i in 0..units.len {
+        let n = elapsed / seconds[i]
+        if n > 0 {
+            let suffix = if n == 1 { "" } else { "s" }
+            return "$n ${units[i]}$suffix ago"
+        }
+    }
+    "now"
+}
+
+fn BranchPicker.refs(mut picker: BranchPicker, mut store: git.object.Store, refs: Vec<git.refs.Ref>, now: i64) needs { std.sys.Fs } {
+    for entry in refs {
+        let .Direct { oid } = entry.target else { continue }
+        let branch = entry.name.starts_with("refs/heads/")
+        let prefix: u64 = if branch { 11 } else { 10 }
+        if entry.name.len() <= prefix || (!branch && !entry.name.starts_with("refs/tags/")) { continue }
+        let label = entry.name[prefix..].clone()
+        let current = branch && label == picker.current
+        if picker.items.len() >= 500 && !current { continue }
+        let id = oid.to_hex()
+        let detail = id[0..7].clone()
+        let when = ""
+        if current || picker.items.len() < 80 {
+            if (try store.peel_to_commit(oid)).ok() is .Some(pair) {
+                let (commit_id, commit) = pair
+                id = commit_id.to_hex()
+                detail = "${commit.author.name} • ${id[0..7]} • ${commit.summary}"
+                when = commit_age(now, commit.committer.timestamp)
+            }
+        }
+        let item = Choice { title: label, detail: move detail, group: if branch { "branches" } else { "tags" },
+            shortcut: move when, container: move id, path: entry.name.clone() }
+        if current && !picker.items.is_empty() {
+            let old = std.mem.replace(mut picker.items[0], move item)
+            picker.items.push(move old)
+        } else { picker.items.push(move item) }
+    }
+}
+
+fn BranchPicker.read(root: str, now: i64) -> Option<BranchPicker> needs { std.sys.Fs } {
+    let repo = git.discover(root) ?? return .None
+    if repo.bare || repo.root.is_empty() { return .None }
+    let picker = BranchPicker { root: clean(repo.root), current: git_branch(repo) }
+    let head = git.refs.resolve_head(repo) ?? return .None
+    if head is .Some(oid) { picker.head = oid.to_hex() }
+    let store = git.object.Store.open(repo) ?? return .None
+    let branches = git.refs.list_branches(repo) ?? return .None
+    let tags = git.refs.list_tags(repo) ?? return .None
+    picker.refs(mut store, branches, now)
+    picker.refs(mut store, tags, now)
+    .Some(move picker)
+}
+
+fn BranchPicker.menu(picker: BranchPicker) -> Vec<Choice> {
+    let choices: Vec<Choice> = []
+    if picker.mode == .Switch {
+        choices.push(item("Create new branch...", .NewBranch))
+        choices.push(item("Create new branch from...", .BranchFrom))
+        choices.push(item("Checkout detached...", .DetachBranch))
+    } else if picker.mode == .Graph { choices.push(item("Auto", .GraphHome)) }
+    for entry in picker.items { choices.push(entry.clone()) }
+    move choices
+}
+
+fn Workbench.branches(mut s: Workbench, mode: BranchMode) needs { std.sys.Fs } {
+    let root = s.resource_root()
+    if root.is_empty() { s.notice("Open a folder to use Git."); return }
+    let .Some(picker) = BranchPicker.read(root, s.wall_seconds) else { s.notice("Cannot read the local branches and tags."); return }
+    picker.mode = mode
+    s.checkout = move picker
+    s.pick(.Branches)
+}
+
+fn Workbench.new_branch(mut s: Workbench, from: Option<Choice>) {
+    if from is .Some(item) {
+        s.checkout.source = item.path.clone()
+        s.checkout.target = item.title.clone()
+        s.checkout.revision = item.container.clone()
+    } else {
+        s.checkout.source = "HEAD"
+        s.checkout.target = s.checkout.current.clone()
+        s.checkout.revision = s.checkout.head.clone()
+    }
+    if s.checkout.revision.is_empty() { s.cancel(); s.notice("Create a commit before branching."); return }
+    s.pick(.NewBranch)
+}
+
+fn valid_branch(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with("-") || name == "HEAD" || name == "@" || name.ends_with(".") { return false }
+    if name.contains("..") || name.contains("@\x7b") || !git.refs.is_safe_ref_name("refs/heads/$name") { return false }
+    for token in name.split("/") {
+        if token.starts_with(".") || token.ends_with(".lock") || token.is_empty() { return false }
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || c == 127 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 || c == 92 { return false }
+    }
+    true
+}
+
+fn Workbench.choose_branch(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if s.mode == .NewBranch {
+        let name = s.prompt.buffer.text().trim()
+        if !valid_branch(name) { s.status = "Enter a valid local branch name."; return }
+        for item in s.checkout.items {
+            if item.group == "branches" && item.title == name { s.status = "This branch already exists."; return }
+        }
+        s.checkout.name = name.clone()
+        s.mode = .ConfirmBranch
+        return
+    }
+    if index >= s.choices.len() { return }
+    let item = s.choices[index].clone()
+    if item.action == .NewBranch { s.new_branch(.None); return }
+    if item.action == .BranchFrom || item.action == .DetachBranch {
+        s.checkout.mode = if item.action == .BranchFrom { .From } else { .Detached }
+        s.pick(.Branches)
+        return
+    }
+    if s.checkout.mode == .Graph {
+        s.repo.view.follow = item.path.clone()
+        s.cancel()
+        s.source_action(.GraphHome)
+        return
+    }
+    if s.checkout.mode == .From { s.new_branch(.Some(move item)); return }
+    s.checkout.detach = s.checkout.mode == .Detached || item.group == "tags"
+    if !s.checkout.detach && s.checkout.current == item.title { s.cancel(); return }
+    s.checkout.source = item.path.clone()
+    s.checkout.revision = item.container.clone()
+    s.checkout.target = item.title.clone()
+    s.mode = .ConfirmBranch
+}
+
+fn BranchPicker.headline(picker: BranchPicker) -> str {
+    if !picker.name.is_empty() { return "Create and switch to '${picker.name}'?" }
+    if picker.detach { return "Check out '${picker.target}' in detached HEAD mode?" }
+    "Switch to branch '${picker.target}'?"
+}
+
+fn BranchPicker.verifies(picker: BranchPicker, root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() || picker.revision.is_empty() { return false }
+    let repo = git.discover(root) ?? return false
+    if repo.bare || !same_path(clean(repo.root), picker.root) || git_branch(repo) != picker.current { return false }
+    let tip = git.refs.resolve_head(repo) ?? return false
+    let .Some(head) = tip else { return false }
+    if picker.head != head.to_hex() { return false }
+    let target = git.refs.resolve_ref(repo, picker.source) ?? return false
+    if target.to_hex() == picker.revision { return true }
+    let store = git.object.Store.open(repo) ?? return false
+    let (id, _) = store.peel_to_commit(target) ?? return false
+    id.to_hex() == picker.revision
+}
+
+fn Workbench.checkout_branch(mut s: Workbench, exe: str) needs { std.sys.Fs, std.sys.Process } {
+    if s.mode != .ConfirmBranch { return }
+    let picker = std.mem.replace(mut s.checkout, BranchPicker {})
+    s.cancel()
+    let project = s.resource_root()
+    if !picker.verifies(project) || !same_path(picker.root, s.repo.root) {
+        s.notice("The repository or branch changed. Choose the revision again.")
+        return
+    }
+    let args: Vec<str> = ["checkout", "--no-overwrite-ignore", "--no-guess", "--no-recurse-submodules"]
+    if !picker.name.is_empty() {
+        if !valid_branch(picker.name) { s.notice("Invalid branch name."); return }
+        args.push("-b")
+        args.push(picker.name.clone())
+        args.push(picker.revision.clone())
+    } else if picker.detach {
+        args.push("--detach")
+        args.push(picker.revision.clone())
+    } else {
+        if !valid_branch(picker.target) || picker.source != "refs/heads/${picker.target}" { s.notice("Invalid branch."); return }
+        args.push(picker.target.clone())
+    }
+    args.push("--")
+    if s.repo.run(exe, args).is_none() { return }
+    s.repo.view.follow = ""
+    s.repo.view.active = ""
+    s.tree.refresh()
+    s.refresh_index()
+    for i in 0..s.tabs.len() { let _ = s.check_file(i) }
+    if !s.repo.local_status(project) { s.repo.status(exe) }
+    s.repo.read_graph()
+    let branch = s.repo.branch.clone()
+    s.notice("Checked out $branch.")
+}
+
+fn draw_branches(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let field = field_box(l, s.mode, 0)
+    let stop = std.num.min(s.choices.len(), s.first + s.max_choices())
+    let height = 50.0f32
+    let ref_rows = false
+    for i in s.first..stop {
+        if s.choices[i].path.is_empty() { height += ROW }
+        else { ref_rows = true; height += 43.0 }
+    }
+    if ref_rows { height += 4.0 }
+    if stop == 0 { height += ROW }
+    let at = rect(field.x - 7.0, field.y - 7.0, field.w + 14.0, height)
+    let hint = match s.checkout.mode {
+        .Switch => "Select a branch or tag to checkout"
+        .From => "Select a branch or tag to create the branch from"
+        .Detached => "Select a branch or tag to checkout in detached HEAD mode"
+        .Graph => "Select a branch or tag to show in the graph"
+    }
+    p.next()
+    p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
+    shadow(mut p, at)
+    draw_field(mut p, field, s.prompt, hint, "", true, false, 0)
+    let y = at.y + 40.0
+    if stop == 0 { p.text(rect(field.x + 8.0, y, field.w - 16.0, ROW), "No matching branches or tags", t.secondary) }
+    let group = ""
+    for i in s.first..stop {
+        let c = s.choices[i]
+        let active = s.selected == i
+        let ink = if active { 0xffffffu32 } else { t.text }
+        let sub = if active { 0xf3f3f3u32 } else { t.secondary }
+        let special = c.path.is_empty()
+        let first = !special && c.group != group
+        if first {
+            p.box(rect(field.x + 2.0, y, field.w - 4.0, 1.0), t.border)
+            if group.is_empty() { y += 2.0 }
+            group = c.group.clone()
+        }
+        let row = rect(field.x, y, field.w, if special { ROW } else { 43.0 })
+        if active { p.box(row, t.accent, 4.0) }
+        p.target(row, .Command(i))
+        let x = row.x + 8.0
+        let icon = if c.action == .DetachBranch { "git-commit" } else if c.action == .GraphHome { "target" }
+            else if special { "add" } else if c.group == "tags" { "tag" } else { "git-branch" }
+        p.icon(rect(x, y, 17.0, ROW), icon, ink, 15.0)
+        if special { p.text(rect(x + 21.0, y, row.w - 33.0, ROW), c.title, ink) }
+        else {
+            let width = std.f32.min(row.w - 46.0, editor.display_width(c.title, 4).to_f32() * 6.7 + 7.0)
+            p.text(rect(x + 21.0, y, width, ROW), c.title, ink)
+            p.text(rect(x + 21.0 + width, y, row.w - 36.0 - width, ROW), c.shortcut, sub, 12.0)
+            p.text(rect(x, y + 20.0, row.w - 80.0, 21.0), c.detail, sub)
+            if first { p.text(rect(row.x + row.w - 78.0, y, 74.0, row.h), c.group, sub, 11.0, ui.FACE_REGULAR, .Right) }
+        }
+        y += row.h
+    }
+}

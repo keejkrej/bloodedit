@@ -1,0 +1,163 @@
+namespace bloodedit
+
+// Keep contributed language metadata separate from the user's explicit
+// language override. Reloading a pack must not reset a manually chosen mode.
+struct LanguageDeclaration {
+    id: str
+    name: str
+    suffixes: Vec<str> = []
+    filenames: Vec<str> = []
+    line_comment: str = ""
+    block_start: str = ""
+    block_end: str = ""
+    snippets: bool = false
+    folding: editor.FoldRules = editor.FoldRules {}
+}
+
+struct Association {
+    suffix: str = ""
+    name: str = ""
+    line_comment: str = ""
+    block_start: str = ""
+    block_end: str = ""
+}
+
+fn language_terms(value: std.json.Value, key: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let .Some(terms) = value.get_view(key) else { return move list }
+    if !terms.is_array() { return move list }
+    for i in 0..std.num.min(terms.len(), 256u64) {
+        let .Some(item) = terms.at_view(i) else { continue }
+        let text = item.as_str() ?? continue
+        if !text.is_empty() && text.len() <= 256 { list.push(move text) }
+    }
+    move list
+}
+
+fn valid_marker(text: str) -> bool {
+    !text.is_empty() && text.len() <= 64 && !text.contains("\n") && !text.contains("\r") && !text.contains("\x00")
+}
+
+fn LanguageDeclaration.configuration(mut lang: LanguageDeclaration, root: str, file: str) needs { std.sys.Fs } {
+    let .Some(path) = contribution_path(root, root, file) else { return }
+    let .Some(config) = read_config(path) else { return }
+    if config.get_view("folding") is .Some(folding) {
+        lang.folding.offside = read_bool(folding, "offSide", false)
+        if folding.get_view("markers") is .Some(markers) {
+            lang.folding.start = string_field(markers, "start")
+            lang.folding.end = string_field(markers, "end")
+        }
+    }
+    let .Some(comments) = config.get_view("comments") else { return }
+    let line = string_field(comments, "lineComment")
+    if valid_marker(line) { lang.line_comment = move line }
+    let block = language_terms(comments, "blockComment")
+    if block.len() == 2 && valid_marker(block[0]) && valid_marker(block[1]) {
+        lang.block_start = block[0].clone()
+        lang.block_end = block[1].clone()
+    }
+}
+
+fn language_order(a: LanguageDeclaration, b: LanguageDeclaration) -> Ordering {
+    if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+}
+
+fn Extension.read_languages(mut entry: Extension, contributions: std.json.Value, all: [Snippet]) needs { std.sys.Fs } {
+    let .Some(items) = contributions.get_view("languages") else { return }
+    if !items.is_array() { return }
+    for i in 0..std.num.min(items.len(), 128u64) {
+        let .Some(item) = items.at_view(i) else { continue }
+        let id = string_field(item, "id")
+        if id.is_empty() || id.len() > 80 || id.contains("/") || id.contains("\\") || id.contains(".") || id.contains("\x00") { continue }
+        let names = language_terms(item, "aliases")
+        let name = if names.is_empty() { id.clone() } else { names[0].clone() }
+        let lang = LanguageDeclaration { id: move id, name: move name,
+            suffixes: language_terms(item, "extensions"), filenames: language_terms(item, "filenames") }
+        lang.configuration(entry.root, string_field(item, "configuration"))
+        for snippet in all { if snippet.applies(lang.id) { lang.snippets = true; break } }
+        entry.languages.push(move lang)
+    }
+    entry.languages.sort_by(language_order)
+}
+
+fn language_suffix(id: str) -> str {
+    if id == "bat" { return "bat" }
+    for key in LANGUAGES {
+        if language_id("file.$key") == id { return key.clone() }
+    }
+    id.clone()
+}
+
+// Exact file names take precedence over suffixes, then the longest suffix
+// wins. Local additions are registered before bundled ones.
+fn Addons.association(a: Addons, filename: str) -> Association {
+    let name = std.text.lower(filename)
+    let best = 0u64
+    let choice = Association {}
+    for entry in a.items {
+        if entry.disabled { continue }
+        for lang in entry.languages {
+            let priority = 0u64
+            for exact in lang.filenames {
+                if std.text.lower(exact) == name { priority = name.len() + 1; break }
+            }
+            for suffix in lang.suffixes {
+                if suffix.len() > priority && suffix.starts_with(".") && name.ends_with(std.text.lower(suffix)) {
+                    priority = suffix.len()
+                }
+            }
+            if priority <= best { continue }
+            best = priority
+            let key = language_suffix(lang.id)
+            let display = label("file.$key")
+            choice = Association { suffix: move key, name: if display == "Plain Text" { lang.name.clone() } else { move display },
+                line_comment: lang.line_comment.clone(), block_start: lang.block_start.clone(), block_end: lang.block_end.clone() }
+        }
+    }
+    move choice
+}
+
+fn Tab.language_name(tab: Tab) -> str {
+    if tab.lang.is_empty() && !tab.detected.name.is_empty() && tab.language_file() == "file.${tab.detected.suffix}" {
+        return tab.detected.name.clone()
+    }
+    label(tab.language_file())
+}
+
+fn Tab.comment_marker(tab: Tab) -> str {
+    if tab.lang.is_empty() && !tab.detected.line_comment.is_empty() { return tab.detected.line_comment.clone() }
+    comment_for(tab.language_file())
+}
+
+fn Workbench.detect_mode(mut s: Workbench, index: u64) {
+    if index >= s.tabs.len() || s.tabs[index].path.is_empty() || s.tabs[index].picture.is_some() { return }
+    let mode = s.resource_language(s.tabs[index])
+    let switched = s.tabs[index].lang.is_empty() && s.tabs[index].detected.suffix != mode.suffix
+    s.tabs[index].detected = move mode
+    if switched { s.configure_document(index, true) }
+}
+
+fn Addons.comment_rules(a: Addons, tab: Tab) -> Association {
+    if tab.lang.is_empty() && (!tab.detected.line_comment.is_empty() || !tab.detected.block_start.is_empty()) {
+        return tab.detected.clone()
+    }
+    let file = tab.language_file()
+    let id = language_id(file)
+    for entry in a.items {
+        if entry.disabled { continue }
+        for lang in entry.languages {
+            if lang.id == id && (!lang.line_comment.is_empty() || !lang.block_start.is_empty()) {
+                return Association { line_comment: lang.line_comment.clone(), block_start: lang.block_start.clone(), block_end: lang.block_end.clone() }
+            }
+        }
+    }
+    match id {
+        "xml" | "html" | "markdown" | "svg" => Association { block_start: "<!--", block_end: "-->" }
+        "css" => Association { block_start: "/*", block_end: "*/" }
+        "blood" | "javascript" | "typescript" | "typescriptreact" | "javascriptreact" | "jsonc" | "rust" |
+        "c" | "cpp" | "csharp" | "go" | "java" | "swift" | "php" | "kt" | "kts" =>
+            Association { line_comment: "//", block_start: "/*", block_end: "*/" }
+        "json" | "plaintext" | "jsonl" => Association {}
+        _ => Association { line_comment: tab.comment_marker() }
+    }
+}

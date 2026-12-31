@@ -1,0 +1,30 @@
+{
+  "name": "shaderlab",
+  "displayName": "Shaderlab Language Basics",
+  "description": "Provides syntax highlighting and bracket matching in Shaderlab files.",
+  "publisher": "vscode",
+  "version": "10.0.0",
+  "license": "MIT",
+  "contributes": {
+    "grammars": [
+      {
+        "language": "shaderlab",
+        "path": "./syntaxes/shaderlab.tmLanguage.json",
+        "scopeName": "source.shaderlab"
+      }
+    ],
+    "languages": [
+      {
+        "id": "shaderlab",
+        "aliases": [
+          "ShaderLab",
+          "shaderlab"
+        ],
+        "extensions": [
+          ".shader"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ]
+  }
+}

@@ -1,0 +1,277 @@
+namespace bloodedit
+
+// VS Code accepts comma-separated expressions and brace patterns in the same
+// field. Split only at the top level, then compile once for the current query.
+fn search_patterns(value: str) -> Vec<walk.Glob> {
+    let list: Vec<walk.Glob> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    let text = value.replace("\\", "/")
+    for i in 0..=text.len() {
+        let c = if i < text.len() { text.byte(i) } else { 44u8 }
+        if c == 123 || c == 91 { depth += 1 }
+        else if (c == 125 || c == 93) && depth > 0 { depth -= 1 }
+        if i < text.len() && (c != 44 || depth != 0) { continue }
+        let part = text[start..i].trim().clone()
+        start = i + 1
+        if part.starts_with("./") { part = part[2..].clone() }
+        if part.is_empty() { continue }
+        list.push(if std.os.target() is .Windows { walk.Glob.parse_case_insensitive(part) } else { walk.Glob.parse(part) })
+    }
+    move list
+}
+
+fn matches_paths(globs: [walk.Glob], path: str) -> bool {
+    if globs.is_empty() { return false }
+    for g in globs { if g.matches(path, .File) { return true } }
+    for i in 0..path.len() {
+        if path.byte(i) != 47 { continue }
+        for g in globs { if g.matches(path[0..i], .Dir) { return true } }
+    }
+    false
+}
+
+fn Workspace.includes(work: Workspace, rel: str) -> bool {
+    if work.include_globs.is_empty() && work.exclude_globs.is_empty() { return true }
+    let path = rel.replace("\\", "/")
+    if !work.include_globs.is_empty() && !matches_paths(work.include_globs, path) { return false }
+    !matches_paths(work.exclude_globs, path)
+}
+
+fn Workspace.source_count(work: Workspace) -> u64 { if work.from_tabs { work.opened.len() } else { work.files.len() } }
+
+fn Workbench.search_fields(mut s: Workbench, index: u64) {
+    if index < 2 {
+        let value = s.work.needle.clone()
+        s.pick(.WorkspaceSearch, value)
+        s.input = index
+    } else {
+        s.work.details = true
+        let include = s.filter.clone()
+        s.pick(.SearchFilter, include)
+        s.replacement = editor.Model.new(s.work.exclude)
+        s.input = index - 2
+        if s.input == 1 { s.replacement.select_all() }
+    }
+}
+
+fn Workbench.search_tab(mut s: Workbench, back: bool) {
+    let at = if s.mode == .SearchFilter { s.input + 2 } else { s.input }
+    for _ in 0..4u64 {
+        at = (at + if back { 3u64 } else { 1u64 }) % 4
+        if (at == 1 && !s.work.replace) || (at > 1 && !s.work.details) { continue }
+        if at < 2 && s.mode == .WorkspaceSearch { s.input = at }
+        else if at >= 2 && s.mode == .SearchFilter { s.input = at - 2 }
+        else { s.search_fields(at) }
+        return
+    }
+}
+
+fn search_filter_box(s: Workbench, l: Layout, index: u64) -> ui.Rect {
+    let side = l.sidebar
+    let extra = if s.work.replace { 31.0f32 } else { 0.0f32 }
+    rect(side.x + ACTIVITY + 21.0, side.y + 87.0 + extra + index.to_f32() * 49.0, side.w - ACTIVITY - 31.0, 27.0)
+}
+
+fn draw_search_filters(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    for i in 0..2u64 {
+        let at = search_filter_box(s, l, i)
+        let hint = if s.mode != .SearchFilter || s.input != i { "" } else if i == 0 { "e.g. *.ts, src/**/include" } else { "e.g. *.test.ts, **/exclude" }
+        p.text(rect(at.x, at.y - 20.0, at.w, 20.0), if i == 0 { "files to include" } else { "files to exclude" }, t.text, 12.0)
+        if s.mode == .SearchFilter {
+            let model = if i == 0 { s.prompt } else { s.replacement }
+            draw_field(mut p, at, model, hint, "", s.input == i, false, 5 + i, if i == 0 { 47.0 } else { 25.0 })
+        } else {
+            let model = editor.Model.new(if i == 0 { s.filter } else { s.work.exclude })
+            draw_field(mut p, at, model, hint, "", false, false, 5 + i, if i == 0 { 47.0 } else { 25.0 })
+        }
+        let button = rect(at.x + at.w - 24.0, at.y + 2.0, 22.0, 21.0)
+        if (i == 0 && s.work.open_only) || (i == 1 && s.work.use_ignore) { p.box(button, t.selection, 4.0, t.focus) }
+        if i == 0 {
+            let modified = rect(button.x - 22.0, button.y, button.w, button.h)
+            if s.work.changed_only { p.box(modified, t.selection, 4.0, t.focus) }
+            if s.work.changed_only || s.tree.grouped() || !s.repo.root.is_empty() { p.button(modified, "edit-code", .ChangedFilesOnly, 15.0) }
+            else { p.icon(modified, "edit-code", t.guide, 15.0) }
+            p.button(button, "book", .OpenEditorsOnly, 15.0)
+        }
+        else { p.button(button, "exclude", .UseExcludes, 15.0) }
+    }
+}
+
+test "workspace search includes comma and brace patterns, skips folders and optionally limits to open files" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-filters")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let src = join(root, "src")
+        let dist = join(root, "dist")
+        std.sys.Fs.create_dir(src)?
+        std.sys.Fs.create_dir(dist)?
+        std.sys.Fs.write(join(root, ".gitignore"), b"ignored.ts\n")?
+        for file in ["main.ts", "data.js", "label.txt", "module.md", "ignored.ts"] {
+            std.sys.Fs.write(join(src, file), b"hit")?
+        }
+        std.sys.Fs.write(join(dist, "out.ts"), b"hit")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(join(src, "main.ts"))
+        s.on_text("hit ")
+        s.command(.SearchFiles)
+        s.on_text("hit")
+        s.command(.SearchDetails)
+        assert s.work.details
+        s.on_text("**/*.{ts,js}, *.md")
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("dist")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 3 && s.work.results.len() == 4
+        s.command(.OpenEditorsOnly)
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 1 && s.work.results.len() == 2
+        s.command(.OpenEditorsOnly)
+        s.command(.UseExcludes)
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.matched == 4 && s.work.results.len() == 5
+        s.command(.SearchDetails)
+        assert !s.work.details && s.mode == .WorkspaceSearch && s.work.needle == "hit"
+    }
+}
+
+// Keep the original match ordinal on each survivor. Replacing the result list
+// must skip dismissed hits even when a line contains several identical words.
+fn Workbench.remove_result(mut s: Workbench, index: u64, whole_file: bool) {
+    if index >= s.work.results.len() { return }
+    let file = s.work.results[index].path.clone()
+    let last = index + 1
+    let start = index
+    if whole_file {
+        while start > 0 && s.work.results[start - 1].path == file { start -= 1 }
+        while last < s.work.results.len() && s.work.results[last].path == file { last += 1 }
+    }
+    let removed = (start == 0 || s.work.results[start - 1].path != file) &&
+        (last == s.work.results.len() || s.work.results[last].path != file)
+    if removed && s.work.matched > 0 { s.work.matched -= 1 }
+    let keep: Vec<Choice> = []
+    for i in 0..s.work.results.len() {
+        if i >= start && i < last { continue }
+        keep.push(std.mem.replace(mut s.work.results[i], Choice { title: "" }))
+    }
+    s.work.results = move keep
+    if s.peek_tab(file) is .Some(i) { s.refresh_marks(i) }
+    let n = s.work.results.len()
+    let limit = if n > 0 { n - 1 } else { 0u64 }
+    s.work.rebuild_rows()
+    s.selected = std.num.min(s.selected, limit)
+}
+
+fn search_actions(s: Workbench, row: ui.Rect, index: u64, group: bool, mut p: Surface) {
+    let edge = row.x + row.w - 6.0
+    if s.work.replace {
+        let r = rect(edge - 43.0, row.y, 21.0, row.h)
+        if group { p.button(r, "replace-all", .ReplaceGroup(index), 15.0) }
+        else { p.button(r, "replace", .ReplaceResult(index), 15.0) }
+    }
+    p.button(rect(edge - 21.0, row.y, 21.0, row.h), "close", if group { .DismissGroup(index) } else { .DismissResult(index) }, 15.0)
+}
+
+test "individual and grouped search actions preserve dismissed matches and preview choices" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-by-file")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for f in ["a.ts", "b.ts"] { std.sys.Fs.write(join(root, f), b"Red red RED")? }
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.ReplaceFiles)
+        s.on_text("red")
+        s.command(.PreserveCase)
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("blue")
+        for _ in 0..12u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.results.len() == 6 && s.work.matched == 2
+        s.command(.DismissResult(0))
+        assert s.work.results.len() == 5 && s.work.matched == 2
+        s.command(.ReplaceResult(1))
+        assert s.mode == .Review && s.review.len() == 1 && s.review[0].edits.len() == 1
+        assert s.review[0].edits[0].text == "BLUE"
+        s.command(.Cancel)
+        s.command(.ReplaceGroup(0))
+        assert s.review.len() == 1 && s.review[0].edits.len() == 2
+        s.command(.Cancel)
+        s.command(.PreviewReplace)
+        assert s.review.len() == 2
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Space, ui.Mods {})
+        assert s.review[0].include && !s.review[1].include
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 1 && s.tabs[0].model.buffer.text() == "Red blue BLUE"
+        for _ in 0..12u64 { if s.index_busy() { s.advance_index() } }
+        s.command(.DismissGroup(1))
+        assert s.work.matched == 1 && s.work.results.len() == 1
+        s.command(.SearchCancel)
+        s.command(.PreviewReplace)
+        assert s.mode != .Review
+        for f in ["a.ts", "b.ts"] { assert std.sys.Fs.read(join(root, f))? == std.bytes.of_str("Red red RED") }
+    }
+}
+
+fn Workspace.includes_project(work: Workspace, display: str, relative: str) -> bool {
+    if work.include_globs.is_empty() && work.exclude_globs.is_empty() { return true }
+    let a = display.replace("\\", "/")
+    let b = relative.replace("\\", "/")
+    if !work.include_globs.is_empty() && !matches_paths(work.include_globs, a) && !matches_paths(work.include_globs, b) { return false }
+    !matches_paths(work.exclude_globs, a) && !matches_paths(work.exclude_globs, b)
+}
+
+// Resolve the status snapshot once per toggle or refresh, never per keystroke.
+fn Workbench.changed_paths(s: Workbench) -> Set<str> needs { std.sys.Fs } {
+    let names = Set.new<str>()
+    let seen = Set.new<str>()
+    for folder in s.tree.roots() {
+        let project = Repository {}
+        if !project.inspect(folder, true) || !seen.insert(git_key(project.root)) { continue }
+        if !project.local_status(folder) { continue }
+        for item in project.changes {
+            let file = clean(join(project.root, item.rel))
+            if s.tree.in_workspace(file) { let _ = names.insert(git_key(file)) }
+        }
+    }
+    move names
+}
+
+test "Search Changed Files uses Git status including untracked files and dirty editor contents" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Git is required for this integration test"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-changed-files")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "first.txt")
+        std.sys.Fs.write(path, b"match")?
+        std.sys.Fs.write(join(root, "same.txt"), b"match")?
+        let init = std.sys.Process.run(git_command(exe, root, ["init", "-q", "-b", "main"]))?
+        assert init.status == (std.sys.Exit.Code { code: 0 })
+        let add = std.sys.Process.run(git_command(exe, root, ["add", "."]))?
+        assert add.status == (std.sys.Exit.Code { code: 0 })
+        let made = std.sys.Process.run(git_command(exe, root, ["-c", "user.email=tests@example.invalid", "-c", "user.name=Bloodedit", "-c", "commit.gpgsign=false", "commit", "-qm", "Initial"]))?
+        assert made.status == (std.sys.Exit.Code { code: 0 })
+        std.sys.Fs.write(path, b"changed")?
+        std.sys.Fs.write(join(root, "new.txt"), b"match")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(path)
+        s.on_text("match match ")
+        s.pick(.WorkspaceSearch, "match")
+        s.command(.ChangedFilesOnly)
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.changed_only && s.work.matched == 2 && s.work.results.len() == 3
+        assert s.work.results[0].path == path && s.work.results[2].detail == "new.txt"
+        s.command(.SearchEditor)
+        s.command(.DocumentRefresh)
+        for _ in 0..15u64 { s.pump_searches() }
+        assert s.tabs[s.active].search_marks.len() == 3 && !s.tabs[s.active].model.buffer.text().contains("same.txt")
+        s.command(.OpenEditorsOnly)
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert !s.work.changed_only && s.work.open_only && s.work.results.len() == 2
+        s.command(.OpenEditorsOnly)
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert !s.work.changed_only && !s.work.open_only && s.work.results.len() == 4
+    }
+}

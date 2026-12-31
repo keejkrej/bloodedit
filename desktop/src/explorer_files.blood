@@ -1,0 +1,200 @@
+namespace bloodedit
+
+// Cut is a deferred move within this workspace. Other applications receive a
+// normal file clipboard entry and cannot remove our original on a failed paste.
+struct PickedFile { path: str, stamp: FileMark }
+struct CutItem { items: Vec<PickedFile> = [] }
+
+fn CutItem.capture(paths: [str]) -> Option<CutItem> needs { std.sys.Fs } {
+    if paths.is_empty() || paths.len() > 100 { return .None }
+    let list = CutItem {}
+    for path in paths {
+        let st = std.sys.Fs.lstat(path) ?? return .None
+        if st.kind != .File && st.kind != .Dir { return .None }
+        list.items.push(PickedFile { path: path.clone(), stamp: FileMark.of(st) })
+    }
+    .Some(move list)
+}
+
+fn CutItem.contains(list: CutItem, path: str) -> bool {
+    for entry in list.items { if same_path(entry.path, path) { return true } }
+    false
+}
+
+fn CutItem.matches(list: CutItem, paths: [str]) -> bool {
+    if list.items.is_empty() || paths.len() != list.items.len() { return false }
+    for i in 0..paths.len() { if !same_path(paths[i], list.items[i].path) { return false } }
+    true
+}
+
+struct CopyEntry {
+    source: str
+    target: str
+    dir: bool
+    mark: FileMark
+}
+
+struct CopyPlan {
+    entries: Vec<CopyEntry> = []
+    bytes: u64 = 0
+}
+
+fn CopyPlan.collect(mut plan: CopyPlan, source: str, dest: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 64 || plan.entries.len() >= 4096 { return false }
+    let st = std.sys.Fs.lstat(source) ?? return false
+    if st.kind != .File && st.kind != .Dir { return false }
+    if st.kind == .File {
+        if st.len > 134217728 - plan.bytes { return false }
+        plan.bytes += st.len
+    }
+    plan.entries.push(CopyEntry { source: source.clone(), target: dest.clone(), dir: st.kind == .Dir, mark: FileMark.of(st) })
+    if st.kind == .Dir {
+        let list = std.sys.Fs.list(source) ?? return false
+        for e in list {
+            if !valid_name(e.name) || !plan.collect(join(source, e.name), join(dest, e.name), depth + 1) { return false }
+        }
+    }
+    true
+}
+
+fn CopyPlan.apply(plan: CopyPlan, root: str) -> bool needs { std.sys.Fs } {
+    for entry in plan.entries {
+        if file_stamp(entry.source) != .Some(entry.mark) || !workspace_dir(parent(entry.target), root) { return false }
+        if entry.dir { std.sys.Fs.create_dir(entry.target) ?? return false }
+        else {
+            let _ = std.sys.Fs.copy_file_with(entry.source, entry.target, std.sys.CopyOptions { overwrite: .FailIfExists }) ?? return false
+        }
+    }
+    true
+}
+
+fn copy_destination(plan: CopyPlan, dir: str, name: str, folder: bool) -> Option<str> needs { std.sys.Fs } {
+    let stem = name.clone()
+    let suffix = ""
+    let extension = ext(name)
+    if !folder && !extension.is_empty() && extension.len() + 1 < name.len() {
+        let dot = name.len() - extension.len() - 1
+        if name.is_char_boundary(dot) && name.byte(dot) == 46 { suffix = name[dot..].clone(); stem = name[0..dot].clone() }
+    }
+    for i in 0..1000u64 {
+        let dest = if i == 0 { join(dir, name) } else if i == 1 { join(dir, "$stem copy$suffix") } else { join(dir, "$stem copy $i$suffix") }
+        if (try std.sys.Fs.lstat(dest)).is_ok() { continue }
+        let taken = for entry in plan.entries { if same_path(entry.target, dest) { break true } } else { false }
+        if !taken { return .Some(move dest) }
+    }
+    .None
+}
+
+fn Workbench.tree_copy(mut s: Workbench, cut: bool) needs { std.sys.Fs, ui.desktop.Host } {
+    let paths = s.tree.selected_files(true)
+    if paths.is_empty() { s.notice("Select a file or folder first."); return }
+    let batch = CutItem.capture(paths) ?? { s.notice("Select up to 100 regular files or folders."); return }
+    ui.desktop.clipboard_write_files(paths) ?? { s.notice("Could not write the file clipboard."); return }
+    s.cut = if cut { move batch } else { CutItem {} }
+}
+
+fn Workbench.tree_paste(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host, FileMoves } {
+    let paths = ui.desktop.clipboard_read_files() ?? { s.notice("The clipboard does not contain files."); return }
+    if paths.is_empty() { s.notice("The clipboard does not contain files."); return }
+    if paths.len() > 100 { s.notice("Paste at most 100 items at a time."); return }
+    let dir = s.tree.destination()
+    if s.cut.matches(paths) {
+        let batch = std.mem.replace(mut s.cut, CutItem {})
+        if !s.move_files(batch, dir) { s.cut = move batch }
+    } else {
+        s.cut = CutItem {}
+        s.copy_files(paths, dir)
+    }
+}
+
+fn Workbench.copy_files(mut s: Workbench, paths: [str], dir: str) needs { std.sys.Fs } {
+    let root = s.tree.root_for(dir)
+    if root.is_empty() || !workspace_dir(dir, root) { s.notice("Select a folder in the workspace."); return }
+    let plan = CopyPlan {}
+    let last = ""
+    for path in paths {
+        let st = std.sys.Fs.lstat(path) ?? { s.notice("This item is no longer available."); return }
+        let source = absolute(path)
+        let name = base(source)
+        if !valid_name(name) || !same_path(source, path) || (st.kind != .Dir && st.kind != .File) {
+            s.notice("Only regular files and folders can be pasted.")
+            return
+        }
+        if same_path(dir, source) || in_folder(dir, source) { s.notice("A folder cannot be pasted into itself."); return }
+        let .Some(target) = copy_destination(plan, dir, name, st.kind == .Dir) else { s.notice("Cannot find an unused name for '$name'."); return }
+        if !plan.collect(source, target, 0) {
+            s.notice("Cannot copy links, unreadable items or more than 4,096 items or 128 MiB at once.")
+            return
+        }
+        last = target.clone()
+    }
+    if !plan.apply(root) {
+        s.notice("Copy stopped. Files already copied are kept. Originals are unchanged.")
+        s.refresh_files(dir)
+        return
+    }
+    s.refresh_files(last)
+}
+
+fn Workbench.copy_relative(mut s: Workbench) needs { ui.WindowHost } {
+    let path = s.selected_path()
+    if path.is_empty() { return }
+    let file = s.tree.relative(path)
+    let _ = s.clip_write(file, false)
+}
+
+fn Workbench.explorer_action(mut s: Workbench, action: Action) needs { std.sys.Fs, ui.desktop.Host, FileMoves } {
+    if action == .Paste { s.tree_paste() }
+    else { s.tree_copy(action == .Cut) }
+}
+
+test "inline nested file creation, Unicode clipboard, duplicate names and dirty folder moves" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-explorer")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench {}
+        s.folder(root)
+        let src = join(root, "src")
+        let lib = join(src, "lib")
+        let file = join(lib, "日本.ts")
+        s.command(.NewFile)
+        let at = s.name_field(s.dimensions())
+        let scene = render(s, s.dimensions())
+        assert scene.hit(at.x + 2.0, at.y + 3.0) == .Input(0)
+        s.on_text("src/../avoid.ts")
+        s.on_key(.Enter, ui.Mods {})
+        assert !s.status.is_empty() && !std.sys.Fs.exists(src)?
+        s.prompt.select_all()
+        s.on_text("src/lib/日本.ts")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.has_file() && same_path(s.tabs[0].path, file)
+        s.on_text("abc")
+        s.command(.Save)
+        s.on_text(" dirty")
+        s.focus_tree = true
+        s.on_key(.Char { ch: 99 }, ui.Mods { cmd: true })
+        assert ui.desktop.clipboard_read_files()?[0] == file
+        s.on_key(.Char { ch: 118 }, ui.Mods { cmd: true })
+        let duplicate = join(lib, "日本 copy.ts")
+        assert std.sys.Fs.read(duplicate)? == std.bytes.of_str("abc")
+        s.tree.selected = src.clone()
+        s.command(.Copy)
+        s.command(.Paste)
+        assert !std.sys.Fs.exists(join(src, "src"))?
+        s.command(.FocusRoot)
+        s.command(.Paste)
+        assert std.sys.Fs.read(join(join(join(root, "src copy"), "lib"), "日本.ts"))? == std.bytes.of_str("abc")
+        s.tree.selected = lib.clone()
+        s.command(.Cut)
+        s.command(.FocusRoot)
+        s.command(.Paste)
+        assert !std.sys.Fs.exists(lib)?
+        assert same_path(s.tabs[0].path, join(join(root, "lib"), "日本.ts"))
+        assert s.tabs[0].model.buffer.text() == "abc dirty"
+        s.command(.Save)
+        assert std.sys.Fs.read(s.tabs[0].path)? == std.bytes.of_str("abc dirty")
+        s.tree.selected = parent(root)
+        s.command(.Rename)
+        assert s.mode == .Normal
+    }
+}

@@ -1,0 +1,75 @@
+namespace bloodedit
+
+// Code OSS ConfigurationModel.merge and getContentsForOverrideIdentifer (MIT).
+// The position of a combined selector is fixed by its first occurrence.
+// A more local scope can replace keys at that position, not move the group
+// after other matching selectors. The single-language group is applied last.
+struct OverrideGroup {
+    index: [Option<u64>; 3] = [.None; 3]
+}
+
+struct OverrideOrder {
+    keys: Map<str, u64> = Map.new()
+    groups: Vec<OverrideGroup> = []
+    specific: OverrideGroup = OverrideGroup {}
+}
+
+fn OverrideOrder.collect(mut order: OverrideOrder, layer: SettingsLayer, id: str, level: u64) {
+    for n in 0..layer.sections.len() {
+        let section = layer.sections[n]
+        if !section.ids.contains(id) { continue }
+        if section.ids.len() == 1 { order.specific.index[level] = .Some(n); continue }
+        let key = ""
+        for language in section.ids { key.push("[$language]") }
+        let slot = order.keys.lookup(key) ?? order.groups.len()
+        if slot == order.groups.len() {
+            order.keys.insert(move key, slot)
+            order.groups.push(OverrideGroup {})
+        }
+        order.groups[slot].index[level] = .Some(n)
+    }
+}
+
+struct EffectiveSettings {
+    options: DocumentOptions
+    family: str = ""
+    matched: bool = false
+}
+
+fn EffectiveSettings.apply(mut effective: EffectiveSettings, config: std.json.Value) {
+    effective.options.read(config)
+    choose_family(config, mut effective.family)
+    effective.matched = true
+}
+
+fn EffectiveSettings.overrides(mut effective: EffectiveSettings, rules: ResourceSettings, folder: Option<u64>, group: OverrideGroup) {
+    if group.index[0] is .Some(i) { effective.apply(rules.user.sections[i].values) }
+    if group.index[1] is .Some(i) { effective.apply(rules.workspace.sections[i].values) }
+    if group.index[2] is .Some(i) && folder is .Some(f) { effective.apply(rules.folders[f].sections[i].values) }
+}
+
+fn ResourceSettings.resolve(rules: ResourceSettings, root: str, id: str, defaults: DocumentOptions, project: bool = true) -> EffectiveSettings {
+    let effective = EffectiveSettings { options: defaults }
+    let order = OverrideOrder {}
+    let folder: Option<u64> = .None
+    order.collect(rules.user, id, 0)
+    if project {
+        order.collect(rules.workspace, id, 1)
+        if !root.is_empty() {
+            for i in 0..rules.folders.len() {
+                if !same_path(rules.folders[i].root, root) { continue }
+                folder = .Some(i)
+                effective.apply(rules.folders[i].general)
+                order.collect(rules.folders[i], id, 2)
+                break
+            }
+        }
+    }
+    for group in order.groups { effective.overrides(rules, folder, group) }
+    effective.overrides(rules, folder, order.specific)
+    move effective
+}
+
+fn EffectiveSettings.document(effective: EffectiveSettings) -> Option<DocumentOptions> {
+    if effective.matched { .Some(effective.options) } else { .None }
+}

@@ -1,0 +1,137 @@
+namespace bloodedit
+
+// Background document ranges have their own request numbers and do not
+// cancel hover, completion, refactor or other interactive requests.
+const FIRST_FOLD_REQUEST: u64 = 200000000
+
+struct FoldRequest {
+    document: u64
+    synced: u64
+    limit: u64
+    id: u64 = 0
+    age: u64 = 0
+    visible: bool = true
+    finished: bool = false
+}
+
+struct FoldSession {
+    enabled: bool = false
+    next: u64 = FIRST_FOLD_REQUEST
+    jobs: Vec<FoldRequest> = []
+}
+
+fn protocol_folds(list: std.json.Value, lines: u64, limit: u64) -> Vec<editor.Fold> {
+    let source: Vec<editor.Fold> = []
+    if !list.is_array() || list.len() > 100000 || limit == 0 { return move source }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let first = number_field(item, "startLine") ?? continue
+        let last = number_field(item, "endLine") ?? continue
+        if last <= first || last >= lines { continue }
+        let kind: editor.FoldKind = match string_field(item, "kind") {
+            "region" => .Region, "imports" => .Imports, "comment" => .Comment, _ => .Code
+        }
+        source.push(editor.Fold { first: first + 1, last: last + 1, kind })
+    }
+    source.sort_by(editor.fold_order)
+    editor.fold_levels(mut source)
+    if source.len() <= limit { return move source }
+    // Preserve shallower levels first when a server disregards rangeLimit.
+    let counts: [u64; 101] = [0; 101]
+    for f in source { counts[std.num.min(100u64, f.level)] += 1 }
+    let free = limit
+    let level = 1u64
+    while level < 100 && counts[level] <= free {
+        free -= counts[level]
+        level += 1
+    }
+    let result: Vec<editor.Fold> = []
+    for f in source {
+        let depth = std.num.min(100u64, f.level)
+        if depth < level { result.push(f) }
+        else if depth == level && free > 0 { result.push(f); free -= 1 }
+    }
+    move result
+}
+
+fn Workbench.clear_server_folds(mut s: Workbench) {
+    for job in s.ls.folds.jobs {
+        if job.id != 0 && !job.finished { s.ls.notify("\x24/cancelRequest", "{\"id\":${job.id}}") }
+    }
+    s.ls.folds.jobs.clear()
+    for i in 0..s.tabs.len() {
+        if s.ls.includes(s.tabs[i]) && s.tabs[i].folding.supplied { s.tabs[i].folding = Folding {} }
+    }
+}
+
+fn Workbench.request_folds(mut s: Workbench, index: u64) {
+    if index >= s.tabs.len() || !s.ls.includes(s.tabs[index]) || !s.tabs[index].editable_source() { return }
+    let flags = s.document_options(s.tabs[index]).editor
+    if !flags.folding || flags.indent_only { return }
+    let sent = s.ls.synced(s.tabs[index])
+    if sent == 0 { return }
+    let document = s.doc_key(index)
+    for k in 0..s.ls.folds.jobs.len() {
+        let job = s.ls.folds.jobs[k]
+        if job.document == document && job.synced == sent && job.limit == flags.fold_limit {
+            s.ls.folds.jobs[k].visible = true
+            return
+        }
+    }
+    s.ls.folds.jobs.push(FoldRequest { document, synced: sent, limit: flags.fold_limit })
+}
+
+fn Workbench.folding_step(mut s: Workbench) {
+    if !s.ls.ready || !s.ls.folds.enabled { return }
+    for i in 0..s.ls.folds.jobs.len() { s.ls.folds.jobs[i].visible = false }
+    if !s.welcome && s.has_file() {
+        let active = s.active
+        s.request_folds(active)
+        if s.split is .Some(i) && i != active { s.request_folds(i) }
+    }
+    let count = s.ls.folds.jobs.len()
+    for j in 0..count {
+        let k = count - j - 1
+        if !s.ls.folds.jobs[k].visible {
+            let stale = s.ls.folds.jobs.try_remove(k) ?? continue
+            if !stale.finished && stale.id != 0 { s.ls.notify("\x24/cancelRequest", "{\"id\":${stale.id}}") }
+            continue
+        }
+        if s.ls.folds.jobs[k].finished { continue }
+        s.ls.folds.jobs[k].age += 1
+        let age = s.ls.folds.jobs[k].age
+        if age == 4 {
+            let i = s.doc_index(s.ls.folds.jobs[k].document, "") ?? continue
+            let id = s.ls.folds.next
+            let uri = std.json.encode(file_uri(s.tabs[i].path))
+            s.ls.folds.next = if id + 1 >= FIRST_LENS_REQUEST { FIRST_FOLD_REQUEST } else { id + 1 }
+            s.ls.folds.jobs[k].id = id
+            s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/foldingRange\",\"params\":{\"textDocument\":{\"uri\":$uri}}}")
+        } else if age >= 600 {
+            let id = s.ls.folds.jobs[k].id
+            s.ls.folds.jobs[k].finished = true
+            s.ls.notify("\x24/cancelRequest", "{\"id\":$id}")
+        }
+    }
+}
+
+fn Workbench.receive_folds(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    for k in 0..s.ls.folds.jobs.len() {
+        if s.ls.folds.jobs[k].id != id || s.ls.folds.jobs[k].finished { continue }
+        s.ls.folds.jobs[k].finished = true
+        let job = s.ls.folds.jobs[k]
+        let i = s.doc_index(job.document, "") ?? return false
+        let options = s.document_options(s.tabs[i]).editor
+        if s.ls.synced(s.tabs[i]) != job.synced || !job.visible || !options.folding || options.indent_only { return false }
+        let .Some(list) = message.get_view("result") else { return false }
+        if !list.is_array() || list.len() > 100000 { return false }
+        let ranges = protocol_folds(list, s.tabs[i].model.buffer.lines(), job.limit)
+        if list.len() > 0 && ranges.is_empty() { return false }
+        let source = Folding { version: s.tabs[i].model.version, size: s.tabs[i].model.tab_size, limit: job.limit,
+            language: s.tabs[i].language_file(), supplied: true, source: move ranges }
+        s.tabs[i].folding = move source
+        s.tabs[i].combine_folding()
+        return true
+    }
+    false
+}

@@ -1,0 +1,30 @@
+namespace bloodedit
+
+fn draw_trust(s: Workbench, l: Layout, mut p: Surface) {
+    p.next()
+    let t = p.t
+    let screen = rect(0.0, 0.0, l.w, l.h)
+    p.box(screen, 0x000000, 0.0, 0, 0.46)
+    p.target(screen, .Separator)
+    let w = std.f32.min(548.0, l.w - 24.0)
+    let compact = w < 505.0
+    let h = if compact { 315.0f32 } else { 249.0f32 }
+    let r = rect((l.w - w) * 0.5, (l.h - h) * 0.5, w, h)
+    shadow(mut p, r)
+    let x = r.x + 23.0
+    let y = r.y + 16.0
+    p.icon(rect(x, y, 34.0, 38.0), "workspace-trusted", t.focus, 26.0)
+    let title = if compact { "Do you trust this folder?" } else { "Do you trust the authors of the files in this folder?" }
+    p.text(rect(x + 42.0, y, w - 84.0, 38.0), title, t.active, 15.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, y + 46.0, w - 46.0, 22.0), if compact { "Trusted folders start language servers" } else { "Language servers can start automatically in a trusted folder." }, t.text)
+    p.text(rect(x, y + 65.0, w - 46.0, 22.0), if compact { "and allow tools to run project code." } else { "These tools can run code from the project." }, t.text)
+    p.icon(rect(x, y + 99.0, 18.0, 22.0), "folder", t.secondary, 15.0)
+    p.text(rect(x + 23.0, y + 99.0, w - 69.0, 22.0), s.trust.target, t.active, 13.0, ui.FACE_SEMIBOLD)
+    p.text(rect(x, y + 136.0, w - 46.0, 22.0), if compact { "You can read code in Restricted Mode." } else { "If you are unsure, you can still read and search code in Restricted Mode." }, t.text)
+    let width = if compact { w - 46.0 } else { (w - 56.0) * 0.5 }
+    let by = y + 174.0
+    let yes = rect(x, by, width, 33.0)
+    let no = if compact { rect(x, by + 44.0, width, 33.0) } else { rect(x + width + 10.0, by, width, 33.0) }
+    dialog_button(mut p, yes, "Yes, I trust the authors", .ChooseTrust(true), s.trust.accept)
+    dialog_button(mut p, no, "No, I don't trust the authors", .ChooseTrust(false), !s.trust.accept)
+}

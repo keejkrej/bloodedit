@@ -1,0 +1,263 @@
+namespace bloodedit
+
+@derive(Copy, std.Json)
+struct Options {
+    detect: bool = true
+    ctrl_cursors: bool = false
+    column_select: bool = false
+    drag_drop: bool = true
+    highlight: bool = true
+    guides: bool = true
+    active_guides: bool = true
+    brackets: bool = true
+    swatches: bool = true
+    folding: bool = true
+    fold_highlight: bool = true
+    fold_controls: u64 = 0
+    fold_limit: u64 = 5000
+    indent_only: bool = false
+    code_lens: bool = true
+    reference_lens: bool = false
+    all_functions: bool = false
+    implementation_lens: bool = false
+    merge_lens: bool = true
+    merge_colors: bool = true
+    semantic: bool = true
+    occurrences: bool = true
+    inlay: bool = true
+    inlay_maximum: u64 = 43
+    preview: bool = true
+    suggest: bool = true
+    inline_suggest: bool = true
+    blink: bool = true
+    sticky: bool = true
+    sticky_model: u64 = 0
+    sticky_count: u64 = 5
+    sticky_scroll: bool = true
+    format_save: bool = false
+    final_newline: bool = false
+    trim_newlines: bool = false
+    cursor: u64 = 0
+    line_style: u64 = 0
+    formatter: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+enum Setting {
+    Folding, FoldHighlight, FoldControls, FoldStrategy,
+    CodeLens, ScriptReferences, ScriptAllFunctions, ScriptImplementations,
+    AutoSave, FormatSave, Formatter, DetectIndent, Spaces, TabSize, LineNumbers, Cursor, Highlight,
+    Guides, ActiveGuides, Brackets, Swatches, Semantic, Inlay, Preview, DragDrop, Suggest, InlineSuggest, Blink, Sticky, FinalNewline, TrimNewlines
+}
+
+fn Setting.values(key: Setting) -> Vec<str> {
+    match key {
+        .FoldControls => ["mouseover", "always", "never"]
+        .FoldStrategy => ["auto", "indentation"]
+        .AutoSave => ["off", "afterDelay"]
+        .Formatter => ["None", "JSON Language Features", "Language Server"]
+        .TabSize => ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"]
+        .LineNumbers => ["on", "off", "relative", "interval"]
+        .Cursor => ["line", "block", "underline"]
+        _ => []
+    }
+}
+
+fn Setting.hint(key: Setting) -> str {
+    match key {
+        .AutoSave => "Controls auto save of editors that have unsaved changes."
+        .FormatSave => "Format a file on save. A formatter must be available for the current file."
+        .Formatter => "Choose the formatter that takes precedence for Format Document and Format On Save."
+        .DetectIndent => "Detect tab size and indentation from the file when opening it."
+        .TabSize => "The number of spaces a tab is equal to. Detection can override this value."
+        .Spaces => "Insert spaces when pressing Tab. Detection can override this value."
+        .LineNumbers => "Display absolute or relative line numbers, or count every tenth line."
+        .Cursor => "Controls the shape of the editor cursor."
+        .Highlight => "Highlight the line containing the cursor."
+        .Guides => "Show vertical lines at each indentation level."
+        .ActiveGuides => "Highlight the indentation guide for the current block."
+        .Brackets => "Use matching colors for nested pairs of brackets."
+        .Folding => "Enable code folding in the editor."
+        .FoldHighlight => "Highlight folded ranges on their first visible line."
+        .FoldControls => "Control when the folding arrows appear in the gutter."
+        .FoldStrategy => "Use folding ranges from the language server when available or always use indentation."
+        .CodeLens => "Show CodeLens actions above symbols."
+        .ScriptReferences => "Show reference counts above JavaScript and TypeScript declarations."
+        .ScriptAllFunctions => "Include non-exported functions in reference counts."
+        .ScriptImplementations => "Show implementation counts for TypeScript interfaces and abstract classes."
+        .Inlay => "Show inline type and parameter hints supplied by the language server."
+        .Semantic => "Use semantic highlighting when a running language server supports it."
+        .DragDrop => "Move selected text by dragging. Hold Ctrl while dropping to copy it."
+        .Swatches => "Show inline color swatches and the color picker."
+        .Preview => "Open files in a reusable preview tab on a single click."
+        .InlineSuggest => "Automatically show inline suggestions from a running language server."
+        .Suggest => "Show suggestions automatically as you type. Ctrl+Space is always available."
+        .Blink => "Blink the cursor while the editor has focus."
+        .Sticky => "Keep enclosing declarations in view as you scroll."
+        .FinalNewline => "Insert a final newline when saving non-empty files."
+        .TrimNewlines => "Remove extra empty lines from the end of a file when saving."
+    }
+}
+
+fn Workbench.option_value(s: Workbench, key: Setting) -> u64 {
+    match key {
+        .FoldControls => s.editor_options.fold_controls
+        .FoldStrategy => if s.editor_options.indent_only { 1 } else { 0 }
+        .AutoSave => if s.prefs.auto_save { 1 } else { 0 }
+        .Formatter => s.editor_options.formatter
+        .TabSize => s.tab_size - 1
+        .LineNumbers => if !s.numbers { 1 } else { s.editor_options.line_style }
+        .Cursor => s.editor_options.cursor
+        _ => 0
+    }
+}
+
+fn Workbench.configured(s: Workbench, title: str, key: Setting) -> Choice {
+    let labels = key.values()
+    let val = if !labels.is_empty() { labels[std.num.min(labels.len() - 1, s.option_value(key))].clone() }
+        else { onoff(match key {
+            .FormatSave => s.editor_options.format_save, .DetectIndent => s.editor_options.detect, .Spaces => s.spaces
+            .Highlight => s.editor_options.highlight, .Guides => s.editor_options.guides, .ActiveGuides => s.editor_options.active_guides, .Brackets => s.editor_options.brackets, .Swatches => s.editor_options.swatches, .Semantic => s.editor_options.semantic
+            .Folding => s.editor_options.folding
+            .FoldHighlight => s.editor_options.fold_highlight
+            .CodeLens => s.editor_options.code_lens
+            .ScriptReferences => s.editor_options.reference_lens
+            .ScriptAllFunctions => s.editor_options.all_functions
+            .ScriptImplementations => s.editor_options.implementation_lens
+            .Inlay => s.editor_options.inlay
+            .DragDrop => s.editor_options.drag_drop
+            .InlineSuggest => s.editor_options.inline_suggest
+            .Preview => s.editor_options.preview, .Suggest => s.editor_options.suggest, .Blink => s.editor_options.blink
+            .Sticky => s.editor_options.sticky, .FinalNewline => s.editor_options.final_newline, .TrimNewlines => s.editor_options.trim_newlines
+            _ => false
+        }) }
+    setting(title, val, .Setting(key))
+}
+
+// Keep the effective workspace values separate from the user's saved defaults.
+// Updating one option must not copy other project overrides to the profile.
+fn Workbench.change_setting(mut s: Workbench, key: Setting, value: u64) {
+    match key {
+        .AutoSave => {
+            s.prefs.auto_save = value == 1
+            s.save_ticks = if s.prefs.auto_save { 3u64 } else { 0u64 }
+        }
+        .Formatter => { s.editor_options.formatter = std.num.min(value, 2u64); s.prefs.editor.formatter = s.editor_options.formatter }
+        .TabSize => { s.tab_size = std.num.clamp(value + 1, 1u64, 16u64); s.prefs.tab_size = s.tab_size }
+        .Spaces => { s.spaces = !s.spaces; s.prefs.spaces = s.spaces }
+        .LineNumbers => {
+            s.numbers = value != 1
+            s.prefs.numbers = s.numbers
+            s.editor_options.line_style = if value == 2 || value == 3 { value } else { 0u64 }
+            s.prefs.editor.line_style = s.editor_options.line_style
+        }
+        .Cursor => { s.editor_options.cursor = std.num.min(2u64, value); s.prefs.editor.cursor = s.editor_options.cursor }
+        .FormatSave => { s.editor_options.format_save = !s.editor_options.format_save; s.prefs.editor.format_save = s.editor_options.format_save }
+        .DetectIndent => { s.editor_options.detect = !s.editor_options.detect; s.prefs.editor.detect = s.editor_options.detect }
+        .Highlight => { s.editor_options.highlight = !s.editor_options.highlight; s.prefs.editor.highlight = s.editor_options.highlight }
+        .ActiveGuides => { s.editor_options.active_guides = !s.editor_options.active_guides; s.prefs.editor.active_guides = s.editor_options.active_guides }
+        .Guides => { s.editor_options.guides = !s.editor_options.guides; s.prefs.editor.guides = s.editor_options.guides }
+        .Folding => { s.editor_options.folding = !s.editor_options.folding; s.prefs.editor.folding = s.editor_options.folding }
+        .FoldHighlight => { s.editor_options.fold_highlight = !s.editor_options.fold_highlight; s.prefs.editor.fold_highlight = s.editor_options.fold_highlight }
+        .FoldControls => { s.editor_options.fold_controls = std.num.min(value, 2u64); s.prefs.editor.fold_controls = s.editor_options.fold_controls }
+        .FoldStrategy => { s.editor_options.indent_only = value == 1; s.prefs.editor.indent_only = s.editor_options.indent_only }
+        .CodeLens => { s.editor_options.code_lens = !s.editor_options.code_lens; s.prefs.editor.code_lens = s.editor_options.code_lens }
+        .ScriptReferences => { s.editor_options.reference_lens = !s.editor_options.reference_lens; s.prefs.editor.reference_lens = s.editor_options.reference_lens }
+        .ScriptAllFunctions => { s.editor_options.all_functions = !s.editor_options.all_functions; s.prefs.editor.all_functions = s.editor_options.all_functions }
+        .ScriptImplementations => { s.editor_options.implementation_lens = !s.editor_options.implementation_lens; s.prefs.editor.implementation_lens = s.editor_options.implementation_lens }
+        .Inlay => { s.editor_options.inlay = !s.editor_options.inlay; s.prefs.editor.inlay = s.editor_options.inlay }
+        .Semantic => { s.editor_options.semantic = !s.editor_options.semantic; s.prefs.editor.semantic = s.editor_options.semantic }
+        .DragDrop => { s.editor_options.drag_drop = !s.editor_options.drag_drop; s.prefs.editor.drag_drop = s.editor_options.drag_drop }
+        .Swatches => { s.editor_options.swatches = !s.editor_options.swatches; s.prefs.editor.swatches = s.editor_options.swatches }
+        .Brackets => { s.editor_options.brackets = !s.editor_options.brackets; s.prefs.editor.brackets = s.editor_options.brackets }
+        .Preview => { s.editor_options.preview = !s.editor_options.preview; s.prefs.editor.preview = s.editor_options.preview }
+        .InlineSuggest => {
+            s.editor_options.inline_suggest = !s.editor_options.inline_suggest
+            s.prefs.editor.inline_suggest = s.editor_options.inline_suggest
+            s.clear_inline()
+        }
+        .Suggest => { s.editor_options.suggest = !s.editor_options.suggest; s.prefs.editor.suggest = s.editor_options.suggest }
+        .Blink => { s.editor_options.blink = !s.editor_options.blink; s.prefs.editor.blink = s.editor_options.blink; s.cursor_hidden = false }
+        .Sticky => { s.editor_options.sticky = !s.editor_options.sticky; s.prefs.editor.sticky = s.editor_options.sticky }
+        .FinalNewline => { s.editor_options.final_newline = !s.editor_options.final_newline; s.prefs.editor.final_newline = s.editor_options.final_newline }
+        .TrimNewlines => { s.editor_options.trim_newlines = !s.editor_options.trim_newlines; s.prefs.editor.trim_newlines = s.editor_options.trim_newlines }
+    }
+    s.refresh_documents(key == .TabSize || key == .Spaces || key == .DetectIndent)
+    s.profile_dirty = true
+    s.reveal()
+}
+
+fn read_bool(settings: std.json.Value, key: str, default_value: bool) -> bool {
+    let v = settings.get(key) ?? return default_value
+    v.as_bool() ?? default_value
+}
+
+fn Options.read(mut o: Options, settings: std.json.Value) {
+    o.detect = read_bool(settings, "editor.detectIndentation", o.detect)
+    o.active_guides = read_bool(settings, "editor.guides.highlightActiveIndentation", o.active_guides)
+    o.guides = read_bool(settings, "editor.guides.indentation", o.guides)
+    o.semantic = read_bool(settings, "editor.semanticHighlighting.enabled", o.semantic)
+    o.occurrences = read_bool(settings, "editor.occurrencesHighlight", o.occurrences)
+    let occurrences = string_field(settings, "editor.occurrencesHighlight")
+    if occurrences == "off" { o.occurrences = false }
+    if occurrences == "singleFile" || occurrences == "multiFile" { o.occurrences = true }
+    o.inlay = read_bool(settings, "editor.inlayHints.enabled", o.inlay)
+    let inlay = string_field(settings, "editor.inlayHints.enabled")
+    if inlay == "on" || inlay == "off" { o.inlay = inlay == "on" }
+    if number_field(settings, "editor.inlayHints.maximumLength") is .Some(limit) { o.inlay_maximum = limit }
+    o.swatches = read_bool(settings, "editor.colorDecorators", o.swatches)
+    o.folding = read_bool(settings, "editor.folding", o.folding)
+    o.fold_highlight = read_bool(settings, "editor.foldingHighlight", o.fold_highlight)
+    let controls = string_field(settings, "editor.showFoldingControls")
+    if !controls.is_empty() { o.fold_controls = if controls == "always" { 1u64 } else if controls == "never" { 2u64 } else { 0u64 } }
+    let strategy = string_field(settings, "editor.foldingStrategy")
+    if !strategy.is_empty() { o.indent_only = strategy == "indentation" }
+    if number_field(settings, "editor.foldingMaximumRegions") is .Some(maximum) { o.fold_limit = std.num.clamp(maximum, 1u64, 50000u64) }
+    o.code_lens = read_bool(settings, "editor.codeLens", o.code_lens)
+    o.reference_lens = read_bool(settings, "js/ts.referencesCodeLens.enabled", o.reference_lens)
+    o.all_functions = read_bool(settings, "js/ts.referencesCodeLens.showOnAllFunctions", o.all_functions)
+    o.implementation_lens = read_bool(settings, "js/ts.implementationsCodeLens.enabled", o.implementation_lens)
+    o.merge_lens = read_bool(settings, "merge-conflict.codeLens.enabled", o.merge_lens)
+    o.merge_colors = read_bool(settings, "merge-conflict.decorators.enabled", o.merge_colors)
+    o.brackets = read_bool(settings, "editor.bracketPairColorization.enabled", o.brackets)
+    o.preview = read_bool(settings, "workbench.editor.enablePreview", o.preview)
+    o.inline_suggest = read_bool(settings, "editor.inlineSuggest.enabled", o.inline_suggest)
+    o.suggest = read_bool(settings, "editor.quickSuggestions", o.suggest)
+    o.sticky = read_bool(settings, "editor.stickyScroll.enabled", o.sticky)
+    o.sticky_scroll = read_bool(settings, "editor.stickyScroll.scrollWithEditor", o.sticky_scroll)
+    if number_field(settings, "editor.stickyScroll.maxLineCount") is .Some(count) {
+        o.sticky_count = std.num.clamp(count, 1u64, 20u64)
+    }
+    let sticky_model = string_field(settings, "editor.stickyScroll.defaultModel")
+    if sticky_model == "outlineModel" { o.sticky_model = 0 }
+    else if sticky_model == "foldingProviderModel" { o.sticky_model = 1 }
+    else if sticky_model == "indentationModel" { o.sticky_model = 2 }
+    o.format_save = read_bool(settings, "editor.formatOnSave", o.format_save)
+    o.final_newline = read_bool(settings, "files.insertFinalNewline", o.final_newline)
+    o.trim_newlines = read_bool(settings, "files.trimFinalNewlines", o.trim_newlines)
+    o.column_select = read_bool(settings, "editor.columnSelection", o.column_select)
+    o.drag_drop = read_bool(settings, "editor.dragAndDrop", o.drag_drop)
+    if settings.get_view("editor.defaultFormatter") is .Some(formatter) {
+        let id = string_field(settings, "editor.defaultFormatter")
+        if formatter.is_null() { o.formatter = 0 }
+        else if id == "vscode.json-language-features" { o.formatter = 1 }
+        else if id == "bloodedit.language-server" { o.formatter = 2 }
+    }
+    let modifier = string_field(settings, "editor.multiCursorModifier")
+    if modifier == "alt" || modifier == "ctrlCmd" { o.ctrl_cursors = modifier == "ctrlCmd" }
+    let blink = string_field(settings, "editor.cursorBlinking")
+    if !blink.is_empty() { o.blink = blink != "solid" }
+    let line = string_field(settings, "editor.renderLineHighlight")
+    if !line.is_empty() { o.highlight = line == "line" || line == "all" }
+    let cursor = string_field(settings, "editor.cursorStyle")
+    if !cursor.is_empty() { o.cursor = if cursor.starts_with("block") { 1u64 } else if cursor.starts_with("underline") { 2u64 } else { 0u64 } }
+    let nums = string_field(settings, "editor.lineNumbers")
+    if !nums.is_empty() { o.line_style = if nums == "relative" { 2u64 } else if nums == "interval" { 3u64 } else { 0u64 } }
+}
+
+fn line_label(n: u64, active: u64, style: u64) -> str {
+    if n == active { return "$n" }
+    if style == 2 { return if n < active { "${active - n}" } else { "${n - active}" } }
+    if style == 3 && n % 10 != 0 { return "" }
+    "$n"
+}

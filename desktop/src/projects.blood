@@ -1,0 +1,283 @@
+namespace bloodedit
+
+// Keep absolute paths separate from user-visible folder names. In particular
+// two projects may both contain src/main.ts, or share part of their trees.
+struct Project {
+    path: str
+    name: str = ""
+}
+
+fn Project.label(p: Project) -> str {
+    if !p.name.is_empty() { p.name.clone() } else { base(p.path) }
+}
+
+fn Explorer.grouped(t: Explorer) -> bool { !t.workspace.is_empty() || t.projects.len() > 1 }
+
+fn Explorer.display(t: Explorer) -> str {
+    if !t.workspace.is_empty() {
+        let name = base(t.workspace)
+        return name[0..name.len() - ".code-workspace".len()].clone()
+    }
+    if t.projects.len() > 1 { return "Untitled (Workspace)" }
+    base(t.root)
+}
+
+fn Explorer.identity(t: Explorer) -> str {
+    if !t.workspace.is_empty() { t.workspace.clone() } else { t.root.clone() }
+}
+
+fn Explorer.roots(t: Explorer) -> Vec<str> {
+    let list: Vec<str> = []
+    if t.projects.is_empty() {
+        if !t.root.is_empty() { list.push(t.root.clone()) }
+    } else {
+        for p in t.projects { list.push(p.path.clone()) }
+    }
+    move list
+}
+
+fn Explorer.is_root(t: Explorer, path: str) -> bool {
+    if same_path(t.root, path) { return !path.is_empty() }
+    for p in t.projects { if same_path(p.path, path) { return true } }
+    false
+}
+
+fn Explorer.root_for(t: Explorer, path: str) -> str {
+    if path.is_empty() { return "" }
+    if t.projects.is_empty() {
+        return if same_path(t.root, path) || in_folder(path, t.root) { t.root.clone() } else { "" }
+    }
+    let root = ""
+    for p in t.projects {
+        if p.path.len() > root.len() && (same_path(p.path, path) || in_folder(path, p.path)) { root = p.path.clone() }
+    }
+    move root
+}
+
+fn Explorer.in_workspace(t: Explorer, path: str) -> bool { !t.root_for(path).is_empty() }
+
+fn Explorer.guards_root(t: Explorer, path: str) -> bool {
+    // Deleting an ancestor of a nested project would delete that project too.
+    if t.is_root(path) { return true }
+    for p in t.projects { if in_folder(p.path, path) { return true } }
+    false
+}
+
+fn Explorer.relative(t: Explorer, path: str, prefix: bool = true) -> str {
+    let root = t.root_for(path)
+    if root.is_empty() { return path.clone() }
+    let rel = std.path.relative_in(std.path.host_flavor(), root, path)
+    if t.grouped() && prefix {
+        for project in t.projects {
+            if same_path(project.path, root) {
+                if same_path(path, root) { return project.label() }
+                return join(project.label(), rel)
+            }
+        }
+    }
+    if same_path(path, root) { "" } else { move rel }
+}
+
+fn Workbench.resource_root(s: Workbench) -> str {
+    if s.tree.grouped() && s.has_file() {
+        let root = s.tree.root_for(s.tabs[s.active].path)
+        if !root.is_empty() { return move root }
+    }
+    s.tree.root.clone()
+}
+
+fn Workbench.add_folder(mut s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    let root = absolute(path)
+    let st = std.sys.Fs.stat(root) ?? { s.notice("Cannot open $path"); return false }
+    if st.kind != .Dir || s.tree.is_root(root) { return false }
+    if s.tree.root.is_empty() { s.folder(root); return true }
+    if s.tree.projects.len() >= 128 { s.notice("This workspace already has 128 folders."); return false }
+    if s.tree.projects.is_empty() {
+        let first = s.tree.root.clone()
+        s.tree.projects.push(Project { path: first.clone() })
+        let _ = s.tree.expanded.insert(move first)
+    }
+    let _ = s.tree.expanded.insert(root.clone())
+    s.tree.projects.push(Project { path: move root })
+    s.projects_changed()
+    true
+}
+
+fn Workbench.remove_folder(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.tree.projects.len() || s.tree.projects.len() == 1 { return }
+    let item = s.tree.projects.remove(index) ?? return
+    let _ = s.tree.expanded.remove(item.path)
+    s.tree.root = s.tree.projects[0].path.clone()
+    s.tree.selected = ""
+    s.projects_changed()
+}
+
+fn Workbench.projects_changed(mut s: Workbench) needs { std.sys.Fs } {
+    s.tree.collapsed = false
+    s.tree.refresh()
+    s.side_visible = true
+    s.side = .Explorer
+    s.cut = CutItem {}
+    s.work = Workspace {}
+    s.tree.modified = true
+    s.reapply_settings()
+    s.update_project()
+    s.recovery.urgent = true
+    s.notice("Use Save Workspace As to keep the current folder list.")
+}
+
+fn Workbench.update_project(mut s: Workbench) needs { std.sys.Fs } {
+    let root = s.resource_root()
+    if same_path(s.repo.project, root) { return }
+    s.repo = Repository { project: root.clone() }
+    let _ = s.repo.inspect(root, false)
+    if s.side == .Source { s.repo.pending = .Status }
+}
+
+fn Workbench.folder_choices(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    for i in 0..s.tree.projects.len() {
+        let folder = s.tree.projects[i]
+        list.push(Choice { title: folder.label(), detail: folder.path.clone(), action: .RemoveProject(i) })
+    }
+    move list
+}
+
+fn Workbench.choose_workspace(mut s: Workbench, add: bool) needs { std.sys.Fs, ui.desktop.Host } {
+    let title = if add { "Add Folder to Workspace" } else { "Open Workspace from File" }
+    let result = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(title), directory: s.directory()
+        can_choose_files: !add, can_choose_directories: add, allows_multiple: add
+    }) ?? { s.notice("The system file picker is unavailable."); return }
+    let .Some(paths) = result else { return }
+    for path in paths {
+        if add { let _ = s.add_folder(path) }
+        else { let _ = s.open_workspace(path) }
+    }
+}
+
+fn Workbench.open_workspace(mut s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    let file = absolute(path)
+    if ext(file) != "code-workspace" { s.notice("Choose a .code-workspace file."); return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? { s.notice("Cannot read $path"); return false }
+    let text = bytes.to_str() ?? { s.notice("Workspace files must be UTF-8."); return false }
+    let roots = workspace_projects(file, text) ?? {
+        s.notice("Cannot open workspace. Check the JSON and its local folder paths.")
+        return false
+    }
+    let recent = s.recent_projects.clone()
+    s.folder(roots[0].path)
+    s.recent_projects = move recent
+    s.remember_project(file)
+    s.tree.workspace = move file
+    s.tree.source = text.clone()
+    for root in roots { let _ = s.tree.expanded.insert(root.path.clone()) }
+    s.tree.projects = move roots
+    s.tree.refresh()
+    s.reapply_settings()
+    s.update_project()
+    s.recovery.urgent = true
+    true
+}
+
+fn workspace_projects(file: str, text: str) -> Option<Vec<Project>> needs { std.sys.Fs } {
+    let config = jsonc(text) ?? return .None
+    let entries = config.get_view("folders") ?? return .None
+    if !entries.is_array() || entries.len() == 0 || entries.len() > 128 { return .None }
+    let result: Vec<Project> = []
+    for i in 0..entries.len() {
+        let obj = entries.at_view(i) ?? return .None
+        let name = string_field(obj, "name")
+        let path = string_field(obj, "path")
+        if path.is_empty() || path.contains("\x00") || name.contains("\n") || name.contains("\r") { return .None }
+        let root = absolute(if std.path.is_abs_in(std.path.host_flavor(), path) { path.clone() } else { join(parent(file), path) })
+        let st = std.sys.Fs.stat(root) ?? return .None
+        if st.kind != .Dir { return .None }
+        for item in result { if same_path(item.path, root) { return .None } }
+        result.push(Project { path: move root, name: move name })
+    }
+    .Some(move result)
+}
+
+// Replace only the top-level folders array. The rest of the user's JSONC,
+// including settings, launch configurations and comments, stays byte-for-byte.
+fn folders_span(text: str) -> Option<(u64, u64)> {
+    let list = object_properties(text) ?? return .None
+    let i = list.find_key("folders") ?? return .None
+    let field = list.fields[i]
+    if text.byte(field.lo) != 91 { return .None }
+    .Some((field.lo, field.hi))
+}
+
+fn Explorer.serialize(t: Explorer, path: str) -> Option<str> {
+    let original = if t.source.is_empty() { "{\n\t\"folders\": []\n}\n" } else { t.source.clone() }
+    let .Some((lo, hi)) = folders_span(original) else { return .None }
+    let text = original[0..lo].clone()
+    let break_line = if original.contains("\r\n") { "\r\n" } else { "\n" }
+    text.push("[")
+    let projects = t.projects.clone()
+    if projects.is_empty() { projects.push(Project { path: t.root.clone() }) }
+    for i in 0..projects.len() {
+        if i > 0 { text.push(",") }
+        text.push(break_line)
+        let relative = std.path.relative_in(std.path.host_flavor(), parent(path), projects[i].path)
+        let local = if relative.is_empty() { "." } else { relative.replace("\\", "/") }
+        text.push("\t\t{ ")
+        if !projects[i].name.is_empty() {
+            text.push("\"name\": ")
+            text.push(std.json.encode(projects[i].name))
+            text.push(", ")
+        }
+        text.push("\"path\": ")
+        text.push(std.json.encode(local))
+        text.push(" }")
+    }
+    text.push(break_line)
+    text.push("\t]")
+    text.push(original[hi..])
+    .Some(move text)
+}
+
+fn Workbench.workspace_save_as(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    if s.tree.root.is_empty() { s.notice("Add a folder before saving the workspace."); return }
+    let name = if s.tree.workspace.is_empty() { "${base(s.tree.root)}.code-workspace" } else { base(s.tree.workspace) }
+    let result = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+        title: .Some("Save Workspace As"), directory: s.directory(), default_name: .Some(name)
+    }) ?? { s.notice("The system save dialog is unavailable."); return }
+    let .Some(path) = result else { return }
+    let dest = if ext(path) == "code-workspace" { path.clone() } else { "$path.code-workspace" }
+    let _ = s.write_workspace(dest)
+}
+
+fn Workbench.write_workspace(mut s: Workbench, path: str) -> bool needs { std.sys.Fs } {
+    if s.tree.root.is_empty() || ext(path) != "code-workspace" { return false }
+    let file = absolute(path)
+    for tab in s.tabs {
+        if same_path(tab.path, file) && tab.model.dirty() { s.notice("Save the open workspace file first."); return false }
+    }
+    if (try std.sys.Fs.lstat(path)).is_ok() {
+        if !same_path(file, s.tree.workspace) || !same_path(path, file) {
+            s.notice("Choose a new workspace file to avoid replacing an existing one.")
+            return false
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES) ?? return false
+        if bytes != std.bytes.of_str(s.tree.source) {
+            s.notice("The workspace file changed on disk. Save the workspace under another name.")
+            return false
+        }
+    }
+    let text = s.tree.serialize(file) ?? { s.notice("Unable to update the workspace folder list."); return false }
+    let projects = workspace_projects(file, text) ?? { s.notice("Check the workspace folder paths before saving."); return false }
+    std.sys.Fs.write(file, std.bytes.of_str(text)) ?? { s.notice("Could not save $file"); return false }
+    if !s.tree.grouped() { let _ = s.tree.expanded.insert(s.tree.root.clone()) }
+    s.tree.source = move text
+    s.tree.projects = move projects
+    s.tree.workspace = move file
+    s.tree.modified = false
+    s.tree.refresh()
+    s.refresh_index()
+    s.profile_dirty = true
+    s.recovery.urgent = true
+    s.notice("Workspace saved.")
+    true
+}

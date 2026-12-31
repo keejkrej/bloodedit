@@ -1,0 +1,497 @@
+namespace bloodedit
+
+@derive(Copy, Eq, Show)
+enum Sidebar { Explorer, Search, Source, Run, Extensions, References }
+
+@derive(Copy, Eq, Show)
+enum Panel { Problems, Output, DebugConsole, Terminal }
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    Normal, WorkspaceTrust, ImageZoom, Switcher, OpenRecent, EditorKind, Change, QuickFix, Notifications, Commands, Profiles, NewProfile, QuickOpen, GoLine, Symbols, AllSymbols, Find, Replace,
+    Review, References, RenameSymbol, Settings, NewFile, NewFolder, Rename, Menu(u64), Unsaved, Conflict, Theme,
+    DebugConfig, ConfirmDebug, DebugInput, DebugFilter, DebugFind, WatchExpression, TerminalProfiles, TerminalSessions, TerminalFind, WorkspaceSearch, SearchDocument, SearchFilter, SearchResults, Tasks, ConfirmRun, Encoding, Language, AssociateLanguage, SettingsLanguage, Indent, Eol, Welcome, Keybindings, ConfirmReload,
+    ConfirmMerge, HistoryFiles, HistoryEntries, NameVersion, ConfirmVersion,
+    MergeGroup, Branches, NewBranch, ConfirmBranch, Snippets, ExtensionFilter, ConfirmExtension, ConfirmUndo, CommitInput, ConfirmCommit, ConfirmMove, ConfirmTrash, ProblemFilter, ProblemList, Marker, Breadcrumbs, RemoveFolder
+}
+
+@derive(Copy, Eq, Show)
+enum Action {
+    MergeEditor, MergeChoose(u64, editor.Answer), MergeAll(editor.Answer), MergeJump(u64), MergeNavigate(bool), MergePending,
+    MergeResize, MergeBase, MergeComplete, MergeSave(bool), MergeInput,
+    OpenCodeLens(u64, bool), ConflictAction(ConflictCommand), ConflictLens(ConflictCommand, u64, bool),
+    PeekDefinition, PeekReferences, PeekOpen, PeekDivider, PeekHeight, PeekRow(u64), PeekSource(u64),
+    SymbolTrail(u64, bool), GoOffset, ZeroOffset, CopyImage, ImageBody(bool), ImagePan(bool), ImageIn, ImageOut, ImageZoom, ImageScale(u64), AsImage, SvgPreview, SvgSource,
+    AsText, AsMarkdown, CloseSaved, CloseRight, CopyCrumbs, CopyWindow, RevealExplorer, SelectCompare, CompareSelected, ComparePair, FileReferences, ReferenceRow(u64), ClearReferences, RefreshReferences, CollapseReferences,
+    Inlay(u64), Swatch(u64), ColorControl(u64), PickColor, InspectScopes, CopyScope(u64),
+    GoType, GoImplementation, GoDeclaration, OpenSide, OpenTimeline, TerminalHere, SearchName, ReopenWith,
+    RecentEditor, ReverseRecent, OpenRecent, OpenLocation(u64), ForgetLocation(u64), ToggleWelcome, Walkthrough(u64), Markdown, MarkdownSide, MarkdownSource, MdBody(u64), MdLink(u64, u64), MdScroll(u64),
+    None, Edit, TextMove, Scroll, Horizontal, OtherScroll, OtherHorizontal, Resize, ResizePanel, Minimap, Gutter, Separator,
+    Profiles, CreateProfile, ExportProfile, ImportProfile, RevealProfile, ManageAccounts, LanguageConfig, AdapterConfig,
+    Notifications, ClearNotifications, DismissNotification(u64), CopyNotification(u64), FocusNotification(u64), Quiet, PlaceNotifications,
+    QuickFix, OrganizeImports, ResolveSuggestion, ResolveFix, RunRefactor, ChooseFix(u64),
+    DiffText(bool), DiffStage(u64), DiffRestore(u64), DiffPosition, StageHunk, Hunk(u64), HunkLine(u64), HunkScroll, RevertHunk, OpenIndexDiff, PeekPrevious, PeekNext, GoPreviousChange, GoNextChange, PreviousHighlight, NextHighlight,
+    CompareDisk, CompareSaved, CompareFiles, ToggleDiff, NextChange, PreviousChange, OpenChange(u64), DiffScroll, New, NewWindow, Open, Folder, OpenWorkspace, AddFolder, SaveWorkspace, RemoveFolder, RemoveProject(u64), Save, SaveAs, SaveAll, Close, Quit, Discard, Overwrite, Cancel,
+    ToggleSide, ToggleAuxiliary, MaxAuxiliary, ResizeAuxiliary, Auxiliary(AuxView), AuxOpen(u64), TogglePanel, ToggleMinimap, ToggleNumbers, ToggleTheme, ToggleOutline,
+    ToggleTimeline, ToggleRoot, ToggleWrap, Zen, Fullscreen, Split, Refresh, Collapse,
+    QuickOpen, OpenAside(u64), ForgetRecent(u64), Commands, GoLine, Symbols, AllSymbols, Find, Replace, Next, Previous, ReplaceOne, ReplaceAll,
+    MatchCase, WholeWord, Regexp, InSelection, PreserveCase, SearchFiles, ReplaceFiles, SearchReplace, PreviewReplace, ReplaceResult(u64), ReplaceGroup(u64), DismissResult(u64), DismissGroup(u64), ToggleReview(u64), ReviewRow(u64), ReviewFold(u64), ReviewCheck(u64), NewFile, NewFolder, Rename,
+    Undo, Redo, ChooseUndo, UndoAll, UndoOne, Cut, Copy, Paste, SelectAll, SelectLine, AddNext, AddPrevious, SkipNext, SkipPrevious, CursorUp, CursorDown,
+    CursorsTop, CursorsBottom, CursorsAtEnds, ColumnDrag, ToggleColumn, SwitchModifier, Duplicate, ExpandSelection, ShrinkSelection, AddComment, RemoveComment,
+    LineUp, LineDown, CopyUp, CopyDown, DeleteLine, Comment, BlockComment, Indent, Outdent,
+    Crumb(u64), OtherCrumb(u64), NextTab, PrevTab, TabLeft, TabRight, Unpin(u64), Reopen, Back, Forward, Format, Settings, Terminal, ShowProblems,
+    ProblemErrors, ProblemWarnings, CurrentProblems, ProblemTable, CollapseProblems, ProblemFilters,
+    ProblemGroup(u64), FocusProblemFilter, NextProblem, PreviousProblem, NextInEditor, PreviousInEditor, ProblemInfo,
+    ViewProblem(u64), FixProblem(u64), ProblemBody, RelatedProblem(u64, u64, u64), ToggleRelated(u64, u64),
+    FontUp, FontDown, ResetZoom, ToggleEol, ToggleIndent, Reload, Revert, RevealFile,
+    ToggleEncoding, ToggleLanguage, DetectLanguage, AssociateLanguage, SettingsLanguage, ExtensionLanguage, SettingsScope(bool), ChooseTheme, Keybindings, Welcome, Clear, Dismiss,
+    TimelinePin, TimelineRefresh, TimelineGit, TimelineSaved, LocalEntry(u64), HistoryAction(HistoryCommand), HistoryFile(u64), HistoryPick(u64), ConfirmHistory,
+    ToggleAutoSave, ToggleBackup, ToggleHistory, ToggleTrim, UserConfig, DefaultConfig, WorkspaceConfig, SettingsFilter, MaxSettings, DockPreferences, FocusPreferences, SettingFont, FontFamily, LineHeight, Setting(Setting), SettingValue(u64), DismissValues, SettingsGroup(u64), ToggleSpaces, SelectMatches, RenameSymbol, Trash, MoveTrash, MoveFiles, CopyPath, CopyRelative, FocusRoot, Keep, Pin, CloseOthers, CloseAll,
+    DebugStart, DebugLaunch, DebugSelect(u64), DebugPause, DebugStop, DebugRepl, StepOver, StepIn, StepOut,
+    MoveDebug, OpenLaunch, DebugRestart, DebugFind, DebugFilter, DebugFindNext, DebugFindPrevious,
+    WatchAdd, WatchEdit(u64), WatchRemove(u64), WatchClear, WatchRefresh, DebugScript(u64), DebugException(bool),
+    DebugSection(u64), ToggleBreak(u64), Breakpoint(u64), JumpBreak(u64), ClearBreaks, Frame(u64), Variable(u64),
+    ShowOutline, ShowTimeline, RunFile, RunTask, KillTerminal, FocusEditor, FocusExplorer,
+    HistoryFiles, HistoryEntries, NameVersion, ConfirmVersion,
+    MergeGroup, Branches, NewBranch, BranchFrom, DetachBranch, Checkout, GraphBranch, SourceChanges, SourceGraph, SourceRepos, SourceFold, GraphFold, SourceGroup(bool), GraphHome, GraphCommit(u64), GraphFile(u64), GraphResize, GraphCopy(u64),
+    CommitMessage, PrepareCommit, CommitStaged, StageGroup(bool),
+    KeyTask(BindingAction), KeyCondition(u64), KeyConflicts, KeybindingsFile, EditKey(u64), ResetKey(u64), RemoveKey(u64), FilterKeys, CaptureKeys, SortKeys, ClearKeys, ClearShortcutHistory, ClearSearchHistory, KeybindingsFor(u64),
+    LoadExtension, InstallVsix, ConfirmVsix, UninstallVsix(u64), ReloadExtensions, Extension(u64), Snippets, InsertSnippet(u64), ToggleSnippet(u64),
+    ExtensionGroup(u64), ExtensionGear(u64), ExtensionTab(u64), ExtensionToggle(u64), ExtensionId(u64),
+    ExtensionTheme(u64), ExtensionApply(u64), ExtensionSearch(u64), ExtensionReveal(u64), ExtensionSnippet(u64),
+    InlineTrigger, InlineAuto, InlineAccept, InlineNext, InlinePrev, InlineWord, InlineLine, InlineHide, InlineGhost,
+    DocumentationBody, CopyDocumentation, DocumentationZoom(bool), ManageTrust, ChooseTrust(bool), Inspect, ApplyReview, ReviewDetails, LanguageStart, LanguageStop, LanguageStatus, LanguageAutomatic(bool), Signature, Suggest, Suggestion(u64), AssistDetails(bool), ShowHover, References, GoDefinition, GoBracket, AddLineAfter, AddLineBefore, ToggleWhitespace, Trim, SortLines, SaveWithoutFormatting,
+    RunProgram(u64), StartProgram, TerminalBody, NewTerminal, Session(u64), RemoveSession(u64), SplitTerminal, JoinTerminal, TerminalProfiles,
+    SwitchTerminal, NextTerminal, PrevTerminal, ChooseProfile(u64), FindTerminal, NextTerminalMatch, PrevTerminalMatch, MaxPanel, ClearConsole, Problem(u64), CollapseSearch, SearchNext, SearchPrevious, SearchAsTree, SearchFolder(u64), SearchDetails, OpenEditorsOnly, ChangedFilesOnly, UseExcludes, SearchCancel, SearchEditor, DocumentSearch(u64), DocumentOption(u64), DocumentContext, DocumentRefresh, SearchGroup(u64), Commit(u64), Diff(u64), Stage(u64), ChangeFile(u64), RefreshSource, LanguageItem(u64), SidebarSearch, SearchRefresh, ResizeGroup, OtherEdit, OtherGutter, OtherMap, Sticky(u64), OtherSticky(u64), Fold(u64), FoldCommand(FoldTask), FoldHere, ExpandHere, ExpandAll, SwitchGroup, HideSplit, FirstGroup, SecondGroup, MoveGroup, OtherTab(u64), OtherClose(u64), OtherUnpin(u64), ToggleAutoClose, About, OpenDocs,
+    Activity(Sidebar), Panel(Panel), Menu(u64), Tab(u64), CloseTab(u64), Node(u64),
+    Result(u64), CollapseOutline, SortOutline(u64), FollowOutline, OutlineNumbers, ResizeSection(bool), CollapseSymbol(u64), Section(u64), Recent(u64), Command(u64), Option(u64), Input(u64)
+}
+
+@derive(Eq)
+enum Msg {
+    ReleaseCtrl, Init, PollFiles, RefreshResults, RefreshLines, HoverTimeout, InlineTimeout, HistoryTimeout, Blink, Resize(ui.WindowInfo), RequestClose, Tick, Index, AutoSave, TerminalPoll, LanguagePoll, DebugPoll, ToggleWindow,
+    Do(Action), Key { key: ui.KeyIn, mods: ui.Mods }, Text(str), Compose(str),
+    Down { action: Action, x: f32, y: f32, clicks: u32, mods: ui.Mods, button: ui.Button },
+    Move { x: f32, y: f32, action: Action }, Up, PointerUp { x: f32, y: f32, action: Action, copy: bool }, CancelDrag, CopyDrag(bool), DragScroll,
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods }
+}
+
+struct Workbench {
+    use_order: u64 = 0
+    next_document: u64 = 0
+    markdown_wrap: bool = true
+    events: Vec<Msg> = []
+    home: str = ""
+    profiles: LocalProfiles = LocalProfiles {}
+    recovery: Recovery = Recovery {}
+    assets: str = ""
+    addons: Addons = Addons {}
+    vsix: Option<VsixPlan> = .None
+    grammars: GrammarCache = GrammarCache {}
+    projections: [RowProjection; 2] = [RowProjection {}, RowProjection {}]
+    inspector: u64 = 0
+    theme_name: str = "Dark 2026"
+    custom_theme: Option<Theme> = .None
+    preview_name: str = ""
+    preview_colors: Option<Theme> = .None
+    inputs: FieldPair = FieldPair {}
+    keymap: Keymap = Keymap {}
+    history: QueryHistory = QueryHistory {}
+    prefs: Preferences = Preferences {}
+    resources: ResourceSettings = ResourceSettings {}
+    user_settings: UserSettings = UserSettings {}
+    max_settings: bool = false
+    docked: bool = false
+    editor_options: Options = Options {}
+    options_row: Option<u64> = .None
+    options_cursor: u64 = 0
+    profile_dirty: bool = false
+    settings_section: u64 = 0
+    settings_tree: SettingTree = SettingTree {}
+    settings_workspace: bool = false
+    spaces: bool = true
+    tab_size: u64 = 4
+    eol: editor.Eol = default_eol()
+    save_ticks: u64 = 0
+    next_format: u64 = FIRST_SAVE_REQUEST
+    poll: bool = false
+    lines_due: u64 = 0
+    search_due: u64 = 0
+    searches: Vec<SearchBatch> = []
+    io: SearchQueue = SearchQueue {}
+    capture_view: str = ""
+    refs: ReferenceList = ReferenceList {}
+    word_refs: WordReferences = WordReferences {}
+    poll_tab: u64 = 0
+    poll_dir: u64 = 0
+    quit: bool = false
+    tree: Explorer = Explorer {}
+    cut: CutItem = CutItem {}
+    recycle: bool = false
+    recycle_files: CutItem = CutItem {}
+    drop_files: CutItem = CutItem {}
+    tree_drag: TreeDrag = TreeDrag {}
+    tabs: Vec<Tab> = []
+    active: u64 = 0
+    tab_start: Option<u64> = .None
+    serial: u64 = 0
+    closed: Vec<str> = []
+    recent: Vec<str> = []
+    welcome: bool = true
+    walkthrough: u64 = 0
+    recent_projects: Vec<str> = []
+    side: Sidebar = .Explorer
+    side_visible: bool = true
+    side_w: f32 = 300.0
+    aux: Auxiliary = Auxiliary {}
+    jobs: Vec<Program> = []
+    console: Terminals = Terminals {}
+    ls: LanguageClient = LanguageClient {}
+    services: LanguageServices = LanguageServices {}
+    trust: WorkspaceTrust = WorkspaceTrust {}
+    breaks: Vec<Breakpoint> = []
+    debug: DebugSession = DebugSession {}
+    debug_plans: Vec<DebugPlan> = []
+    panel: Panel = .Terminal
+    panel_visible: bool = false
+    panel_h: f32 = 258.0
+    saved_panel_h: f32 = 0.0
+    outline: bool = false
+    timeline: bool = false
+    versions: FileTimeline = FileTimeline {}
+    minimap: bool = true
+    numbers: bool = true
+    wrap: bool = false
+    zen: bool = false
+    light: bool = false
+    font: f32 = 14.0
+    font_family: str = DEFAULT_EDITOR_FONT
+    line_height: u64 = 0
+    editor_font: EditorFont = EditorFont {}
+    other_font: EditorFont = EditorFont {}
+    type_action: Action = .SettingFont
+    width: f32 = 1280.0
+    height: f32 = 800.0
+    preview_jump: JumpPreview = JumpPreview {}
+    mode: Mode = .Normal
+    hover: Action = .None
+    assist: Assist = Assist {}
+    ghost: InlineCompletion = InlineCompletion {}
+    color: ColorPicker = ColorPicker {}
+    fixes: FixMenu = FixMenu {}
+    image_main: PhotoFrame = PhotoFrame {}
+    image_other: PhotoFrame = PhotoFrame {}
+    mouse_x: f32 = 0.0
+    mouse_y: f32 = 0.0
+    tooltip: str = ""
+    documentation: DocumentationHover = DocumentationHover {}
+    checkout: BranchPicker = BranchPicker {}
+    wall_seconds: i64 = 0
+    now_ns: u64 = 0
+    hover_due: u64 = 0
+    blink_after: u64 = 0
+    cursor_hidden: bool = false
+    drag: Action = .None
+    text_drag: SelectionDrag = SelectionDrag {}
+    mark: str = ""
+    notifications: Notifications = Notifications {}
+    message: str = ""
+    message_time: u64 = 0
+    prompt: editor.Model = editor.Model.new("")
+    replacement: editor.Model = editor.Model.new("")
+    input: u64 = 0
+    selected: u64 = 0
+    first: u64 = 0
+    choices: Vec<Choice> = []
+    breadcrumbs: Vec<Choice> = []
+    crumb_symbols: bool = false
+    hits: Vec<editor.Selection> = []
+    options: editor.FindOptions = editor.FindOptions {}
+    closing: bool = false
+    closing_all: bool = false
+    keep_other: bool = false
+    only_right: bool = false
+    compare_selection: str = ""
+    keep_index: u64 = 0
+    after_save_close: bool = false
+    conflict_dest: str = ""
+    pending: str = ""
+    pending_mark: Option<FileMark> = .None
+    return_tree: bool = false
+    anchor_x: f32 = 0.0
+    anchor_y: f32 = 0.0
+    focus_tree: bool = false
+    auto_close: bool = true
+    whitespace: bool = false
+    chord: bool = false
+    fullscreen: bool = false
+    new_window: bool = false
+    window_path: str = ""
+    menu_hot: bool = false
+    location: Vec<Spot> = []
+    future: Vec<Spot> = []
+    symbols: Vec<Choice> = []
+    hunk: HunkPreview = HunkPreview {}
+    peek: LocationPeek = LocationPeek {}
+    peek_ratio: f32 = 0.300
+    peek_lines: u64 = 16
+    review: Vec<Revision> = []
+    review_atomic: bool = false
+    review_compact: bool = false
+    refactor: RefactorPanel = RefactorPanel {}
+    review_title: str = ""
+    transactions: EditGroups = EditGroups {}
+    review_top: u64 = 0
+    review_cursor: u64 = 0
+    output: Vec<str> = []
+    work: Workspace = Workspace {}
+    repo: Repository = Repository {}
+    problem_top: u64 = 0
+    output_offset: u64 = 0
+    problems: Problems = Problems {}
+    marker: ProblemWidget = ProblemWidget {}
+    issue_hover: IssueHover = IssueHover {}
+    symbol_top: u64 = 0
+    hidden_symbols: Set<u64> = Set.new()
+    history_top: u64 = 0
+    language_top: u64 = 0
+    extension_selected: bool = false
+    extension_icons: ExtensionIcons = ExtensionIcons {}
+    media_frames: Vec<MdFrame> = []
+    filter: str = ""
+    last_find: str = ""
+    find_bad: bool = false
+    find_marks: Vec<SearchMark> = []
+    find_zone: bool = false
+    find_scope: Option<editor.Selection> = .None
+    find_initial: Option<editor.Selection> = .None
+    status: str = ""
+    drag_start: u64 = 0
+    grip: f32 = 0.0
+    wheel: f32 = 0.0
+    clipboard_line: str = ""
+    test_clipboard: str = ""
+    host: u64 = 0
+    render: bool = false
+    split: Option<u64> = .None
+    other_start: Option<u64> = .None
+    right: bool = false
+    other: ViewState = ViewState {}
+    ratio: f32 = 0.5
+}
+
+struct Spot { path: str, pos: editor.Position }
+
+struct Choice {
+    title: str
+    synthetic: bool = false
+    detail: str = ""
+    shortcut: str = ""
+    group: str = ""
+    container: str = ""
+    level: u64 = 0
+    action: Action = .None
+    path: str = ""
+    pos: editor.Position = editor.Position {}
+    length: u64 = 0
+    before: u64 = 0
+    highlight: u64 = 0
+    title_width: f32 = 0.0
+    file_width: f32 = 0.0
+    match_left: f32 = 0.0
+    match_width: f32 = 0.0
+    ordinal: u64 = 0
+    group_size: u64 = 0
+}
+
+fn Workbench.title(s: Workbench) -> str {
+    let title = ""
+    if s.has_file() {
+        let t = s.tabs[s.active]
+        if t.model.dirty() { title.push("● ") }
+        title.push(t.name)
+        title.push(" - ")
+    }
+    if !s.tree.root.is_empty() { title.push(s.tree.display()); title.push(" - ") }
+    title.push("Bloodedit")
+    if s.profiles.name != "Default" { title.push(" - ${s.profiles.name}") }
+    move title
+}
+
+fn Workbench.has_file(s: Workbench) -> bool { s.active < s.tabs.len() }
+
+fn Workbench.activate(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if s.active != index { s.inspector = 0 }
+    s.dismiss_color()
+    s.clear_inline()
+    s.stop_preview()
+    if index >= s.tabs.len() { return }
+    s.park_preferences()
+    s.assist = Assist {}
+    if s.has_file() && s.active != index { s.tabs[s.active].model.end_snippet() }
+    if s.tabs[index].merge.is_some() && s.split.is_some() { s.join_groups() }
+    s.active = index
+    s.mark_used()
+    if s.split.is_some() {
+        s.tabs[index].focus_view(s.right)
+        s.refresh_other()
+    }
+    if s.tree.grouped() { s.update_project() }
+    s.tab_start = .None
+    s.detect_mode(index)
+    s.tabs[index].diagnose()
+    if s.tabs[index].has_conflicts() && !s.tree.root.is_empty() && !s.repo.ready {
+        let _ = s.repo.local_status(s.tree.root_for(s.tabs[index].path))
+    }
+    s.track_changes(index)
+    s.refresh_marks(index)
+    s.console.focus = false
+    s.focus_tree = false
+    s.sync_symbols()
+    s.symbol_top = 0
+    s.hidden_symbols = Set.new()
+    s.aux.top = 0
+    if s.timeline || s.aux.showing(.Timeline) { s.repo.pending = .History }
+    s.welcome = s.tabs[index].lang == "welcome"
+    s.mode = .Normal
+    s.find_scope = .None
+    s.find_initial = .None
+    s.hits.clear()
+    s.mark = ""
+    if s.tabs[index].merge is .Some(session) { s.tree.reveal(session.path) }
+    else { s.tree.reveal(s.tabs[index].path) }
+    if s.tabs[index].existed {
+        let path = s.tabs[index].path.clone()
+        s.remember_recent(path)
+    }
+}
+
+fn Workbench.new_file(mut s: Workbench) needs { std.sys.Fs } {
+    s.serial += 1
+    let name = "Untitled-${s.serial}"
+    let tab = Tab.fresh(name, "")
+    s.prepare_file(mut tab)
+    s.tabs.push(move tab)
+    let i = s.tabs.len() - 1
+    s.activate(i)
+}
+
+fn Workbench.folder(mut s: Workbench, path: str) needs { std.sys.Fs } {
+    let root = absolute(path)
+    if !((try std.sys.Fs.stat(root)).ok() is .Some(st) && st.kind == .Dir) {
+        s.notice("Cannot open folder $path")
+        return
+    }
+    let prefs = s.prefs.clone()
+    s.load_preferences(prefs)
+    let theme_name = s.theme_name.clone()
+    let _ = s.use_theme(theme_name)
+    s.work = Workspace {}
+    s.refs = ReferenceList {}
+    s.repo = Repository {}
+    s.tree = Explorer { root: move root }
+    if !s.render { let recent = s.tree.root.clone(); s.remember_project(recent) }
+    s.cut = CutItem {}
+    s.repo.project = s.tree.root.clone()
+    let _ = s.repo.inspect(s.tree.root, false)
+    s.read_workspace()
+    s.tree.refresh()
+    s.side_visible = true
+    s.side = .Explorer
+    if !s.tree.error.is_empty() { let reason = s.tree.error.clone(); s.notice(reason) }
+}
+
+fn Workbench.open_file(mut s: Workbench, path: str, preview: bool = false, missing: bool = false) -> bool needs { std.sys.Fs } {
+    let file = absolute(path)
+    for i in 0..s.tabs.len() {
+        if same_path(s.tabs[i].path, file) {
+            if !preview { s.tabs[i].preview = false }
+            s.tabs[i].markdown = .None
+            s.activate(i)
+            return true
+        }
+    }
+    let tab = Tab.load_editor(file) catch {
+        OpenError.Large => { s.notice("This file exceeds the 16 MiB editing limit."); return false }
+        OpenError.Binary => { s.notice("Cannot open binary or unsupported text encoding."); return false }
+        OpenError.Unreadable => { s.notice("Cannot read $path"); return false }
+        OpenError.Missing => {
+            if !missing { s.notice("Cannot open $path"); return false }
+            Tab.fresh(base(file), file)
+        }
+    }
+    s.prepare_file(mut tab)
+    tab.preview = preview && s.editor_options.preview
+    if tab.preview {
+        for i in 0..s.tabs.len() {
+            if s.in_group(i, s.right) && !s.tabs[i].views.shared && s.split != .Some(i) && s.tabs[i].preview && !s.tabs[i].model.dirty() && !s.tabs[i].pinned {
+                s.tabs[i] = move tab
+                s.activate(i)
+                return true
+            }
+        }
+    }
+    s.tabs.push(move tab)
+    let i = s.tabs.len() - 1
+    s.activate(i)
+    true
+}
+
+fn Workbench.close_tab(mut s: Workbench, index: u64, discard: bool) needs { std.sys.Fs } {
+    if index >= s.tabs.len() { return }
+    if !discard && s.tabs[index].model.dirty() {
+        s.activate(index)
+        s.mode = .Unsaved
+        return
+    }
+    s.park_preferences()
+    let old = s.tabs.remove(index) ?? return
+    if old.merge is .Some(m) && s.doc_index(m.document, "") is .Some(source) {
+        s.tabs[source].merge_open = false
+        s.tabs[source].diagnose()
+    }
+    s.recovery.urgent = true
+    if old.existed { s.closed.push(old.path.clone()) }
+    s.mode = .Normal
+    s.after_remove(index)
+}
+
+fn Workbench.save_to(mut s: Workbench, index: u64, path: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if index >= s.tabs.len() { return false }
+    let dest = absolute(path)
+    for i in 0..s.tabs.len() {
+        if i != index && same_path(s.tabs[i].path, dest) {
+            s.notice("This file is open in another tab.")
+            return false
+        }
+    }
+    if s.workspace_settings(dest) || s.launch_settings(dest) {
+        let dir = parent(dest)
+        if !(try std.sys.Fs.lstat(dir)).is_ok() { std.sys.Fs.create_dir(dir) ?? { s.notice("Cannot create .vscode."); return false } }
+        if !workspace_dir(dir, parent(dir)) { s.notice("Cannot save through a linked settings directory."); return false }
+    }
+    let moved = !same_path(s.tabs[index].path, dest)
+    s.tabs[index].saving = .None
+    s.tabs[index].save(dest, overwrite) catch {
+        SaveError.Conflict => { s.activate(index); s.conflict_dest = dest.clone(); s.mode = .Conflict; return false }
+        SaveError.Failure => { s.notice("Could not save $dest"); return false }
+    }
+    s.recovery.urgent = true
+    if s.prefs.local_history { let _ = s.keep_version(index, "File Saved", true) }
+    if s.workspace_settings(dest) { s.reload_settings(dest) }
+    if s.user_file(dest) { let _ = s.read_user_settings(false) }
+    if !s.tree.workspace.is_empty() && same_path(s.tree.workspace, dest) {
+        if !s.tree.modified { let _ = s.open_workspace(dest) }
+        else { s.notice("The editor saved the workspace file. Use Save Workspace As to keep your session’s folder changes.") }
+    }
+    if !s.home.is_empty() && same_path(dest, join(s.home, "keybindings.json")) { s.load_keys() }
+    s.tree.refresh()
+    s.tree.reveal(dest)
+    s.detect_mode(index)
+    if moved { s.configure_document(index, true) }
+    s.tabs[index].diagnose()
+    for j in 0..s.ls.documents.len() { if s.ls.documents[j].path == dest { s.ls.documents[j].saved = true } }
+    if s.repo.ready { s.repo.pending = .Status }
+    s.remember_recent(dest)
+    true
+}

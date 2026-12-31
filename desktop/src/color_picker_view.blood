@@ -1,0 +1,106 @@
+namespace bloodedit
+
+// One image contains all three controls. Alpha changes only move the thumb.
+// The two spaces between the bars remain transparent for any workbench theme.
+fn color_spectrum(c: Pigment) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(300 * 150 * 4)
+    let tint = c.rgb()
+    for y in 0..150u64 {
+        let v = (y.to_f32() + 0.5) / 150.0
+        let band = Pigment { hue: v, saturation: 1.0, value: 1.0 }.rgb()
+        for x in 0..300u64 {
+            let rgb = 0u32
+            let alpha = 255u8
+            if x < 234 {
+                let t = (x.to_f32() + 0.5) / 234.0
+                rgb = Pigment { hue: c.hue, saturation: t, value: 1.0 - v }.rgb()
+            } else if x >= 242 && x < 267 {
+                let bg = if ((x - 242) / 5 + y / 5) % 2 == 0 { 0x303134u32 } else { 0x2a2b2du32 }
+                rgb = mix_rgb(tint, bg, color_channel(1.0 - v))
+            } else if x >= 275 { rgb = band }
+            else { alpha = 0 }
+            pixels.push((rgb >> 16u32).to_u8())
+            pixels.push(((rgb >> 8u32) & 255).to_u8())
+            pixels.push((rgb & 255).to_u8())
+            pixels.push(alpha)
+        }
+    }
+    move pixels
+}
+
+fn Workbench.refresh_color_image(mut s: Workbench, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let old = s.color.image
+    if !s.has_picker() {
+        s.dismiss_color()
+        if old.is_none() { return false }
+        let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) }
+        s.color.image = ui.ImageId.none()
+        return true
+    }
+    let v = s.color.value
+    if !old.is_none() && v.hue == s.color.hue && v.rgb() == s.color.tint { return false }
+    let pixels = color_spectrum(v)
+    let id = ui.ImageId.none()
+    let _ = r.with_window(ui.app.MAIN) { mut w => id = w.replace_image(old, pixels, 300, 150) }
+    s.color.image = id
+    s.color.hue = v.hue
+    s.color.tint = v.rgb()
+    true
+}
+
+fn picker_header(mut p: Surface, at: ui.Rect, code: u32, left: bool, label: str) {
+    let rgb = mix_rgb(code >> 8u32, p.t.popup, code & 255)
+    p.box(at, rgb, 7.0)
+    p.box(rect(at.x, at.y + 8.0, at.w, at.h - 8.0), rgb)
+    p.box(rect(if left { at.x + at.w - 8.0 } else { at.x }, at.y, 8.0, at.h), rgb)
+    if left {
+        let brightness = (rgb >> 16u32) * 299 + ((rgb >> 8u32) & 255) * 587 + (rgb & 255) * 114
+        let fg = if brightness > 145000 { 0x111111u32 } else { 0xffffffu32 }
+        let w = std.f32.min(at.w - 25.0, label.len().to_f32() * 6.7 + 4.0)
+        let x = at.x + (at.w - w - 22.0) * 0.5
+        p.icon(rect(x, at.y, 16.0, 24.0), "color-mode", fg)
+        p.text(rect(x + 21.0, at.y, w + 10.0, 24.0), label, fg)
+    }
+}
+
+fn draw_color_picker(s: Workbench, mut p: Surface) {
+    if !s.has_picker() { return }
+    let c = s.color
+    let at = c.at
+    let v = c.value
+    p.next()
+    shadow(mut p, at)
+    p.target(at, .ColorControl(0))
+    picker_header(mut p, c.control_box(4), v.rgba(), true, v.label(c.notation))
+    picker_header(mut p, c.control_box(5), c.initial, false, "")
+    if c.standalone {
+        let button = c.control_box(6)
+        p.box(button, p.t.accent, 4.0)
+        p.text(button, if c.first == c.last { "Insert" } else { "Replace" }, 0xffffff, 13.0, ui.FACE_REGULAR, .Center)
+    }
+    let plane = c.control_box(1)
+    if !c.image.is_none() {
+        let layer = p.layers.len() - 1
+        let area = rect(plane.x, plane.y, at.w - 18.0, 150.0)
+        p.layers[layer].images.push(PictureMark { id: c.image, at: area, name: "Color spectrum" })
+    }
+    p.next()
+    for n in 1..7u64 {
+        if n == 6 && !c.standalone { break }
+        let r = c.control_box(n)
+        p.target(r, .ColorControl(n))
+        if n == 1 {
+            let x = r.x + r.w * v.saturation
+            let y = r.y + r.h * (1.0 - v.value)
+            p.box(rect(x - 6.5, y - 6.5, 13.0, 13.0), 0x000000, 6.5, 0, 0.24)
+            p.box(rect(x - 5.5, y - 5.5, 11.0, 11.0), v.rgb(), 5.5, 0xffffff)
+        } else if n == 2 || n == 3 {
+            let fraction = if n == 2 { 1.0 - v.alpha } else { v.hue }
+            let y = r.y + std.f32.clamp(fraction * r.h, 2.0, r.h - 2.0)
+            p.box(rect(r.x - 2.0, y - 2.0, r.w + 4.0, 4.0), 0x000000, 0.0, 0xffffff, 0.28)
+        }
+        if c.keyboard && c.control == n {
+            p.box(rect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), p.t.focus, 2.0, p.t.focus, 0.0)
+        }
+    }
+}

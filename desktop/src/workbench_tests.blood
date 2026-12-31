@@ -1,0 +1,674 @@
+namespace bloodedit
+
+fn test_draw(s: Workbench, mut v: ui.View<Msg>) { draw(ui.app.MAIN, s, mut v) }
+
+fn test_on(mut s: Workbench, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+fn input_event(mut s: Workbench, mut window: ui.Scene<Msg>, move event: ui.Input)
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let sh = ui.FakeShell {}
+    window.input_with(mut s, event, test_draw, test_on)
+    let events = std.mem.replace(mut s.events, [])
+    for msg in events { handle(mut s, msg.clone()) }
+    let _ = window.step_with(s, mut sh, ui.OutlineText {}, test_draw)
+}
+
+test "UI routes clicks, Unicode text, named keys and command palette without editing the background" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        let w = ui.Scene.open<Msg>(512, s.width, s.height)
+        defer w.close()
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_draw)
+        let l = s.dimensions()
+        let x = l.content.x + 2.0
+        let y = l.content.y + 4.0
+        input_event(mut s, mut w, .Down { x, y })
+        assert s.drag == .Edit
+        input_event(mut s, mut w, .Up { x, y })
+        assert s.drag == .None
+        assert w.focused() == ui.key("workbench")
+        input_event(mut s, mut w, .Commit { text: "hello" })
+        input_event(mut s, mut w, .Key { key: .Space })
+        input_event(mut s, mut w, .Commit { text: "中文" })
+        assert s.tabs[0].model.buffer.text() == "hello 中文"
+        input_event(mut s, mut w, .Key { key: .F { n: 1 } })
+        assert s.mode == .Commands
+        input_event(mut s, mut w, .Commit { text: "toggle minimap" })
+        assert !s.choices.is_empty() && s.choices[0].action == .ToggleMinimap
+        input_event(mut s, mut w, .Key { key: .Enter })
+        assert !s.minimap && s.mode == .Normal
+        assert s.tabs[0].model.buffer.text() == "hello 中文"
+        input_event(mut s, mut w, .Key { key: .Char { ch: 110 }, mods: ui.Mods { cmd: true } })
+        assert s.tabs.len() == 2 && s.active == 1
+        input_event(mut s, mut w, .Down { x: l.area.x + 30.0, y: TITLE + 12.0 })
+        assert s.active == 0
+    }
+}
+
+test "modern workbench geometry and modal hit testing" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        let l = s.dimensions()
+        assert l.area.x == 352.0 && l.area.y == 35.0
+        assert l.content.x == 421.0 && l.content.y == 90.0
+        assert l.line_h == 19.0 && l.area.h == 733.0
+        let p = render(s, l)
+        assert p.hit(39.0, 15.0) == .Menu(0)
+        assert p.hit(430.0, 95.0) == .Edit
+        assert p.hit(382.0, 95.0) == .Gutter
+        assert p.hit(27.0, 95.0) == .Activity(.Search)
+        s.command(.Commands)
+        let overlay = render(s, l)
+        assert overlay.hit(400.0, 25.0) == .Input(0)
+        assert overlay.hit(400.0, 55.0) == .Command(0)
+        assert overlay.hit(75.0, 400.0) == .Dismiss
+        s.cancel()
+        s.on_text("unsaved")
+        s.command(.Quit)
+        assert s.mode == .Unsaved && !s.quit
+        let modal = render(s, l)
+        assert modal.hit(75.0, 400.0) == .Separator
+        s.command(.Cancel)
+        assert s.mode == .Normal && s.tabs[0].model.dirty()
+    }
+}
+
+test "find, replace, word toggles and cursor history" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.command(.New)
+        s.on_text("one ONE\nsomeone\none")
+        s.command(.Replace)
+        s.on_text("one")
+        assert s.hits.len() == 4
+        s.command(.WholeWord)
+        assert s.hits.len() == 3
+        s.command(.MatchCase)
+        assert s.hits.len() == 2
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("two")
+        s.command(.ReplaceAll)
+        assert s.tabs[0].model.buffer.text() == "two ONE\nsomeone\ntwo"
+        s.command(.Cancel)
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == "one ONE\nsomeone\none"
+        s.command(.GoLine)
+        s.on_text("3:2")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.position() == editor.Position { line: 3, column: 2 }
+        s.command(.SelectLine)
+        s.command(.Copy)
+        s.command(.New)
+        s.command(.Paste)
+        assert s.tabs[1].model.buffer.text() == "one"
+    }
+}
+
+test "dirty close, Save As cancellation and conflict detection never overwrite silently" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-save")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "first.txt")
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.New)
+        s.on_text("draft")
+        s.command(.Quit)
+        s.command(.Save)
+        assert s.has_file() && !s.quit && s.tabs[0].model.dirty()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        s.command(.SaveAs)
+        assert s.tabs[0].existed && !s.tabs[0].model.dirty()
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("draft")
+        s.on_text(" two")
+        std.sys.Fs.write(file, std.bytes.of_str("external"))?
+        s.command(.Save)
+        assert s.mode == .Conflict && s.tabs[0].model.dirty()
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("external")
+        s.command(.Cancel)
+        s.command(.Revert)
+        assert s.mode == .ConfirmReload
+        s.command(.Reload)
+        assert s.tabs[0].model.buffer.text() == "external"
+        s.on_text("!")
+        std.sys.Fs.write(file, std.bytes.of_str("changed"))?
+        s.command(.Quit)
+        s.command(.Save)
+        assert s.mode == .Conflict && !s.quit
+        s.command(.Overwrite)
+        assert s.quit && std.sys.Fs.read(file)? == std.bytes.of_str("external!")
+    }
+}
+
+test "Explorer creation, renaming, preview protection, ignore rules and unsaved workspace search" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-workspace")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let source = join(root, "src")
+        let file = join(source, "app.ts")
+        let other = join(root, "README.md")
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.NewFolder)
+        s.on_text("src")
+        s.on_key(.Enter, ui.Mods {})
+        assert std.sys.Fs.exists(source)?
+        s.command(.NewFile)
+        s.on_text("app.ts")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.has_file() && same_path(s.tabs[0].path, file)
+        s.on_text("export function main() { return 123 }")
+        s.command(.Save)
+        s.command(.Rename)
+        s.on_text("index")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].name == "index.ts"
+        s.sync_symbols()
+        assert s.symbols.len() == 1 && s.symbols[0].title == "main"
+        assert !std.sys.Fs.exists(file)?
+        s.on_text(" // unsaved")
+        std.sys.Fs.write(other, std.bytes.of_str("# About"))?
+        std.sys.Fs.write(join(root, ".gitignore"), std.bytes.of_str("hidden.txt\n"))?
+        std.sys.Fs.write(join(root, "hidden.txt"), std.bytes.of_str("unsaved"))?
+        assert s.open_file(other, true)
+        assert s.tabs.len() == 2 && s.tabs[0].model.dirty()
+        s.command(.SearchFiles)
+        s.on_text("unsaved")
+        for _ in 0..20u64 { if s.index_busy() { s.advance_index() } }
+        assert !s.index_busy() && s.work.results.len() == 1
+        assert s.work.results[0].path.ends_with("index.ts")
+        s.command(.Result(0))
+        assert s.active == 0 && s.tabs[0].model.selected() == "unsaved"
+        s.command(.QuickOpen)
+        s.on_text("readme")
+        assert s.choices.len() == 1
+        s.on_key(.Enter, ui.Mods {})
+        assert s.active == 1
+        s.command(.Back)
+        assert s.active == 0
+    }
+}
+
+test "split editors share edits but scroll independently and respect focus" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.command(.New)
+        let text = ""
+        for i in 0..100u64 { text.push("row $i\n") }
+        s.on_text(text)
+        s.command(.Split)
+        assert s.right && s.split == .Some(0)
+        let l = s.dimensions()
+        assert l.other.w > 0.0 && l.other.x < l.area.x
+        let top = s.tabs[0].top
+        s.scroll_editor(-5.0, true)
+        assert s.other.top == top - 5 && s.tabs[0].top == top
+        let x = l.other.x + 74.0
+        let y = l.content.y + 5.0
+        let screen = render(s, l)
+        assert screen.hit(x, y) == .OtherEdit
+        s.pointer(.OtherEdit, x, y, 1, ui.Mods {}, .Left)
+        assert !s.right && s.tabs[0].top == top - 5
+        s.on_text("#")
+        s.command(.SwitchGroup)
+        assert s.right && s.tabs[0].top == top && s.tabs[0].model.buffer.text().contains("#")
+        s.command(.HideSplit)
+        assert s.split.is_none()
+    }
+}
+
+test "folding and wrapping affect hit testing and preserve unwrapped file positions" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 650.0, wrap: true, minimap: false }
+        s.new_file()
+        s.on_text("fn main() {\n    log(a)\n}\nThe quick brown fox jumped over the lazy dog and disappeared")
+        let l = s.dimensions()
+        s.fold(1, false)
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), l, true)
+        assert rows[1].line == 3 && rows[2].line == 4 && rows[3].line == 4
+        let at = s.hit_editor(l.content.x, l.content.y + l.line_h * 3.0 + 1.0)
+        assert s.tabs[0].model.buffer.line_at(at) == 4
+        assert s.tabs[0].model.visual(at) == rows[3].band.left
+        s.tabs[0].model.goto(editor.Position { line: 2 })
+        s.reveal()
+        assert s.tabs[0].model.folds.is_empty()
+    }
+}
+
+test "Git porcelain records keep staged and working changes separate across renames" {
+    let repo = Repository {}
+    repo.parse("## main...origin/main\x00RM new path\x00old path\x00?? added.txt\x00")
+    assert repo.branch == "main" && repo.changes.len() == 3
+    assert repo.changes[0].staged && repo.changes[0].old == "old path"
+    assert repo.changes[1].rel == "added.txt" && repo.changes[1].code == "U"
+    assert repo.changes[2].rel == "new path" && !repo.changes[2].staged && repo.changes[2].code == "M"
+}
+
+test "local Git status, diff, history and stage toggles with spaces and Unicode" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Git is required for this integration test"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-git")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "é space.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("first\n"))?
+        let init = std.sys.Process.run(git_command(exe, root, ["init", "-q", "-b", "main"]))?
+        assert init.status == (std.sys.Exit.Code { code: 0 })
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.Activity(.Source))
+        s.git()
+        assert s.repo.ready && s.repo.changes.len() == 1
+        assert s.repo.changes[0].rel == "é space.txt"
+        assert s.repo.branch == "main" && s.repo.decoration(path) == "U"
+        assert s.repo.local_status(root)
+        s.command(.Stage(0))
+        s.git()
+        assert s.repo.changes[0].staged
+        let made = std.sys.Process.run(git_command(exe, root, ["-c", "user.email=tests@example.invalid", "-c", "user.name=Bloodedit", "-c", "commit.gpgsign=false", "commit", "-qm", "Initial"]))?
+        assert made.status == (std.sys.Exit.Code { code: 0 })
+        std.sys.Fs.write(path, std.bytes.of_str("second\n"))?
+        s.command(.RefreshSource)
+        s.git()
+        assert s.repo.changes.len() == 1 && s.repo.changes[0].code == "M"
+        s.command(.Diff(0))
+        s.git()
+        assert s.in_diff()
+        assert s.has_file() && s.tabs[0].readonly && s.tabs[0].model.buffer.text().contains("+second")
+        let original = comparison_layout(s.dimensions(), false)
+        s.pointer(.DiffText(false), original.content.x + 5.0, original.content.y + 9.0, 1, ui.Mods {}, .Left)
+        s.on_text("should not be inserted")
+        assert !s.tabs[0].model.dirty() && s.tabs.len() == 1
+        assert s.tabs[0].comparison is .Some(snapshot) && snapshot.old.line(1) == "first" && snapshot.new.line(1) == "second"
+        s.command(.ChangeFile(0))
+        assert s.tabs[s.active].lines.hunks.len() == 1
+        let l = s.dimensions()
+        let painting = render(s, l)
+        assert painting.hit(l.content.x - 23.0, l.content.y + 5.0) == .Hunk(0)
+        s.on_key(.F { n: 3 }, ui.Mods { opt: true })
+        assert s.mode == .Change && s.selected == 0
+        let peek = render(s, l)
+        let r = s.hunk_area(l)
+        assert peek.hit(r.x + r.w - 78.0, r.y + 13.0) == .RevertHunk
+        assert peek.hit(r.x + r.w - 101.0, r.y + 13.0) == .StageHunk
+        s.command(.RevertHunk)
+        assert s.tabs[s.active].model.buffer.text() == "first\n" && s.tabs[s.active].model.dirty()
+        s.command(.Undo)
+        assert s.tabs[s.active].model.buffer.text() == "second\n"
+        s.command(.ToggleTimeline)
+        s.git()
+        assert s.repo.history.len() == 1 && s.repo.history[0].title == "Initial"
+        s.command(.Stage(0))
+        s.git()
+        assert s.repo.changes[0].staged
+        assert s.local_diff(0)
+        assert s.tabs[s.active].model.buffer.text().contains("-first")
+        s.command(.Stage(0))
+        s.git()
+        assert !s.repo.changes[0].staged && std.sys.Fs.read(path)? == std.bytes.of_str("second\n")
+    }
+}
+
+test "search previews preserve the location of the second identical word" {
+    let (a, x) = excerpt("   foo foo", 3, 80)
+    let (b, y) = excerpt("   foo foo", 7, 80)
+    assert a == b && x == 0 && y == 4
+    let (c, z) = excerpt("longer than twenty columns 😺now", 31, 80)
+    assert c[z..] == "now"
+}
+
+test "diagnostics ignore comments and strings and move the caret to the problem" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].name = "hello.ts"
+        s.on_text("const text = '}' // (\nconst n = {")
+        assert s.tabs[0].issues.len() == 1
+        s.command(.ShowProblems)
+        s.command(.Problem(0))
+        assert s.tabs[0].model.position().line == 2
+        s.on_key(.End, ui.Mods {})
+        s.on_text("}")
+        assert s.tabs[0].issues.is_empty()
+        s.tabs[0].name = "test.json"
+        s.command(.SelectAll)
+        s.on_text("{\"bad\": }")
+        assert s.tabs[0].issues.len() == 1
+        s.command(.SelectAll)
+        s.on_text("{\"works\": true}")
+        assert s.tabs[0].issues.is_empty()
+    }
+}
+
+test "integrated terminal sends input, resizes an actual PTY, renders VT and reaps the process" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        let handles: Vec<Option<pty.Pty>> = Vec.new_linear()
+        defer close_terminals(move handles)
+        let shell = if std.os.target() is .Windows {
+            let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            Program { title: "test", exe: join(root, "System32\\cmd.exe"), args: ["/D", "/Q"] }
+        } else { Program { title: "test", exe: "/bin/sh", args: ["-i"] } }
+        s.console.pending = .Some(move shell)
+        s.command(.NewTerminal)
+        assert s.pump_terminals(mut handles)
+        assert s.in_terminal()
+        let old = s.console.sessions[0].term.cols()
+        s.width = 1080.0
+        let _ = s.pump_terminals(mut handles)
+        assert s.console.sessions[0].term.cols() < old
+        s.on_text(if std.os.target() is .Windows { "echo BLOODEDIT_%RANDOM%_OK" } else { "echo BLOODEDIT_$$_OK" })
+        s.on_key(.Enter, ui.Mods {})
+        s.on_text("exit 7")
+        s.on_key(.Enter, ui.Mods {})
+        for _ in 0..500u64 {
+            let _ = s.pump_terminals(mut handles, 10)
+            if !s.console.running() { break }
+        }
+        let output = s.console.sessions[0].term.format_plain(100)
+        assert !s.console.running()
+        assert output.contains("BLOODEDIT_") && output.contains("_OK")
+        assert output.contains("Process exited with code 7.")
+        let l = s.dimensions()
+        let surface = render(s, l)
+        assert surface.hit(l.panel.x + 70.0, l.panel.y + 75.0) == .TerminalBody
+    }
+}
+
+test "settings round trip, workspace preferences stay local, and dirty autosaves detect conflicts" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-preferences")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let dir = join(root, "profile")
+        let folder = join(root, "notes")
+        let config = join(folder, ".vscode")
+        std.sys.Fs.create_dir(folder)?
+        std.sys.Fs.create_dir(config)?
+        let path = join(folder, "note.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("first\nsecond"))?
+        std.sys.Fs.write(join(config, "settings.json"), std.bytes.of_str("{\n // workspace\n \"editor.tabSize\": 2, \"editor.wordWrap\":\"on\", \"editor.fontSize\": 16, /* end */ }"))?
+        let s = Workbench { home: dir.clone() }
+        s.folder(folder)
+        assert s.wrap && s.font == 16.0 && !s.prefs.wrap
+        assert s.open_file(path)
+        assert s.tabs[0].model.tab_size == 2
+        s.command(.Settings)
+        s.accept(0)
+        s.on_text("18")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.font == 18.0 && s.prefs.font_size == 18
+        s.cancel()
+        s.command(.ToggleMinimap)
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 3 })
+        assert s.write_profile()
+        let stored = load_profile(dir)
+        assert !stored.preferences.minimap && stored.recent.len() == 1
+        assert stored.preferences.font_size == 18 && stored.preferences.tab_size == 4 && !stored.preferences.wrap
+        let restored = Workbench {}
+        restored.load_preferences(stored.preferences)
+        restored.folder(folder)
+        restored.restore(stored)
+        assert restored.has_file() && restored.tabs[0].model.position() == editor.Position { line: 2, column: 3 }
+        restored.command(.ToggleAutoSave)
+        restored.on_text("A")
+        for _ in 0..3u64 { restored.auto_save() }
+        assert !restored.tabs[0].model.dirty()
+        restored.on_text("B")
+        std.sys.Fs.write(path, std.bytes.of_str("outside"))?
+        for _ in 0..3u64 { restored.auto_save() }
+        assert restored.mode == .Conflict && std.sys.Fs.read(path)? == std.bytes.of_str("outside")
+    }
+}
+
+test "process task discovery is inert and preserves argument boundaries" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tasks")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let dir = join(root, ".vscode")
+        std.sys.Fs.create_dir(dir)?
+        let config = "{\"tasks\":[{\"type\":\"process\",\"label\":\"Sample\", \"command\":\"demo\", \"args\":[\"https://example.test/a\", \"a b\", \"\x24{workspaceFolder}\"],},]}"
+        std.sys.Fs.write(join(dir, "tasks.json"), std.bytes.of_str(config))?
+        let s = Workbench {}
+        s.folder(root)
+        s.command(.RunTask)
+        assert s.jobs.len() == 1
+        assert s.jobs[0].args[0] == "https://example.test/a" && s.jobs[0].args[1] == "a b" && s.jobs[0].args[2] == s.tree.root
+        s.accept(0)
+        assert s.mode == .ConfirmRun && !s.console.create
+        s.command(.Cancel)
+        assert !s.console.create && !s.console.running()
+    }
+}
+
+test "vertical arrows follow visual rows, skip folds, and extend selections" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 650.0, wrap: true, minimap: false }
+        s.new_file()
+        s.on_text("fn main() {\n    child\n}\nThe quick brown fox jumped over the lazy dog and disappeared")
+        s.tabs[0].model.goto(editor.Position { column: 4 })
+        s.fold(1, false)
+        s.on_key(.Down, ui.Mods {})
+        assert s.tabs[0].model.position().line == 3 && s.tabs[0].is_folded(1)
+        s.on_key(.Down, ui.Mods {})
+        assert s.tabs[0].model.position().column == 4
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), s.dimensions(), true)
+        s.on_key(.Down, ui.Mods { shift: true })
+        assert s.tabs[0].model.position().column == rows[3].band.left + 4
+        assert !s.tabs[0].model.selected().is_empty()
+        s.on_key(.Up, ui.Mods {})
+        assert s.tabs[0].model.position().column == 4
+    }
+}
+
+test "Welcome, Quick Open, and shared split selections survive unrelated tab closes" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("abc")
+        s.command(.Split)
+        s.on_key(.Home, ui.Mods {})
+        s.on_text("🌍")
+        assert s.other.sel.caret == 7
+        s.command(.Undo)
+        assert s.other.sel.caret == 3
+        s.command(.Welcome)
+        assert s.welcome && s.tabs.len() == 2 && s.has_file()
+        s.command(.QuickOpen)
+        s.on_text("untitled")
+        assert s.choices.len() == 1
+        s.on_key(.Enter, ui.Mods {})
+        assert s.active == 0 && !s.welcome && s.split == .Some(0)
+        s.command(.CloseTab(1))
+        assert s.split == .Some(0)
+        s.command(.Close)
+        assert s.split.is_none() && s.tabs.len() == 1 && s.mode == .Normal
+        s.command(.Close)
+        assert s.mode == .Unsaved
+    }
+}
+
+test "word completion, snippets, arrows, Escape and one-step undo" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        s.on_text("const noteCount = 1;\nno")
+        s.on_key(.Space, ui.Mods { cmd: true })
+        assert s.assist.items[0].label == "noteCount"
+        s.on_key(.Tab, ui.Mods {})
+        assert s.tabs[0].model.buffer.line(2) == "noteCount"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.line(2) == "no"
+        s.on_key(.Backspace, ui.Mods { cmd: true })
+        s.on_text("l")
+        s.on_text("o")
+        assert s.assist.visible()
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.buffer.line(2) == "console.log();"
+        assert s.tabs[0].model.position().column == 13
+        s.command(.Suggest)
+        s.on_key(.Down, ui.Mods {})
+        assert s.assist.selected == 1
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.assist.visible()
+    }
+}
+
+test "file-local references and F2 skip string, comment and identifier substrings" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].lang = "ts"
+        let initial = "let target = 1; // target\nconst more = target + targeted;\nconst label = 'target';"
+        s.on_text(initial)
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 17 })
+        s.on_key(.F { n: 12 }, ui.Mods { shift: true })
+        assert s.mode == .References && s.choices.len() == 2 && s.selected == 1
+        s.on_key(.Home, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.selected() == "target"
+        s.on_key(.F { n: 2 }, ui.Mods {})
+        assert s.mode == .RenameSymbol && s.prompt.selected() == "target"
+        s.on_text("value")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[0].model.buffer.text() == "let value = 1; // target\nconst more = value + targeted;\nconst label = 'target';"
+        s.command(.Undo)
+        assert s.tabs[0].model.buffer.text() == initial
+        s.command(.Redo)
+        assert s.tabs[0].model.selections.len() == 1 && s.tabs[0].model.position().column == 10
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 17 })
+        s.command(.ShowHover)
+        assert s.assist.tip.starts_with("let value")
+        s.on_key(.Escape, ui.Mods {})
+        s.command(.GoDefinition)
+        assert s.tabs[0].model.position() == editor.Position { line: 1, column: 5 }
+    }
+}
+
+test "filtered Replace in Files previews captures, skips unmatched paths and leaves disk untouched" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-replace")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "first.txt"), std.bytes.of_str("value: 99"))?
+        std.sys.Fs.write(join(root, "a.ts"), std.bytes.of_str("value: 123"))?
+        std.sys.Fs.write(join(root, "b.ts"), std.bytes.of_str("value: 45"))?
+        let s = Workbench { filter: "*.ts" }
+        s.folder(root)
+        s.command(.ReplaceFiles)
+        s.command(.Regexp)
+        s.on_text("value: (\\d+)")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert !s.index_busy() && s.work.results.len() == 2 && s.work.next == 3
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("id: \x241")
+        assert s.work.replacement == "id: \x241"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Review && s.review.len() == 2
+        let p = render(s, s.dimensions())
+        assert p.hit(10.0, 100.0) == .Separator
+        s.on_key(.Escape, ui.Mods {})
+        assert s.tabs.is_empty()
+        s.command(.PreviewReplace)
+        s.command(.ApplyReview)
+        assert s.tabs.len() == 2 && s.tabs[1].model.dirty()
+        for tab in s.tabs {
+            if tab.name == "a.ts" { assert tab.model.buffer.text() == "id: 123" }
+            else { assert tab.name == "b.ts" && tab.model.buffer.text() == "id: 45" }
+        }
+        assert std.sys.Fs.read(join(root, "a.ts"))? == std.bytes.of_str("value: 123")
+        assert std.sys.Fs.read(join(root, "first.txt"))? == std.bytes.of_str("value: 99")
+    }
+}
+
+test "external modifications refresh clean editors, preserve dirty text, and compare before save" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-watch")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "watched.md")
+        std.sys.Fs.write(file, std.bytes.of_str("old\nnext"))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 3 })
+        let version = s.tabs[0].model.version
+        std.sys.Fs.write(file, std.bytes.of_str("a different line\nnext"))?
+        std.sys.Fs.write(join(root, "another.md"), std.bytes.of_str(""))?
+        assert s.poll_files()
+        assert s.tree.rows.len() == 2 && s.tabs[0].model.position().line == 2
+        assert s.tabs[0].model.buffer.line(1) == "a different line" && !s.tabs[0].model.dirty()
+        assert s.tabs[0].model.version > version
+        s.on_text("unsaved")
+        std.sys.Fs.write(file, std.bytes.of_str("disk"))?
+        assert s.poll_files()
+        assert s.tabs[0].external && s.tabs[0].model.buffer.line(2) == "neunsavedxt"
+        s.command(.Save)
+        assert s.mode == .Conflict
+        s.command(.CompareDisk)
+        assert s.mode == .Normal && s.active == 0 && s.split == .Some(1) && s.tabs[1].readonly
+        assert s.tabs[1].model.buffer.text() == "disk"
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("disk")
+        s.command(.Save)
+        s.command(.Overwrite)
+        assert !s.tabs[0].external && !s.tabs[0].model.dirty()
+        assert !s.poll_files() || s.tabs[0].model.buffer.line(2) == "neunsavedxt"
+    }
+}
+
+test "paused debug views route breakpoints, frames and controls on the real surface" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.tabs[0].path = "demo.py"
+        s.tabs[0].name = "demo.py"
+        s.on_text("answer = 42\nprint(answer)")
+        s.debug.active = true
+        s.debug.paused = true
+        s.debug.frames = [DebugFrame { id: 1, name: "main", file: "demo.py", line: 2, column: 1 }]
+        s.debug.variables = [Variable { name: "Locals", ref_id: 2 }]
+        s.side = .Run
+        s.panel_open(.DebugConsole, false)
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.area.x + 7.0, l.content.y + 22.0) == .Breakpoint(2)
+        assert p.hit(580.0, 50.0) == .DebugStart
+        assert p.hit(130.0, 107.0) == .Variable(0)
+        s.command(.Variable(0))
+        assert s.debug.variables[0].expanded && s.debug.requests[0].command == "variables"
+        s.on_key(.F { n: 11 }, ui.Mods {})
+        assert s.debug.requests[1].command == "stepIn"
+    }
+}
+
+test "find in selection retains its boundaries after a length-changing replacement" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("one ONE One one")
+        s.tabs[0].model.select(editor.Selection { anchor: 11, caret: 4 })
+        s.command(.Replace)
+        s.on_text("one")
+        s.on_key(.Char { ch: 108 }, ui.Mods { opt: true })
+        s.on_key(.Char { ch: 112 }, ui.Mods { opt: true })
+        assert s.hits.len() == 2 && s.options.preserve && s.find_scope.is_some()
+        let l = s.dimensions()
+        let box = find_box(l, true)
+        assert box.x + box.w <= l.content.x + l.content.w
+        s.on_key(.Tab, ui.Mods {})
+        s.on_text("hello")
+        s.command(.ReplaceOne)
+        assert s.hits.len() == 1
+        s.command(.ReplaceAll)
+        assert s.tabs[0].model.buffer.text() == "one HELLO Hello one"
+        assert s.find_scope == .Some(editor.Selection { anchor: 4, caret: 15 })
+        s.command(.InSelection)
+        assert s.hits.len() == 2
+        s.cancel()
+        assert s.find_scope.is_none()
+    }
+}

@@ -1,0 +1,135 @@
+namespace bloodedit
+
+test "profile names and option values cannot escape the profile store or consume literal files" {
+    assert requested_profile(["--profile", "Focus Mode", "."]) == .Some("Focus Mode")
+    assert requested_profile(["--profile", "DEFAULT"]) == .Some("Default")
+    assert requested_profile(["--profile", "Hidden", "--no-profile"]) == .Some("")
+    assert requested_profile(["--profile", "Hidden", "--headless-render", "x.png"]) == .Some("")
+    assert requested_profile(["--profile", "../bad"]).is_none()
+    assert requested_profile(["--profile", "D:\\bad"]).is_none()
+    assert requested_profile(["--profile"]).is_none()
+    assert requested_profile(["--query", "--profile", "--", "--no-profile"]) == .Some("Default")
+}
+
+test "Manage and Accounts open real local profile commands without opening a recent file" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-profiles")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), profiles: LocalProfiles { base: home.clone() } }
+        s.recent = [join(home, "unrelated.txt")]
+        s.command(.Menu(21))
+        assert s.choices.len() == 10 && s.choices[1].action == .Profiles
+        s.accept(1)
+        assert s.mode == .Profiles && s.choices[0].title == "Default"
+        s.command(.CreateProfile)
+        s.on_text("Focus 文")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.new_window && s.profiles.next == "Focus 文" && s.tabs.is_empty()
+        let dir = s.profiles.directory("Focus 文", false) ?? ""
+        assert !dir.is_empty() && s.home != dir
+        s.new_window = false
+        s.command(.CreateProfile)
+        s.on_text("Focus 文")
+        s.accept(0)
+        assert !s.new_window && !s.status.is_empty()
+        s.cancel()
+        s.command(.ManageAccounts)
+        assert s.mode == .Menu(20) && s.tabs.is_empty()
+        s.accept(0)
+        assert s.mode == .Profiles && s.choices.len() == 4
+        s.on_text("Focus")
+        assert s.choices.len() == 1
+        s.accept(0)
+        assert s.new_window && s.profiles.next == "Focus 文"
+        s.command(.LanguageConfig)
+        assert s.tabs.len() == 1 && s.tabs[0].name == "language-servers.json"
+        assert !std.sys.Fs.exists(s.tabs[0].path)?
+    }
+}
+
+test "code-profile roundtrip keeps settings and shortcuts out of other profiles and ignores executable contributions" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-profile-io")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), profiles: LocalProfiles { base: home.clone() } }
+        s.prefs.font_size = 22
+        s.prefs.color_theme = "Monokai"
+        s.prefs.tab_size = 2
+        s.prefs.editor.ctrl_cursors = true
+        s.prefs.editor.format_save = true
+        s.prefs.editor.cursor = 2
+        s.prefs.extension_paths = ["example-extension-path"]
+        s.recent = ["not-in-export"]
+        s.prefs.bindings.push(UserKey { command: command_id(.ToggleMinimap), key: "ctrl+q ctrl+m" })
+        s.load_keys()
+        let packed = s.profile_json()
+        assert !packed.contains("example-extension-path") && !packed.contains("not-in-export")
+        let data = std.json.Value.parse(packed)?
+        let settings = std.json.Value.parse(string_field(data, "settings"))?
+        let body = std.json.Value.parse(string_field(settings, "settings"))?
+        assert number_field(body, "editor.fontSize") == .Some(22)
+        assert string_field(body, "editor.multiCursorModifier") == "ctrlCmd"
+        assert string_field(body, "workbench.colorTheme") == "Monokai"
+        let incoming = "{\"tasks\":\"ignored\",\"extensions\":\"ignored\",\"mcp\":\"ignored\",${packed[1..]}"
+        s.profiles.template = parse_template(incoming)
+        assert s.profiles.template.is_some()
+        s.pick(.NewProfile)
+        s.on_text("Personal")
+        s.accept(0)
+        assert s.new_window
+        let folder = join(home, "profiles/Personal")
+        let restored = load_profile(folder)
+        assert restored.preferences.font_size == 22 && restored.preferences.tab_size == 2
+        assert restored.preferences.editor.cursor == 2 && restored.preferences.editor.format_save
+        assert restored.preferences.editor.ctrl_cursors && restored.preferences.color_theme == "Monokai"
+        assert restored.preferences.extension_paths.is_empty() && restored.recent.is_empty()
+        let other = Workbench { home: folder.clone() }
+        other.load_preferences(restored.preferences)
+        other.load_keys()
+        assert other.keymap.rules.len() == 1 && other.keymap.rules[0].action == .ToggleMinimap
+        assert other.keymap.rules[0].sequence == "ctrl+q ctrl+m"
+        assert std.sys.Fs.list(folder)?.len() == 2 && !std.sys.Fs.exists(join(home, "state.json"))?
+        assert parse_template("{\"name\":\"../../evil\",\"tasks\":\"ignored\"}").is_none()
+    }
+}
+
+test "code-profile roundtrip transfers only supported language settings and user file associations" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-scoped-transfer")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), profiles: LocalProfiles { base: home.clone(), name: "Study" } }
+        s.prefs.font_size = 16
+        s.prefs.tab_size = 3
+        s.resources.user = SettingsLayer.read(jsonc("""
+        {
+            "files.associations": {"*.view": "python"},
+            "[javascript][typescript]": {"editor.wordWrap": "on", "editor.tabSize": 2},
+            "[typescript]": {
+                "editor.fontFamily": "Consolas",
+                "files.autoSave": "afterDelay",
+                "workbench.colorTheme": "ignored-theme",
+                "unknownExtension.data": {"value": "ignored-value"},
+                "editor.fontSize": 18
+            }
+        }
+        """) ?? .Null)
+        s.resources.workspace = SettingsLayer.read(jsonc("{\"[typescript]\":{\"editor.fontFamily\":\"ignored-workspace\"}}") ?? .Null)
+        let exported = s.profile_json()
+        assert !exported.contains("ignored-")
+        let .Some(template) = parse_template(exported) else { assert false; return }
+        assert template.write(home)
+        let other = Workbench { home: home.clone() }
+        assert other.read_user_settings(true)
+        assert other.prefs.font_size == 16 && other.prefs.tab_size == 3
+        assert other.resources.file_language("incoming.view", "incoming.view", "") == "python"
+        let ts = other.resources.resolve("", "typescript", other.document_defaults())
+        let js = other.resources.resolve("", "javascript", other.document_defaults())
+        assert ts.options.font == 18.0 && ts.family == "Consolas" && ts.options.auto_save
+        assert ts.options.wrap && js.options.wrap && js.options.size == 2 && !js.options.auto_save
+        assert js.family.is_empty() && ts.options.size == 2
+        let outer = "{\"settings\":${std.json.encode("{\"[typescript]\":{\"task\":\"ignored-command\",\"editor.fontSize\":20}}")}}"
+        let data = "{\"name\":\"Fresh\",\"settings\":${std.json.encode(outer)}}"
+        let .Some(imported) = parse_template(data) else { assert false; return }
+        assert !imported.settings.contains("ignored-command") && imported.settings.contains("[typescript]")
+    }
+}

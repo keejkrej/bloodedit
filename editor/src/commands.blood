@@ -1,0 +1,152 @@
+namespace editor
+
+pub fn Model.indent_unit(m: Model) -> str {
+    if !m.spaces { return "\t" }
+    let out = ""
+    for _ in 0..m.tab_size { out.push(" ") }
+    move out
+}
+
+priv fn pair(c: str) -> str {
+    match c {
+        "(" => ")", "{" => "}", "[" => "]", "\"" => "\"", "'" => "'", "\x60" => "\x60",
+        _ => ""
+    }
+}
+
+pub fn Model.type_text(mut m: Model, text: str, auto: bool = true) -> bool {
+    if !auto || text.len() != 1 || m.selections.len() > 1 { return m.insert(text, true) }
+    let s = m.primary()
+    let close = pair(text)
+    let next = m.buffer.slice(s.hi(), m.buffer.next(s.hi()))
+    if s.empty() && text == next && ")]}\"'\x60".contains(text) {
+        let at = s.caret + 1
+        m.select(Selection.at(at))
+        return false
+    }
+    if !close.is_empty() && (!s.empty() || next.trim().is_empty() || ")]};,".contains(next)) {
+        let pick = Selection { anchor: s.anchor - s.lo() + 1, caret: s.caret - s.lo() + 1 }
+        let selected = m.selected()
+        let edits: Vec<Edit> = [Edit {
+            lo: s.lo(), hi: s.hi(), text: "$text$selected$close", select: .Some(pick)
+        }]
+        return m.apply(move edits)
+    }
+    m.insert(text, true)
+}
+
+pub fn Model.newline(mut m: Model) -> bool {
+    let edits: Vec<Edit> = []
+    let unit = m.indent_unit()
+    for s in m.selections {
+        let start = m.buffer.start(m.buffer.line_at(s.lo()))
+        let prefix = m.buffer.slice(start, s.lo())
+        let indent = prefix[0..indentation(prefix)].clone()
+        let opener = m.buffer.slice(m.buffer.previous(s.lo()), s.lo())
+        let closer = m.buffer.slice(s.hi(), m.buffer.next(s.hi()))
+        let push = opener == "{" || opener == "(" || opener == "["
+        let text = "\n$indent"
+        if push { text.push(unit) }
+        let caret = Selection.at(text.len())
+        if push && pair(opener) == closer { text.push("\n$indent") }
+        edits.push(Edit { lo: s.lo(), hi: s.hi(), text: move text, select: .Some(caret) })
+    }
+    m.apply(move edits)
+}
+
+pub fn Model.erase(mut m: Model, backward: bool, word: bool = false) -> bool {
+    let edits: Vec<Edit> = []
+    for s in m.selections {
+        let lo = s.lo()
+        let hi = s.hi()
+        if s.empty() {
+            if backward {
+                lo = if word { m.buffer.word_left(lo) } else { m.buffer.previous(lo) }
+                if !word && m.spaces && lo < hi {
+                    let start = m.buffer.start(m.buffer.line_at(hi))
+                    if hi > start && indentation(m.buffer.slice(start, hi)) == hi - start {
+                        lo = hi - 1 - (hi - start - 1) % m.tab_size
+                    }
+                }
+                let close = pair(m.buffer.slice(lo, hi))
+                if !word && !close.is_empty() && m.buffer.slice(hi, m.buffer.next(hi)) == close { hi += 1 }
+            } else {
+                hi = if word { m.buffer.word_right(hi) } else { m.buffer.next(hi) }
+            }
+        }
+        edits.push(Edit { lo, hi, text: "" })
+    }
+    m.apply(move edits)
+}
+
+pub fn Model.line_bounds(m: Model) -> (u64, u64) {
+    let s = m.primary()
+    let first = m.buffer.line_at(s.lo())
+    let last = m.buffer.line_at(s.hi())
+    if last > first && s.hi() == m.buffer.start(last) { last -= 1 }
+    (first, last)
+}
+
+pub fn Model.delete_lines(mut m: Model) -> bool {
+    let (a, z) = m.line_bounds()
+    let start = m.buffer.start(a)
+    if z == m.buffer.lines() && start > 0 { start -= 1 }
+    let end = m.buffer.start(z + 1)
+    m.replace(start, end, "")
+}
+
+pub fn Model.copy_lines(mut m: Model, down: bool) -> bool { m.line_action(down, true) }
+pub fn Model.move_lines(mut m: Model, down: bool) -> bool { m.line_action(down, false) }
+
+priv fn Model.line_action(mut m: Model, down: bool, copy: bool) -> bool {
+    let (a, z) = m.line_bounds()
+    if !copy && (down && z == m.buffer.lines() || !down && a == 1) { return false }
+    let start = m.buffer.start(a)
+    let end = m.buffer.end(z)
+    let text = m.buffer.slice(start, end)
+    let extra = if copy { text.clone() } else { m.buffer.line(if down { z + 1 } else { a - 1 }) }
+    let from = if down || copy { start } else { m.buffer.start(a - 1) }
+    let to = if down && !copy { m.buffer.end(z + 1) } else { end }
+    let swap = if down { "$extra\n$text" } else { "$text\n$extra" }
+    let shift = if down { extra.len() + 1 } else { 0u64 }
+    let s = m.primary()
+    let pick = Selection {
+        anchor: std.num.min(s.anchor - start + shift, swap.len())
+        caret: std.num.min(s.caret - start + shift, swap.len())
+    }
+    let edits: Vec<Edit> = [Edit { lo: from, hi: to, text: move swap, select: .Some(pick) }]
+    m.apply(move edits)
+}
+
+pub fn Model.tab(mut m: Model, outdent: bool) -> bool {
+    if m.advance_snippet(outdent) { return false }
+    if !outdent && m.primary().empty() {
+        let edits: Vec<Edit> = []
+        for s in m.selections {
+            let text = if m.spaces {
+                let col = m.visual(s.caret)
+                let unit = m.indent_unit()
+                unit[0..m.tab_size - col % m.tab_size].clone()
+            } else { "\t" }
+            edits.push(Edit { lo: s.lo(), hi: s.hi(), text: move text })
+        }
+        return m.apply(move edits)
+    }
+    m.indent_lines(outdent)
+}
+
+pub fn Model.indent_lines(mut m: Model, outdent: bool) -> bool {
+    m.change_prefix("", if outdent { .Remove } else { .Add })
+}
+
+pub fn Model.toggle_comment(mut m: Model, marker: str) -> bool {
+    m.line_comment(marker, .Toggle)
+}
+
+@derive(Copy, Eq)
+pub enum Comment { Toggle, Add, Remove }
+
+pub fn Model.line_comment(mut m: Model, marker: str, action: Comment) -> bool {
+    if marker.is_empty() { return false }
+    m.change_prefix(marker, action)
+}

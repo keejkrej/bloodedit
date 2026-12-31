@@ -1,0 +1,323 @@
+namespace bloodedit
+
+// Local symbols remain available before a language server starts. Keep
+// declaration positions in UTF-16 and use the same names in Outline and Ctrl+T.
+struct ScopeName {
+    name: str
+    kind: str
+    indent: u64
+}
+
+fn member_declaration(line: str, container: str, indent: u64) -> Option<Choice> {
+    let member = container == "object" || container == "class" || container == "interface" || container == "struct" || container == "trait" ||
+        container == "enum" || container == "type" || container == "impl" || container == "record"
+    let offset = indent
+    if offset >= line.len() { return .None }
+    let rest = line[offset..].trim().clone()
+    let loop_variable = rest.starts_with("for (const ") || rest.starts_with("for (let ") || rest.starts_with("for (var ")
+    if loop_variable {
+        let start = if rest.starts_with("for (const ") { 11u64 } else { 9u64 }
+        let end = start
+        while end < rest.len() && editor.word_byte(rest.byte(end)) { end += 1 }
+        if end == start { return .None }
+        let title = rest[start..end].clone()
+        return .Some(Choice { title: move title, detail: "const",
+            pos: editor.Position { column: 1 + editor.utf16_len(line[0..offset + start]) } })
+    }
+    if !member { return .None }
+    for _ in 0..8u64 {
+        let skipped = false
+        for word in ["protected ", "private ", "public ", "readonly ", "static ", "abstract ", "async ", "get ", "set ", "override ", "final ", "pub ", "priv "] {
+            if rest.starts_with(word) {
+                let tail = rest[word.len()..].trim().clone()
+                offset += rest.len() - tail.len()
+                rest = move tail
+                skipped = true
+                break
+            }
+        }
+        if !skipped { break }
+    }
+    let start: u64 = 0
+    let finish: u64 = 0
+    let kind = ""
+    // A field or method can have a type in front of it in C-like languages.
+    for _ in 0..3u64 {
+        if start >= rest.len() { break }
+        finish = start
+        if rest.byte(finish) == 35 { finish += 1 }
+        while finish < rest.len() && editor.word_byte(rest.byte(finish)) { finish += 1 }
+        if finish == start { return .None }
+        let k = finish
+        if k < rest.len() && rest.byte(k) == 63 { k += 1 }
+        while k < rest.len() && rest.byte(k) <= 32 { k += 1 }
+        let next = if k < rest.len() { rest.byte(k) } else { 0u8 }
+        if next == 40 || (next == 60 && rest[k..].contains(">(")) { kind = "method"; break }
+        if next == 58 || next == 61 || next == 59 || next == 44 || container == "enum" {
+            kind = if container == "enum" { "enum-member" } else { "property" }
+            break
+        }
+        if next == 0 || !editor.word_byte(next) { return .None }
+        start = k
+    }
+    if kind.is_empty() || offset + start > line.len() { return .None }
+    let name = rest[start..finish].clone()
+    for word in ["return", "if", "while", "for", "switch", "catch", "throw", "this", "super", "case", "break"] {
+        if name == word { return .None }
+    }
+    let column = 1 + editor.utf16_len(line[0..offset + start])
+    .Some(Choice { title: move name, detail: move kind, pos: editor.Position { column } })
+}
+
+fn local_symbols(b: editor.Buffer, filename: str) -> Vec<Choice> {
+    let items: Vec<Choice> = []
+    if b.len() > SEARCH_BYTES { return move items }
+    let markdown = label(filename) == "Markdown"
+    let script = syntax.lang_from_name(language(filename)) == .WebScript
+    let lexer = syntax.start(language(filename))
+    let scopes: Vec<ScopeName> = []
+    let spans: Vec<syntax.Span> = []
+    let fence = ""
+    for row in 1..=std.num.min(20000u64, b.lines()) {
+        if b.end(row) - b.start(row) > 32768 { continue }
+        let line = b.line(row)
+        let prefix = editor.indentation(line)
+        if prefix == line.len() { continue }
+        let indent = editor.display_width(line[0..prefix], 4)
+        let content = line[prefix..]
+        if markdown {
+            if content.starts_with("\x60\x60\x60") || content.starts_with("~~~") {
+                if fence.is_empty() { fence = content[0..3].clone() }
+                else if content.starts_with(fence) { fence = "" }
+                continue
+            }
+            if !fence.is_empty() || !content.starts_with("#") { continue }
+            indent = 0
+            while indent < content.len() && content.byte(indent) == 35 { indent += 1 }
+        } else {
+            spans.clear()
+            syntax.lex_line(mut lexer, line, mut spans)
+            let comment = false
+            for span in spans {
+                if span.tone == .Space { continue }
+                if span.tone == .Comment || span.tone == .StringLit { comment = true }
+                break
+            }
+            if comment { continue }
+        }
+        while !scopes.is_empty() && scopes[scopes.len() - 1].indent >= indent { let _ = scopes.pop() ?? break }
+        let n = scopes.len()
+        let container = if n > 0 { scopes[n - 1].kind.clone() } else { "" }
+        let callback: Option<Choice> = if script && line.contains("=>") { callback_choice(line, spans) } else { .None }
+        let item = symbol_choice(line, markdown) ?? member_declaration(line, container, prefix) ?? {
+            if callback is .Some(entry) {
+                let fn_item = entry.clone()
+                fn_item.pos.line = row
+                fn_item.level = n
+                if n > 0 { fn_item.container = scopes[n - 1].name.clone() }
+                if n < 48 && (content.trim().ends_with("{") || content.trim().ends_with("[")) {
+                    scopes.push(ScopeName { indent, name: fn_item.title.clone(),
+                        kind: if content.contains("=> ({") { "object" } else { "function" } })
+                }
+                items.push(move fn_item)
+            }
+            if items.len() >= 5000 { break }
+            continue
+        }
+        if item.title.is_empty() || item.title.len() > 1024 { continue }
+        if script { script_binding(mut item, line) }
+        item.pos.line = row
+        item.level = n
+        if n > 0 { item.container = scopes[n - 1].name.clone() }
+        let k = item.detail
+        if n < 48 && (markdown || k == "class" || k == "interface" || k == "struct" || k == "function" ||
+            k == "method" || k == "enum" || k == "namespace" || k == "trait" || k == "impl" ||
+            (k == "type" && content.contains("{"))) {
+            scopes.push(ScopeName { indent, name: item.title.clone(), kind: k.clone() })
+        }
+        if callback is .Some(entry) && item.detail != "function" {
+            let child = entry.clone()
+            child.pos.line = row
+            child.level = n + 1
+            child.container = item.title.clone()
+            items.push(move item)
+            items.push(move child)
+        } else { items.push(move item) }
+        if items.len() >= 5000 { break }
+    }
+    move items
+}
+
+fn symbol_color(t: Theme, kind: str) -> u32 {
+    match kind {
+        "function" | "method" => if t.light { 0x652d90 } else { 0xb180d7 }
+        "struct" | "class" | "enum" | "enum-member" => if t.light { 0xb77b02 } else { 0xee9d28 }
+        "property" | "heading" => t.text
+        _ => if t.light { 0x007acc } else { 0x75beff }
+    }
+}
+
+const SYMBOL_LIMIT: u64 = 25000
+const SYMBOL_BYTES: u64 = 524288
+
+struct NamedSymbol {
+    key: str
+    index: u64
+}
+
+fn earlier_symbol(a: NamedSymbol, b: NamedSymbol) -> bool { a.key.cmp(b.key) == .Less }
+
+struct SymbolIndex {
+    live: WorkspaceQuery = WorkspaceQuery {}
+    epoch: u64 = 0
+    outstanding: u64 = 0
+    shown: u64 = 0
+    initial: Vec<NamedSymbol> = []
+    items: Vec<Choice> = []
+    labels: Vec<str> = []
+    names: Vec<str> = []
+    next: u64 = 0
+    opened: Set<str> = Set.new()
+}
+
+fn SymbolIndex.add(mut idx: SymbolIndex, path: str, relative: str, list: [Choice]) {
+    for sym in list {
+        if idx.items.len() >= SYMBOL_LIMIT { return }
+        // Synthetic names for anonymous callbacks are useful in the file
+        // outline. Workspace navigation lists the actual declarations.
+        if sym.synthetic || sym.container.ends_with("() callback") { continue }
+        let value = sym.clone()
+        value.path = path.clone()
+        value.container = if sym.container.is_empty() { relative.clone() } else { "${sym.container} • $relative" }
+        let key = "${std.text.lower(value.title)}\x00${value.title}\x00${value.container}\x00$path"
+        idx.initial.insert_top_k(NamedSymbol { key: move key, index: idx.items.len() }, 100, earlier_symbol)
+        idx.names.push(value.title.clone())
+        idx.labels.push("${value.title} ${value.container}")
+        idx.items.push(move value)
+    }
+}
+
+fn Workbench.workspace_symbols(mut s: Workbench) {
+    s.index_files()
+    let index = SymbolIndex {}
+    for tab in s.tabs {
+        if tab.path.is_empty() || tab.readonly || tab.model.buffer.len() > SYMBOL_BYTES { continue }
+        if !s.tree.root.is_empty() && !s.tree.in_workspace(tab.path) { continue }
+        if !index.opened.insert(git_key(tab.path)) { continue }
+        let symbols = local_symbols(tab.model.buffer, tab.language_file())
+        index.add(tab.path, s.tree.relative(tab.path), symbols.view_of())
+    }
+    s.work.symbols = move index
+}
+
+fn Workbench.scan_symbols(mut s: Workbench) needs { std.sys.Fs } {
+    let budget = SYMBOL_BYTES
+    let index = std.mem.replace(mut s.work.symbols, SymbolIndex {})
+    let before = index.items.len()
+    for _ in 0..16u64 {
+        if index.next >= s.work.files.len() || index.items.len() >= SYMBOL_LIMIT || budget == 0 { break }
+        let i = index.next
+        index.next += 1
+        let file = s.work.path(i, s.tree.root)
+        if index.opened.contains(git_key(file)) { continue }
+        if !symbol_candidate(file) { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SYMBOL_BYTES) ?? continue
+        budget -= std.num.min(budget, bytes.len())
+        let source = editor.decode(bytes.view_of(), .LF) ?? continue
+        let b = editor.Buffer.new(source.text)
+        let symbols = local_symbols(b, file)
+        index.add(file, s.work.files[i], symbols.view_of())
+    }
+    let found = index.items.len() != before
+    s.work.symbols = move index
+    if found { s.filter_choices(false) }
+}
+
+fn SymbolIndex.choices(index: SymbolIndex, text: str) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    if text.is_empty() {
+        for entry in index.initial { list.push(index.items[entry.index].clone()) }
+    } else {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        // A filename alone must not match every symbol in that file.
+        let labels = if text.contains(" ") { index.labels.view_of() } else { index.names.view_of() }
+        for hit in matcher.rank_lines(text, labels, 100, .Fuzzy) { list.push(index.items[hit.index].clone()) }
+    }
+    move list
+}
+
+// Quick Open's file@symbol form. Leading @ belongs to the current editor.
+// Preserve scoped package paths like node_modules/@types/node/index.d.ts.
+fn file_symbol(value: str) -> (str, str, bool) {
+    let at = value.len()
+    while at > 1 {
+        at -= 1
+        let ch = value.byte(at)
+        if ch == 47 || ch == 92 { break }
+        if ch == 64 && value.byte(at - 1) != 47 && value.byte(at - 1) != 92 {
+            return (value[0..at].clone(), value[at + 1..].clone(), true)
+        }
+    }
+    (value.clone(), "", false)
+}
+
+fn Workbench.outline_rows(s: Workbench) -> Vec<u64> {
+    if s.prefs.outline_order != 0 { return s.sorted_outline() }
+    let list: Vec<u64> = []
+    let depth = 1024u64
+    for i in 0..s.symbols.len() {
+        let sym = s.symbols[i]
+        if sym.level > depth { continue }
+        list.push(i)
+        depth = if s.hidden_symbols.contains(sym.pos.line) { sym.level } else { 1024u64 }
+    }
+    move list
+}
+
+test "lexical symbols include nested fields, methods and local bindings but skip comments and markdown fences" {
+    let source = editor.Buffer.new("/*\nfunction ignored() { }\n*/\ninterface Model {\n  readonly name: string;\n  update(): void;\n}\nfunction act() {\n  for (const model of list) {\n    const title = model.name;\n  }\n}\n")
+    let list = local_symbols(source, "test.ts")
+    assert list.len() == 6
+    assert list[0].title == "Model" && list[1].title == "name" && list[1].level == 1
+    assert list[1].container == "Model" && list[1].pos.column == 12 && list[2].detail == "method"
+    assert list[3].title == "act" && list[4].title == "model" && list[4].container == "act"
+    assert list[5].title == "title" && list[5].container == "act"
+    let md = local_symbols(editor.Buffer.new("# Docs\n~~~js\n# fake\n~~~\n## Test\n### More\n# Last"), "notes.md")
+    assert md.len() == 4 && md[2].level == 2 && md[3].level == 0
+}
+
+test "Ctrl+T, # and file@symbol navigate indexed and unsaved symbols, obey ignore patterns and collapse nested outline nodes" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-symbols")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "first.ts"), b"interface A {\n  name: string;\n}\n")?
+        std.sys.Fs.write(join(root, "second.ts"), b"export function runBuild() {}")?
+        std.sys.Fs.write(join(root, "ignored.ts"), b"function runBuildOld() {}")?
+        std.sys.Fs.write(join(root, ".gitignore"), b"ignored.ts\n")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(join(root, "first.ts"))
+        assert s.outline_rows().len() == 2
+        s.command(.CollapseSymbol(0))
+        assert s.outline_rows().len() == 1
+        s.command(.CollapseSymbol(0))
+        s.on_text("function unsaved() {}\n")
+        s.on_key(.Char { ch: 116 }, ui.Mods { cmd: true })
+        assert s.mode == .AllSymbols
+        for _ in 0..20u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.symbols.items.len() == 4
+        s.on_text("runBuild")
+        assert s.choices.len() == 1 && s.choices[0].title == "runBuild"
+        s.accept(0)
+        assert s.tabs[s.active].name == "second.ts" && s.tabs[s.active].model.position().column == 17
+        s.command(.QuickOpen)
+        s.on_text("#unsaved")
+        assert s.mode == .AllSymbols && s.choices.len() == 1
+        s.accept(0)
+        assert s.tabs[s.active].name == "first.ts" && s.tabs[s.active].model.position().column == 10
+        s.command(.QuickOpen)
+        s.on_text("first@name")
+        s.accept(0)
+        assert s.mode == .Normal && s.tabs[s.active].model.position().line == 3
+    }
+}

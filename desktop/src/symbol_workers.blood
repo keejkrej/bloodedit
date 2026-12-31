@@ -1,0 +1,72 @@
+namespace bloodedit
+
+fn symbol_candidate(path: str) -> bool {
+    let kind = ext(path)
+    if kind == "json" || kind == "jsonc" { return false }
+    kind == "blood" || kind == "md" || kind == "mdx" || !(syntax.lang_from_name(kind) is .Plain)
+}
+
+fn read_symbols(mut file: ScanFile) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file.path, SYMBOL_BYTES) ?? return
+    let source = editor.decode(bytes.view_of(), .LF) ?? return
+    let b = editor.Buffer.new(source.text)
+    file.matches = local_symbols(b, file.path)
+}
+
+// Ctrl+T shares the bounded search pool and uses a separate generation so
+// the sidebar, a Search Editor and the symbol picker can run concurrently.
+fn Workbench.queue_symbols(mut s: Workbench, requests: std.sync.Channel<ScanRequest>) {
+    if s.work.symbols.items.len() >= SYMBOL_LIMIT || s.work.symbols.next >= s.work.files.len() { return }
+    if s.work.symbols.epoch == 0 {
+        s.io.epoch += 1
+        s.work.symbols.epoch = s.io.epoch
+    }
+    let limit = if s.searches.is_empty() && !s.work.scanning() { SEARCH_QUEUE } else { SEARCH_QUEUE / 2 }
+    let stop = std.num.min(s.work.symbols.next + 512, s.work.files.len())
+    while s.io.pending < limit && s.work.symbols.next < stop {
+        let files: Vec<ScanFile> = []
+        while files.len() < 3 && s.work.symbols.next < stop {
+            let i = s.work.symbols.next
+            s.work.symbols.next += 1
+            if !symbol_candidate(s.work.files[i]) { continue }
+            let path = s.work.path(i, s.tree.root)
+            if s.work.symbols.opened.contains(git_key(path)) { continue }
+            files.push(ScanFile { path: move path, rel: s.work.files[i].clone() })
+        }
+        if files.is_empty() { break }
+        let _ = requests.send(ScanRequest { epoch: s.work.symbols.epoch, symbols: true,
+            options: editor.FindOptions {}, term: "", files: move files })
+        s.work.symbols.outstanding += 1
+        s.io.pending += 1
+    }
+}
+
+fn Workbench.receive_symbols(mut s: Workbench, move answer: ScanReply) {
+    if answer.epoch != s.work.symbols.epoch || s.work.symbols.outstanding == 0 { return }
+    s.work.symbols.outstanding -= 1
+    for file in answer.files {
+        if s.work.symbols.items.len() >= SYMBOL_LIMIT { break }
+        s.work.symbols.add(file.path, file.rel, file.matches)
+    }
+}
+
+fn Workbench.refresh_symbols(mut s: Workbench, wait: bool) {
+    let n = s.work.symbols.items.len()
+    let shown = s.work.symbols.shown
+    if n == shown || (s.index_busy() && (wait || (shown > 0 && n < shown + 128))) { return }
+    s.work.symbols.shown = n
+    s.refilter_symbols()
+}
+
+fn Workbench.refilter_symbols(mut s: Workbench) {
+    let previous: Option<Choice> = if s.selected > 0 && s.selected < s.choices.len() { .Some(s.choices[s.selected].clone()) } else { .None }
+    s.filter_choices(false)
+    if previous is .Some(entry) {
+        for i in 0..s.choices.len() {
+            if s.choices[i].path == entry.path && s.choices[i].pos == entry.pos {
+                s.select_choice(i)
+                break
+            }
+        }
+    }
+}

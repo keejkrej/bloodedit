@@ -1,0 +1,116 @@
+namespace bloodedit
+
+// Resolve at most 32 distinct local images in the containing workspace. The
+// preview retains headers only. Read and decode pixels as images enter view.
+const MD_IMAGE_LIMIT: u64 = 32
+const MD_IMAGE_BYTES: u64 = 16777216
+const MD_IMAGE_PIXELS: u64 = 8388608
+
+@derive(Copy)
+struct MdEmbedded {
+    slot: u64
+    width: f32
+    height: f32
+}
+
+struct MdAsset {
+    uri: str
+    path: str
+    stamp: Option<FileMark> = .None
+    version: u64 = 0
+    picture: Option<Picture> = .None
+}
+
+fn Workbench.media_version(s: Workbench, path: str) -> u64 {
+    if ext(path) == "svg" && s.doc_index(0, path) is .Some(i) { return s.tabs[i].model.version + 1 }
+    0
+}
+
+fn MdAsset.modified(asset: MdAsset, s: Workbench, poll: bool) -> bool needs { std.sys.Fs } {
+    if asset.path.is_empty() { return false }
+    if asset.version != s.media_version(asset.path) { return true }
+    poll && file_stamp(asset.path) != asset.stamp
+}
+
+fn MdAsset.svg_source(asset: MdAsset, s: Workbench) -> Option<str> needs { std.sys.Fs } {
+    if asset.version > 0 {
+        let i = s.doc_index(0, asset.path) ?? return .None
+        if s.tabs[i].model.version + 1 != asset.version || s.tabs[i].model.buffer.len() > SVG_BYTES { return .None }
+        return .Some(s.tabs[i].model.buffer.text())
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(asset.path, SVG_BYTES) ?? return .None
+    (try bytes.to_str()).ok()
+}
+
+fn MdAsset.header(asset: MdAsset, s: Workbench) -> Option<Picture> needs { std.sys.Fs } {
+    if ext(asset.path) == "svg" {
+        let text = asset.svg_source(s) ?? return .None
+        return svg_picture(text, asset.version)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(asset.path, MD_IMAGE_BYTES) ?? return .None
+    let info = image.inspect(bytes.view_of(), image.Caps { max_pixels: MD_IMAGE_PIXELS, max_chunks: 4096 }) ?? return .None
+    if info.w == 0 || info.h == 0 { return .None }
+    .Some(Picture { width: info.w.to_u64(), height: info.h.to_u64(), alpha: info.has_alpha })
+}
+
+fn MdAsset.decode(asset: MdAsset, s: Workbench, pic: Picture, mut pixels: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if asset.modified(s, true) { return false }
+    if pic.vector {
+        let text = asset.svg_source(s) ?? return false
+        return vector_pixels(pic, text, 1, mut pixels)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(asset.path, MD_IMAGE_BYTES) ?? return false
+    let info = image.decode_into(bytes.view_of(), image.Caps { max_pixels: MD_IMAGE_PIXELS, max_chunks: 4096 }, mut pixels) ?? return false
+    info.w.to_u64() == pic.width && info.h.to_u64() == pic.height && pixels.len() == pic.width * pic.height * 4
+}
+
+fn Workbench.place_images(s: Workbench, file: str, mut blocks: Vec<MdBlock>, previous: [MdAsset]) -> Vec<MdAsset> needs { std.sys.Fs } {
+    let list: Vec<MdAsset> = []
+    if file.is_empty() { return move list }
+    let budget = MD_IMAGE_BYTES
+    let known: Map<str, u64> = Map.new()
+    for i in 0..blocks.len() {
+        for j in 0..blocks[i].runs.len() {
+            if blocks[i].runs[j].image_url.is_empty() { continue }
+            let uri = blocks[i].runs[j].image_url.clone()
+            let slot = known.lookup(uri) ?? list.len()
+            if slot == list.len() {
+                if slot >= MD_IMAGE_LIMIT { continue }
+                let path = markdown_path(file, uri.split("#")[0], s.tree) ?? ""
+                let asset = MdAsset { uri: uri.clone(), path: move path }
+                if !asset.path.is_empty() && (picture_path(asset.path) || ext(asset.path) == "svg") {
+                    asset.stamp = file_stamp(asset.path)
+                    asset.version = s.media_version(asset.path)
+                    let length = if asset.stamp is .Some(mark) { mark.length } else { 0u64 }
+                    if length <= budget && (asset.stamp.is_some() || asset.version > 0) {
+                        budget -= length
+                        for old in previous {
+                            if old.path == asset.path && old.stamp == asset.stamp && old.version == asset.version {
+                                asset.picture = old.picture
+                                break
+                            }
+                        }
+                        if asset.picture.is_none() { asset.picture = asset.header(s) }
+                    }
+                } else { asset.path = "" }
+                list.push(move asset)
+                known.insert(move uri, slot)
+            }
+            if list[slot].picture is .Some(pic) {
+                blocks[i].runs[j].embedded = .Some(MdEmbedded { slot, width: pic.width.to_f32(), height: pic.height.to_f32() })
+            }
+        }
+    }
+    move list
+}
+
+// Both the native renderer and the texture cache use this vertical crop. It
+// prevents a partially visible image from covering the tabs or the status bar.
+fn markdown_crop(box: ui.Rect, offset: f32, height: f32, pic: Picture) -> Option<PhotoCrop> {
+    let top = box.y - offset
+    if box.h <= 0.0 || top >= height || top + box.h <= 0.0 || height <= 0.0 { return .None }
+    let scale = pic.height.to_f32() / box.h
+    let a = std.num.min(pic.height - 1, std.f32.round(std.f32.max(0.0, -top) * scale).to_u64())
+    let b = std.num.min(pic.height, std.f32.round(std.f32.max(0.0, height - top) * scale).to_u64())
+    .Some(PhotoCrop { y: a, w: pic.width, h: std.num.max(1u64, b.saturating_sub(a)) })
+}

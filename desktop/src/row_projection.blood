@@ -1,0 +1,148 @@
+namespace bloodedit
+
+// Identity runs need no storage. Keep an entry only at a wrap or a collapsed
+// range so model lines and visible rows can be mapped in either direction.
+@derive(Copy)
+struct RowBreak {
+    line: u64
+    last: u64
+    row: u64
+    bands: u64
+}
+
+struct RowProjection {
+    breaks: Vec<RowBreak> = []
+    document: u64 = 0
+    revision: u64 = 0
+    stamp: Option<FileMark> = .None
+    length: u64 = 0
+    lines: u64 = 0
+    columns: u64 = 0
+    tabs: u64 = 0
+    hints: u64 = 0
+    swatch: f32 = 0.0
+    hint_gap: f32 = 0.0
+    cell: f32 = 0.0
+    folds: Vec<editor.Fold> = []
+    reached: u64 = 0
+}
+
+fn RowProjection.row(m: RowProjection, line: u64, sub: u64 = 0) -> u64 {
+    let a = 0u64
+    let b = m.breaks.len()
+    while a < b {
+        let middle = a + (b - a) / 2
+        if m.breaks[middle].line <= line { a = middle + 1 } else { b = middle }
+    }
+    if a == 0 { return line }
+    let item = m.breaks[a - 1]
+    if line <= item.last { item.row + std.num.min(sub, item.bands - 1) }
+    else { item.row + item.bands + (line - item.last - 1) }
+}
+
+fn RowProjection.location(m: RowProjection, row: u64) -> ViewState {
+    let a = 0u64
+    let b = m.breaks.len()
+    while a < b {
+        let middle = a + (b - a) / 2
+        if m.breaks[middle].row <= row { a = middle + 1 } else { b = middle }
+    }
+    if a == 0 { return ViewState { top: row } }
+    let item = m.breaks[a - 1]
+    let delta = row - item.row
+    if delta < item.bands { ViewState { top: item.line, sub: delta } }
+    else { ViewState { top: item.last + 1 + (delta - item.bands) } }
+}
+
+fn RowProjection.total(m: RowProjection, n: u64) -> u64 { m.row(n + 1) - 1 }
+
+fn RowProjection.contains(m: RowProjection, line: u64) -> bool {
+    if m.folds.is_empty() { return true }
+    m.location(m.row(line)).top == line
+}
+
+fn RowProjection.matches(m: RowProjection, tab: Tab, l: Layout, width: u64) -> bool {
+    if m.document != tab.document_id || m.revision != tab.model.version || m.length != tab.model.buffer.len() ||
+        m.stamp != tab.stamp || m.columns != width || m.tabs != tab.model.tab_size || m.lines != tab.model.buffer.lines() ||
+        m.hints != tab.inlays.serial || m.swatch != l.swatch || m.hint_gap != l.hint_gap || m.cell != l.cell ||
+        m.folds.len() != tab.model.folds.len() { return false }
+    for i in 0..m.folds.len() {
+        if m.folds[i] != tab.model.folds[i] { return false }
+    }
+    true
+}
+
+fn fold_before(a: editor.Fold, b: editor.Fold) -> Ordering {
+    if a.first == b.first { b.last.cmp(a.last) } else { a.first.cmp(b.first) }
+}
+
+fn RowProjection.update(mut m: RowProjection, tab: Tab, l: Layout, wrap: bool, complete: bool) -> bool {
+    if (!wrap || tab.model.buffer.len() == 0) && tab.model.folds.is_empty() ||
+        tab.picture.is_some() || tab.markdown.is_some() || tab.preferences.is_some() || tab.extension.is_some() {
+        if m.document == 0 { return false }
+        m = RowProjection {}
+        return true
+    }
+    let width = if wrap { l.columns } else { 0u64 }
+    if !m.matches(tab, l, width) {
+        m = RowProjection {
+            document: tab.document_id, revision: tab.model.version, stamp: tab.stamp,
+            length: tab.model.buffer.len(), lines: tab.model.buffer.lines(), columns: width, tabs: tab.model.tab_size,
+            folds: tab.model.folds.clone(), swatch: l.swatch, hint_gap: l.hint_gap, cell: l.cell, hints: tab.inlays.serial
+        }
+    }
+    if m.reached >= m.lines { return false }
+    let ordered = m.folds.clone()
+    ordered.sort_by(fold_before)
+    let i = 0u64
+    let n = m.reached + 1
+    let r = m.row(n)
+    let bytes = 0u64
+    let scanned = 0u64
+    while n <= m.lines {
+        while i < ordered.len() && ordered[i].first < n { i += 1 }
+        // Unwrapped documents can skip every identity run without reading it.
+        if !wrap {
+            if i == ordered.len() { m.reached = m.lines; break }
+            r += ordered[i].first - n
+            n = ordered[i].first
+            if n > m.lines { m.reached = m.lines; break }
+        }
+        let last = n
+        while i < ordered.len() && ordered[i].first <= last {
+            last = std.num.min(m.lines, std.num.max(last, ordered[i].last))
+            i += 1
+        }
+        let bands = 1u64
+        if wrap {
+            let size = tab.model.buffer.end(n) - tab.model.buffer.start(n)
+            bytes += size
+            if size > 0 && (size * tab.model.tab_size > width || tab.decorated(l)) {
+                bands = tab.lines_at(n, l, true, 0).len()
+            }
+        }
+        if n != last || bands > 1 { m.breaks.push(RowBreak { line: n, last, row: r, bands }) }
+        m.reached = last
+        n = last + 1
+        r += bands
+        scanned += 1
+        if !complete && (bytes >= 65536 || scanned >= 2048) { break }
+    }
+    true
+}
+
+fn Workbench.refresh_rows(mut s: Workbench) -> bool {
+    if !s.has_file() || s.welcome { return false }
+    let l = s.dimensions()
+    let a = s.active
+    let _ = s.doc_key(a)
+    let wrap = s.wrapped(s.tabs[a])
+    let changed = s.projections[0].update(s.tabs[a], l, wrap, s.render)
+    if s.split is .Some(i) && i < s.tabs.len() && l.other.w > 0.0 {
+        let _ = s.doc_key(i)
+        let secondary = s.inactive_layout(l)
+        let other_wrap = s.wrapped(s.tabs[i])
+        if s.projections[1].update(s.tabs[i], secondary, other_wrap, s.render) { changed = true }
+    }
+    changed
+}

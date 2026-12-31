@@ -1,0 +1,119 @@
+namespace bloodedit
+
+fn Explorer.select_one(mut tree: Explorer, path: str) {
+    tree.selection = Set.new()
+    tree.anchor = path.clone()
+    tree.selected = path.clone()
+}
+
+fn Explorer.is_chosen(tree: Explorer, path: str) -> bool {
+    if tree.selection.is_empty() { return tree.selected == path }
+    tree.selection.contains(path)
+}
+
+fn Explorer.has_many(tree: Explorer) -> bool { tree.selection.len() > 1 }
+
+fn Explorer.choose(mut tree: Explorer, index: u64, range: bool, additive: bool) {
+    if index >= tree.rows.len() { return }
+    let path = tree.rows[index].path.clone()
+    if !range && !additive { tree.select_one(path); return }
+    if tree.anchor.is_empty() { tree.anchor = tree.selected.clone() }
+    if range {
+        let start = for i in 0..tree.rows.len() {
+            if tree.rows[i].path == tree.anchor { break i }
+        } else { index }
+        if !additive { tree.selection = Set.new() }
+        for j in std.num.min(index, start)..std.num.max(index, start) + 1 {
+            let item = tree.rows[j].path
+            if !tree.guards_root(item) { let _ = tree.selection.insert(item.clone()) }
+        }
+        if tree.anchor.is_empty() { tree.anchor = path.clone() }
+        tree.selected = path.clone()
+    } else {
+        if tree.selection.is_empty() && !tree.selected.is_empty() && !tree.guards_root(tree.selected) {
+            let _ = tree.selection.insert(tree.selected.clone())
+        }
+        if !tree.selection.remove(path) && !tree.guards_root(path) { let _ = tree.selection.insert(path.clone()) }
+        tree.selected = if tree.selection.contains(path) { path.clone() } else {
+            for entry in tree.rows {
+                if tree.selection.contains(entry.path) { break entry.path.clone() }
+            } else { "" }
+        }
+        tree.anchor = tree.selected.clone()
+    }
+    if tree.selection.len() == 1 && tree.selection.contains(tree.selected) { tree.selection = Set.new() }
+}
+
+// Take rows in display order. Copy/move/recycle process an entire directory
+// only once even if its visible children were selected too.
+fn Explorer.selected_files(tree: Explorer, parents_only: bool) -> Vec<str> {
+    let paths: Vec<str> = []
+    let skip = false
+    let level: u64 = 0
+    for row in tree.rows {
+        if skip && row.depth > level { continue }
+        skip = false
+        if !tree.is_chosen(row.path) || tree.guards_root(row.path) { continue }
+        paths.push(row.path.clone())
+        if row.dir && parents_only { skip = true; level = row.depth }
+    }
+    move paths
+}
+
+fn Explorer.choose_all(mut tree: Explorer) {
+    tree.selection = Set.new()
+    tree.selected = ""
+    for entry in tree.rows {
+        if tree.guards_root(entry.path) { continue }
+        if tree.selected.is_empty() { tree.selected = entry.path.clone() }
+        let _ = tree.selection.insert(entry.path.clone())
+    }
+    tree.anchor = tree.selected.clone()
+}
+
+fn Explorer.prune_selection(mut tree: Explorer) {
+    if tree.selection.is_empty() { return }
+    let chosen = Set.new<str>()
+    let next = ""
+    for row in tree.rows {
+        if !tree.selection.contains(row.path) { continue }
+        if next.is_empty() { next = row.path.clone() }
+        let _ = chosen.insert(row.path.clone())
+    }
+    if !chosen.contains(tree.selected) { tree.selected = next.clone() }
+    if !chosen.contains(tree.anchor) { tree.anchor = tree.selected.clone() }
+    tree.selection = move chosen
+}
+
+fn Workbench.tree_paths(mut s: Workbench, relative: bool) needs { ui.WindowHost } {
+    let paths = s.tree.selected_files(false)
+    let text = ""
+    for path in paths {
+        if !text.is_empty() { text.push(if std.os.target() is .Windows { "\r\n" } else { "\n" }) }
+        text.push(if relative { s.tree.relative(path) } else { path.clone() })
+    }
+    if !text.is_empty() { let _ = s.clip_write(text, false) }
+}
+
+@derive(Copy, Eq)
+enum OpenGroup { Active, Other, NewLeft, NewRight }
+
+// Switching groups reveals the active editor in the tree. Capture every
+// selected path first, so that reveal cannot change the pending drop.
+fn Workbench.open_selection(mut s: Workbench, group: OpenGroup = .Active) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for row in s.tree.rows {
+        if !row.dir && s.tree.is_chosen(row.path) { files.push(row.path.clone()) }
+    }
+    if files.len() > 100 { s.notice("Select up to 100 files to open."); return }
+    if files.is_empty() { return }
+    s.remember()
+    if group == .Other { s.other_group() }
+    let old = s.active
+    let create = (group == .NewLeft || group == .NewRight) && s.split.is_none() && s.has_file()
+    for path in files {
+        if s.open_file(path) && create && s.split.is_none() {
+            s.create_group(old, group == .NewRight)
+        }
+    }
+}

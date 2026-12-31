@@ -1,0 +1,250 @@
+namespace bloodedit
+
+fn Repository.source_area(r: Repository, side: ui.Rect) -> ui.Rect {
+    let extra = if r.view.repositories { 54.0f32 } else { 0.0f32 }
+    rect(side.x, side.y + extra, side.w, side.h - extra)
+}
+
+fn Repository.graph_y(r: Repository, area: ui.Rect) -> f32 {
+    let bottom = area.y + area.h
+    if !r.view.graph_visible { return bottom }
+    if r.view.folded { return bottom - 30.0 }
+    if !r.view.changes { return area.y + 34.0 }
+    if r.view.collapsed { return area.y + 62.0 }
+    let field = commit_field(area, r.message)
+    std.f32.min(bottom - 29.0, std.f32.max(field.y + field.h + 27.0, area.y + std.f32.round(area.h * r.view.split) + 1.0))
+}
+
+fn Repository.visible_rows(r: Repository) -> u64 {
+    let staged = r.staged()
+    let working = r.changes.len().saturating_sub(staged + r.unmerged)
+    let count = if staged > 0 { 1u64 } else { 0u64 }
+    if r.unmerged > 0 {
+        count += 1
+        if r.merge_expanded { count += r.unmerged }
+    }
+    if working > 0 || r.unmerged > 0 { count += 1 }
+    if r.view.staged { count += staged }
+    if r.view.working { count += working }
+    count
+}
+
+fn Repository.source_row(r: Repository, n: u64, staged: u64) -> Action {
+    let i = n
+    if staged > 0 {
+        if i == 0 { return .SourceGroup(true) }
+        i -= 1
+        if r.view.staged {
+            if i < staged { return .Diff(i) }
+            i -= staged
+        }
+    }
+    if staged == r.changes.len() { return .None }
+    if r.unmerged > 0 {
+        if i == 0 { return .MergeGroup }
+        i -= 1
+        if r.merge_expanded {
+            if i < r.unmerged { return .Diff(staged + i) }
+            i -= r.unmerged
+        }
+    }
+    if i == 0 { return .SourceGroup(false) }
+    let first = staged + r.unmerged
+    if r.view.working && first + i <= r.changes.len() { .Diff(first + i - 1) } else { .None }
+}
+
+fn source_capacity(h: f32) -> u64 { std.num.max(1u64, (std.f32.max(1.0, h) / ROW).to_u64()) }
+
+fn Repository.scroll_source(mut r: Repository, side: ui.Rect, y: f32, amount: f32) {
+    let area = r.source_area(side)
+    let split = r.graph_y(area)
+    if y >= split {
+        let cap = source_capacity(area.y + area.h - split - 30.0)
+        r.view.graph.top = shift_index(r.view.graph.top, amount, r.view.graph.count().saturating_sub(cap))
+    } else {
+        let field = commit_field(area, r.message)
+        let cap = source_capacity(split - field.y - field.h - 4.0)
+        r.top = shift_index(r.top, amount, r.visible_rows().saturating_sub(cap))
+    }
+}
+
+fn Workbench.source_action(mut s: Workbench, a: Action) needs { std.sys.Fs } {
+    match a {
+        .SourceChanges => {
+            s.repo.view.changes = !s.repo.view.changes
+            if !s.repo.view.changes { s.repo.view.graph_visible = true }
+        }
+        .SourceRepos => s.repo.view.repositories = !s.repo.view.repositories
+        .SourceGraph => {
+            s.repo.view.graph_visible = !s.repo.view.graph_visible
+            if !s.repo.view.graph_visible { s.repo.view.changes = true } else { s.repo.read_graph() }
+        }
+        .GraphFold => s.repo.view.folded = !s.repo.view.folded
+        .SourceFold => s.repo.view.collapsed = !s.repo.view.collapsed
+        .MergeGroup => { s.repo.merge_expanded = !s.repo.merge_expanded; s.repo.top = 0 }
+        .SourceGroup(staged) => {
+            if staged { s.repo.view.staged = !s.repo.view.staged }
+            else { s.repo.view.working = !s.repo.view.working }
+            s.repo.top = 0
+        }
+        .GraphHome => {
+            s.repo.view.graph_visible = true
+            s.repo.view.folded = false
+            s.repo.view.graph.top = 0
+            s.repo.read_graph()
+        }
+        .GraphCommit(i) => {
+            let root = s.repo.root.clone()
+            if !s.repo.view.graph.toggle(root, i) { s.notice("Cannot read the changes in this commit.") }
+            else if s.repo.view.graph.files.is_empty() && s.repo.view.graph.opened.is_some() {
+                s.notice("No changes against the first parent.")
+            }
+        }
+        .GraphFile(i) => if !s.graph_file(i) { s.notice("Cannot compare this revision as text.") }
+        _ => {}
+    }
+}
+
+fn Repository.measure_source(mut r: Repository, mut meter: TextMeter, side: ui.Rect) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let count = source_capacity(side.h) + 2
+    let staged = r.staged()
+    let first = std.num.min(r.top, r.visible_rows().saturating_sub(count))
+    for k in first..std.num.min(r.visible_rows(), r.top + count) {
+        let .Diff(i) = r.source_row(k, staged) else { continue }
+        if r.changes[i].width > 0.0 { continue }
+        let w = meter.measure(base(r.changes[i].rel), 13.0, ui.FACE_REGULAR)
+        r.changes[i].width = std.f32.max(1.0, w)
+        changed = true
+    }
+    let start = std.num.min(r.view.graph.top, r.view.graph.count().saturating_sub(count))
+    for n in start..std.num.min(r.view.graph.count(), r.view.graph.top + count) {
+        let .GraphCommit(i) = r.view.graph.row(n) else { continue }
+        if r.view.graph.items[i].width > 0.0 { continue }
+        let face = if i == 0 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        let width = meter.measure(r.view.graph.items[i].subject, 13.0, face)
+        r.view.graph.items[i].width = std.f32.max(1.0, width)
+        changed = true
+    }
+    changed
+}
+
+fn source_color(t: Theme, code: str) -> u32 {
+    match code {
+        "!" => t.error
+        "A" | "U" => if t.light { 0x228945u32 } else { 0x4d9366u32 }
+        "D" => t.error
+        _ => if t.light { 0x895503u32 } else { 0xb8915eu32 }
+    }
+}
+
+fn source_heading(mut p: Surface, at: ui.Rect, title: str, action: Action, collapsed: bool) {
+    let t = p.t
+    p.icon(rect(at.x + 10.0, at.y, 18.0, at.h), if collapsed { "chevron-right" } else { "chevron-down" }, t.text, 14.0)
+    p.text(rect(at.x + 29.0, at.y, at.w - 39.0, at.h), title, t.text, 12.0, ui.FACE_SEMIBOLD)
+    p.target(at, action)
+}
+
+fn draw_change_group(s: Workbench, at: ui.Rect, staged: bool, count: u64, mut p: Surface, conflicts: bool = false) {
+    let t = p.t
+    let expanded = if conflicts { s.repo.merge_expanded } else if staged { s.repo.view.staged } else { s.repo.view.working }
+    let action: Action = if conflicts { .MergeGroup } else { .SourceGroup(staged) }
+    let over = s.hover == action || (!conflicts && s.hover == .StageGroup(staged))
+    let right = at.x + at.w
+    let row = rect(at.x + 6.0, at.y, at.w - 12.0, ROW)
+    if over { p.box(row, t.hover, 4.0) }
+    p.target(row, action)
+    p.icon(rect(at.x + 15.0, at.y, 18.0, ROW), if expanded { "chevron-down" } else { "chevron-right" }, t.text, 14.0)
+    p.text(rect(at.x + 35.0, at.y, at.w - 88.0, ROW), if conflicts { "Merge Changes" } else if staged { "Staged Changes" } else { "Changes" }, t.text)
+    if over && !conflicts {
+        p.button(rect(right - 58.0, at.y, 21.0, ROW), if staged { "remove" } else { "add" }, .StageGroup(staged))
+    }
+    let w = if count < 10 { 19.0f32 } else { 26.0f32 }
+    let badge = rect(right - 13.0 - w, at.y + 2.0, w, 18.0)
+    p.box(badge, t.accent, 9.0)
+    p.text(badge, "$count", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+}
+
+fn draw_change_row(s: Workbench, at: ui.Rect, i: u64, mut p: Surface) {
+    let t = p.t
+    let change = s.repo.changes[i]
+    let right = at.x + at.w
+    let over = s.hover == .Diff(i) || s.hover == .Stage(i) || s.hover == .ChangeFile(i)
+    let selected = s.repo.view.active == change.rel && s.repo.view.active_staged == change.staged
+    let row = rect(at.x + 6.0, at.y, at.w - 12.0, ROW)
+    if selected || over { p.box(row, if selected { t.selected } else { t.hover }, 4.0) }
+    p.target(row, .Diff(i))
+    let label = base(change.rel)
+    let text_w = if change.width > 0.0 { change.width } else { editor.display_width(label, 4).to_f32() * 6.6 }
+    let stop = right - if over || selected { 79.0f32 } else { 33.0f32 }
+    let w = std.f32.min(text_w + 6.0, stop - at.x - 43.0)
+    p.file(at.x + 23.0, at.y, ROW, label)
+    p.text(rect(at.x + 43.0, at.y, w, ROW), label, t.text)
+    if change.rel.len() > label.len() {
+        p.text(rect(at.x + 43.0 + w, at.y, stop - at.x - 43.0 - w, ROW), parent(change.rel), t.secondary, 11.0)
+    }
+    if over || selected {
+        if change.code != "D" { p.button(rect(right - 76.0, at.y, 20.0, ROW), "go-to-file", .ChangeFile(i)) }
+        p.button(rect(right - 55.0, at.y, 20.0, ROW), if change.staged { "remove" } else { "add" }, .Stage(i))
+    }
+    if change.code == "!" { p.text(rect(right - 42.0, at.y, 29.0, ROW), s.conflict_label(clean(join(s.repo.root, change.rel))), t.error, 11.0, ui.FACE_SEMIBOLD, .Right) }
+    else { p.text(rect(right - 31.0, at.y, 18.0, ROW), change.code, source_color(t, change.code), 11.0, ui.FACE_SEMIBOLD, .Center) }
+}
+
+fn draw_source(s: Workbench, side: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let x = side.x
+    let right = x + side.w
+    let top = side.y
+    p.text(rect(x + 13.0, top, side.w - 60.0, 34.0), "Source Control", t.text, 13.0, ui.FACE_SEMIBOLD)
+    p.button(rect(right - 27.0, top + 6.0, 22.0, 22.0), "ellipsis", .Menu(24))
+    if !s.repo.ready {
+        p.text(rect(x + 15.0, top + 48.0, side.w - 31.0, ROW), if s.repo.error.is_empty() { "Reading repository..." } else { s.repo.error.clone() }, t.secondary)
+        dialog_button(mut p, rect(x + 20.0, top + 86.0, side.w - 40.0, 28.0), "Open Folder", .Folder, true)
+        return
+    }
+    if s.repo.view.repositories {
+        source_heading(mut p, rect(x, top + 34.0, side.w, 26.0), "Repositories", .SourceRepos, false)
+        p.icon(rect(x + 16.0, top + 60.0, 18.0, ROW), "repo", t.secondary)
+        p.text(rect(x + 39.0, top + 60.0, side.w * 0.47, ROW), base(s.repo.root), t.text)
+        p.text(rect(x + side.w * 0.55, top + 60.0, side.w * 0.42, ROW), s.repo.branch, t.secondary, 12.0)
+        p.box(rect(x + 10.0, top + 87.0, side.w - 20.0, 1.0), t.border)
+    }
+    let area = s.repo.source_area(side)
+    let bottom = s.repo.graph_y(area)
+    if s.repo.view.changes {
+        let y = area.y + 34.0
+        source_heading(mut p, rect(x, y, area.w, 27.0), "Changes", .SourceFold, s.repo.view.collapsed)
+        p.button(rect(right - 79.0, y + 2.0, 22.0, 22.0), "check", .PrepareCommit)
+        p.button(rect(right - 55.0, y + 2.0, 22.0, 22.0), "refresh", .RefreshSource)
+        p.button(rect(right - 31.0, y + 2.0, 22.0, 22.0), "ellipsis", .Menu(25))
+        if !s.repo.view.collapsed {
+            y = draw_message(s, area, mut p)
+            let count = s.repo.visible_rows()
+            let capacity = source_capacity(bottom - y)
+            let first = std.num.min(s.repo.top, count.saturating_sub(capacity))
+            let staged = s.repo.staged()
+            for n in first..std.num.min(count, first + capacity) {
+                if y + ROW > bottom { break }
+                let row = rect(x, y, area.w, ROW)
+                match s.repo.source_row(n, staged) {
+                    .MergeGroup => draw_change_group(s, row, false, s.repo.unmerged, mut p, true)
+                    .SourceGroup(index) => draw_change_group(s, row, index, if index { staged } else { s.repo.changes.len().saturating_sub(staged + s.repo.unmerged) }, mut p)
+                    .Diff(i) => draw_change_row(s, row, i, mut p)
+                    _ => {}
+                }
+                y += ROW
+            }
+        }
+    }
+    if s.repo.view.graph_visible { draw_graph(s, area, bottom, mut p) }
+}
+
+fn git_label(t: Theme, code: str) -> u32 {
+    match code {
+        "!" => t.error
+        "A" | "U" => if t.light { 0x228945u32 } else { 0x73c991u32 }
+        "M" | "R" => if t.light { 0x895503u32 } else { 0xe2c08du32 }
+        "D" => t.error, _ => t.text
+    }
+}

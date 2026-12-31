@@ -1,0 +1,79 @@
+namespace bloodedit
+
+const SEARCH_HEADER: f32 = 53.0
+
+fn document_field(l: Layout, field: u64) -> ui.Rect {
+    let a = l.area
+    let y = a.y + TABS + 7.0
+    if field == 1 { return rect(a.x + a.w - 85.0, y, 49.0, 27.0) }
+    rect(a.x + 19.0, y, a.w - 109.0, 27.0)
+}
+
+fn draw_document_header(s: Workbench, l: Layout, page: SearchPage, mut p: Surface, focused: bool) {
+    let t = p.t
+    let typing = s.mode == .SearchDocument && focused
+    let field = document_field(l, 0)
+    let context = document_field(l, 1)
+    if typing {
+        draw_field(mut p, field, s.prompt, "Search", "", s.input == 0, s.find_bad, 0, field_padding(.SearchDocument, 0, field.w))
+        draw_field(mut p, context, s.replacement, "", "", s.input == 1, false, 1)
+    } else {
+        draw_field(mut p, field, editor.Model.new(page.needle), "Search", "", false, false, 0, field_padding(.SearchDocument, 0, field.w))
+        draw_field(mut p, context, editor.Model.new("${page.context}"), "", "", false, false, 1)
+    }
+    p.target(field, .DocumentSearch(0))
+    p.target(context, .DocumentSearch(1))
+    let toggle = rect(l.area.x + l.area.w - 31.0, context.y + 3.0, 21.0, 21.0)
+    if page.enabled { p.box(toggle, t.selection, 4.0, t.focus) }
+    p.button(toggle, "list-flat", .DocumentContext)
+    draw_options(mut p, field, page.opts, true)
+    if !focused { p.target(rect(l.area.x, field.y, l.area.w, field.h), .SwitchGroup) }
+}
+
+fn search_line_tokens(page: SearchPage, line: u64, text: str, mut spans: Vec<syntax.Span>) {
+    if text.is_empty() || line >= page.lines.len() { return }
+    let link = page.lines[line]
+    if link.line == 0 {
+        spans.push(syntax.Span { start: 0, end: text.len(), tone: if link.file == 0 { .Plain } else { .Info } })
+        return
+    }
+    let n = std.num.min(link.prefix, text.len())
+    if link.file > 0 && link.file <= page.files.len() && text.is_char_boundary(n) {
+        let lexer = syntax.start(language(page.files[link.file - 1]))
+        syntax.lex_line(mut lexer, text[n..], mut spans)
+        for i in 0..spans.len() { spans[i].start += n; spans[i].end += n }
+    }
+    spans.insert(0, syntax.Span { start: 0, end: n, tone: .Number }) ?? ()
+}
+
+fn Workbench.document_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods, action: Action) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.focus_tree || !s.in_search_doc() { return false }
+    if s.mode == .SearchDocument {
+        if action == .Close || action == .Save || action == .Commands || action == .QuickOpen { return false }
+        if key == .Enter { s.run_document(false) }
+        else if key == .Tab { let field = 1 - s.input; s.focus_document(field) }
+        else if key == .Down && s.input == 0 { s.cancel() }
+        else if key == .Up || key == .Down {
+            let count = std.num.parse_u64(s.replacement.buffer.text()) ?? 1
+            let next = if key == .Up { std.num.min(20u64, count) + 1 } else { count.saturating_sub(1) }
+            s.replacement = editor.Model.new("$next")
+            s.run_document(false)
+        } else if mods.opt && key is .Char { ch } {
+            let name = std.text.lower(glyph(ch))
+            if name == "c" { s.document_option(0) }
+            if name == "w" { s.document_option(1) }
+            if name == "r" { s.document_option(2) }
+            if name == "l" { s.document_option(3) }
+        } else { s.field_key(key, mods) }
+        return true
+    }
+    if s.mode != .Normal { return false }
+    if key == .Enter || key == (ui.KeyIn.F { n: 12 }) {
+        let at = s.tabs[s.active].model.caret()
+        let _ = s.follow_search_link(at, mods.cmd)
+        return true
+    }
+    if key == (ui.KeyIn.F { n: 5 }) { s.run_document(false); return true }
+    if key == .Up && s.tabs[s.active].model.position().line == 1 && !mods.shift { s.focus_document(0); return true }
+    false
+}

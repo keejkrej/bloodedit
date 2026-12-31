@@ -1,0 +1,119 @@
+namespace bloodedit
+
+test "Markdown source and side preview follow the same unsaved model, scroll and double click" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 600.0 }
+        s.new_file()
+        s.tabs[0].name = "README.md"
+        let text = "# Notes\n\n[Next](#end)\n\n"
+        text.push("A paragraph.\n\n".repeat(75))
+        text.push("# End")
+        s.on_text(text)
+        s.tabs[0].model.navigate(.Top, false)
+        s.reveal()
+        s.on_key(.Char { ch: 118 }, ui.Mods { cmd: true, shift: true })
+        assert s.refresh_markdown() && !s.refresh_markdown() && s.tabs[0].markdown.is_some()
+        s.on_text("ignored")
+        s.on_key(.Backspace, ui.Mods {})
+        assert s.tabs[0].model.buffer.text() == text && s.tabs[0].model.dirty()
+        s.command(.MarkdownSource)
+        assert s.tabs[0].markdown.is_none() && s.tabs[0].model.caret() == 0
+        s.on_key(.Char { ch: 107 }, ui.Mods { cmd: true })
+        s.on_key(.Char { ch: 118 }, ui.Mods {})
+        assert s.refresh_markdown() && s.right && s.active == 1 && s.split == .Some(0)
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.area.x + 100.0, l.area.y + 75.0) == .MdBody(1)
+        let .Some(m) = s.tabs[1].markdown else { assert false; return }
+        assert m.side && m.page.regions.len() == 78 && m.offset == 0.0
+        let k = for i in 0..m.page.items.len() { if m.page.items[i].link == "#end" { break i } } else { m.page.items.len() }
+        assert k < m.page.items.len()
+        s.command(.MdLink(1, k))
+        assert s.other.top > 100 && !s.refresh_markdown()
+        s.on_key(.Home, ui.Mods {})
+        assert s.other.top == 1
+        s.pointer(.MdBody(1), l.area.x + 100.0, l.area.y + TABS + 66.0 + 18.0, 2, ui.Mods {}, .Left)
+        assert !s.right && s.active == 0 && s.tabs[0].model.position().line == 3
+        s.tabs[0].model.navigate(.Top, false)
+        s.on_text("## Draft\n\n")
+        assert s.refresh_markdown() && !s.refresh_markdown()
+        let .Some(m2) = s.tabs[1].markdown else { assert false; return }
+        assert m2.page.regions[0].anchor == "draft" && m2.version == s.tabs[0].model.version
+        s.scroll_editor(15.0, false)
+        assert s.refresh_markdown()
+        let .Some(m3) = s.tabs[1].markdown else { assert false; return }
+        assert m3.offset > 0.0 && m3.last_top == s.tabs[0].top
+        s.open_markdown(true)
+        assert s.tabs.len() == 2 && s.active == 1
+        s.command(.Close)
+        assert s.split.is_none() && s.tabs.len() == 1 && s.tabs[0].model.dirty()
+    }
+}
+
+test "Markdown links open workspace files and anchors and refuse commands and escaping paths" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-markdown")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "notes")
+        std.sys.Fs.create_dir(root)?
+        let file = join(root, "README.md")
+        let linked = join(root, "Other file.md")
+        std.sys.Fs.write(file, std.bytes.of_str("[Continue](Other%20file.md#here)"))?
+        std.sys.Fs.write(linked, std.bytes.of_str("# Intro\n\n## Here\n\nDone"))?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        for link in ["command:workbench.action", "file:///C:/Windows", "../escape.md", "/absolute", "%2e%2e/escape", "\\\\other\\share", "a%00.txt"] {
+            assert markdown_path(file, link, s.tree).is_none()
+        }
+        s.open_markdown(false)
+        assert s.refresh_markdown()
+        s.command(.MdLink(0, 0))
+        assert s.tabs.len() == 2 && same_path(s.tabs[s.active].path, linked)
+        assert s.tabs[s.active].model.position().line == 3
+    }
+}
+
+
+test "Markdown resolves only local images, shares duplicates and remeasures changed SVG buffers" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-preview-images")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let dir = join(home, "project")
+        std.sys.Fs.create_dir(dir)?
+        let image = join(dir, "badge v2.svg")
+        let md = join(dir, "README.md")
+        let src = "<svg width=\"80\" height=\"40\"><rect width=\"80\" height=\"40\" fill=\"#abcdef\"/></svg>"
+        std.sys.Fs.write(image, std.bytes.of_str(src))?
+        std.sys.Fs.write(join(home, "outside.svg"), std.bytes.of_str(src))?
+        let content = "![Badge](./badge%20v2.svg)\n\n[![Link image](./badge%20v2.svg)](#title)\n\n![outside](../outside.svg)\n\n![web](https://example.invalid/a.png)\n\n![missing](missing.svg)"
+        std.sys.Fs.write(md, std.bytes.of_str(content))?
+        let s = Workbench { width: 1000.0, height: 550.0 }
+        s.folder(dir)
+        assert s.open_file(md)
+        s.open_markdown(false)
+        assert s.refresh_markdown() && !s.refresh_markdown()
+        let .Some(first) = s.tabs[0].markdown else { assert false; return }
+        assert first.page.items[0].at.w == 80.0 && first.page.items[0].at.h == 40.0
+        assert first.page.items[0].embedded == .Some(0) && first.page.items[1].embedded == .Some(0)
+        assert first.page.items[1].link == "#title"
+        let images = 0u64
+        for row in first.page.items { if row.embedded.is_some() { images += 1 } }
+        assert images == 2
+        for a in first.assets { assert a.path.is_empty() || in_folder(a.path, dir) }
+        assert s.open_file(image)
+        s.command(.SvgSource)
+        s.command(.SelectAll)
+        s.on_text(src.replace("80", "120"))
+        s.activate(0)
+        assert s.refresh_markdown()
+        let .Some(last) = s.tabs[0].markdown else { assert false; return }
+        assert last.page.items[0].at.w == 120.0
+        assert !s.refresh_markdown()
+        let pic = Picture { width: 120, height: 80 }
+        let box = rect(0.0, 60.0, 60.0, 40.0)
+        assert markdown_crop(box, 80.0, 100.0, pic) == .Some(PhotoCrop { y: 40, w: 120, h: 40 })
+        assert markdown_crop(box, 0.0, 70.0, pic) == .Some(PhotoCrop { w: 120, h: 20 })
+        assert markdown_crop(box, 100.0, 100.0, pic).is_none()
+    }
+}

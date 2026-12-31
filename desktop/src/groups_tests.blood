@@ -1,0 +1,111 @@
+namespace bloodedit
+
+test "editor groups have independent tab strips and cycle only their own members" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1440.0, height: 900.0 }
+        s.new_file()
+        s.on_text("left")
+        s.new_file()
+        s.on_text("shared")
+        s.command(.Split)
+        assert s.right && s.group_members(false) == [0u64, 1] && s.group_members(true) == [1u64]
+        s.new_file()
+        s.on_text("right")
+        let l = s.dimensions()
+        let current = s.tab_slots(l)
+        let passive = s.tab_slots(l, true)
+        assert current.len() == 2 && current[0].index == 1 && current[1].index == 2
+        assert passive.len() == 2 && passive[0].index == 0 && passive[1].index == 1
+        let hit = render(s, l)
+        assert hit.hit(passive[0].bounds.x + 15.0, passive[0].bounds.y + 12.0) == .OtherTab(0)
+        s.command(.NextTab)
+        assert s.active == 1 && s.right
+        s.on_key(.Char { ch: 50 }, ui.Mods { cmd: true })
+        assert s.right && s.active == 1
+        s.on_key(.Char { ch: 49 }, ui.Mods { cmd: true })
+        assert !s.right && s.active == 1
+        s.command(.NextTab)
+        assert s.active == 0 && s.split == .Some(1)
+        s.command(.OtherClose(1))
+        assert s.split == .Some(2) && s.active == 0 && s.tabs.len() == 3 && s.mode == .Normal
+        s.command(.SecondGroup)
+        s.command(.NextTab)
+        assert s.active == 2 && s.group_members(true).len() == 1
+        s.command(.Close)
+        assert s.mode == .Unsaved
+        s.command(.Cancel)
+        s.command(.FirstGroup)
+        s.command(.MoveGroup)
+        assert s.right && s.active == 0 && s.split == .Some(1)
+        assert s.group_members(false) == [1u64] && s.group_members(true) == [0u64, 2]
+        s.command(.HideSplit)
+        assert s.split.is_none() && s.tabs.len() == 3 && s.tabs[1].model.dirty()
+    }
+}
+
+test "shared editor hidden behind another tab keeps its own selection and tracks edits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("abc 🌐\nsecond")
+        s.tabs[0].model.select(editor.Selection { anchor: 3, caret: 0 })
+        s.command(.Split)
+        s.tabs[0].model.select(editor.Selection.at(8))
+        s.new_file()
+        s.on_text("right")
+        s.command(.FirstGroup)
+        assert s.active == 0 && s.tabs[0].model.selected() == "abc"
+        s.on_text("hello")
+        s.command(.SecondGroup)
+        assert s.active == 1
+        s.command(.PrevTab)
+        assert s.active == 0 && s.tabs[0].model.caret() == 10
+        assert s.tabs[0].model.buffer.line(1) == "hello 🌐"
+        s.command(.Close)
+        assert s.mode == .Normal && s.active == 1 && s.split == .Some(0)
+        s.command(.FirstGroup)
+        assert s.tabs[0].model.caret() == 5 && s.tabs[0].model.dirty()
+        s.command(.Close)
+        assert s.mode == .Unsaved && s.tabs.len() == 2
+        s.command(.Discard)
+        assert s.tabs.len() == 1 && s.split.is_none() && s.tabs[0].model.buffer.text() == "right"
+    }
+}
+
+test "editor groups restore files, selections, active side, divider and per-side scroll" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-groups")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = join(home, "src")
+        std.sys.Fs.create_dir(root)?
+        let left = join(root, "first.txt")
+        let shared = join(root, "shared.txt")
+        let right = join(root, "last.txt")
+        let lines = "test🌍\n".repeat(90)
+        for file in [left.clone(), shared.clone(), right.clone()] { std.sys.Fs.write(file, std.bytes.of_str(lines))? }
+        let s = Workbench { home: home.clone() }
+        s.folder(root)
+        assert s.open_file(left) && s.open_file(shared)
+        s.tabs[1].model.goto(editor.Position { line: 12, column: 7 })
+        s.tabs[1].top = 9
+        s.command(.Split)
+        s.ratio = 0.6
+        s.tabs[1].model.goto(editor.Position { line: 70, column: 2 })
+        s.tabs[1].top = 61
+        assert s.open_file(right)
+        s.command(.PrevTab)
+        assert s.active == 1 && s.other.top == 9
+        assert s.write_profile()
+        let data = load_profile(home)
+        let r = Workbench {}
+        r.folder(root)
+        r.restore(data)
+        assert r.active == 1 && r.split == .Some(1) && r.right && r.ratio == 0.6
+        assert r.group_members(true) == [1u64, 2] && r.group_members(false) == [0u64, 1]
+        assert r.other.top == 9 && r.tabs[1].top == 61
+        r.command(.FirstGroup)
+        assert r.tabs[1].model.position() == editor.Position { line: 12, column: 7 }
+        r.command(.SecondGroup)
+        assert r.tabs[1].model.position() == editor.Position { line: 70, column: 2 }
+    }
+}

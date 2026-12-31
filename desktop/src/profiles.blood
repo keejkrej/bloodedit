@@ -1,0 +1,136 @@
+namespace bloodedit
+
+struct LocalProfiles {
+    name: str = "Default"
+    base: str = ""
+    next: str = ""
+    failed: bool = false
+    items: Vec<Choice> = []
+    template: Option<ProfileTemplate> = .None
+}
+
+fn profile_name(name: str) -> bool {
+    name.len() <= 80 && name == name.trim() && !name.starts_with(".") && !name.starts_with("-") && valid_name(name)
+}
+
+// Inspect only options, never a literal filename, a query or a terminal log.
+// The profile is resolved before themes and local contributions are discovered.
+fn requested_profile(args: [str]) -> Option<str> {
+    let name = "Default"
+    let pos: u64 = 0
+    while pos < args.len {
+        let arg = args[pos]
+        pos += 1
+        match arg {
+            "--" => break
+            "--help" | "-h" | "--version" | "-v" | "--headless-render" | "--no-profile" => return .Some("")
+            "--profile" => {
+                if pos >= args.len || !profile_name(args[pos]) { return .None }
+                name = if std.text.lower(args[pos]) == "default" { "Default" } else { args[pos].clone() }
+                pos += 1
+            }
+            "--diff" | "-d" => pos += 2
+            "-g" | "--goto" | "--view" | "--query" | "--terminal-log" | "--theme" | "--size" | "--frames" => pos += 1
+            _ => {}
+        }
+    }
+    .Some(move name)
+}
+
+priv fn profile_folder(path: str, root: str, make: bool) -> bool needs { std.sys.Fs } {
+    if make && !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.create_dir_mode(path, 448) ?? return false }
+    workspace_dir(path, root)
+}
+
+fn LocalProfiles.directory(profiles: LocalProfiles, name: str, make: bool) -> Option<str> needs { std.sys.Fs } {
+    if !profile_name(name) || profiles.base.is_empty() { return .None }
+    let root = profiles.base
+    if !profile_folder(root, root, make) { return .None }
+    if std.text.lower(name) == "default" { return .Some(root.clone()) }
+    let dir = join(root, "profiles")
+    let path = join(dir, name)
+    if !profile_folder(dir, root, make) || !profile_folder(path, root, make) { return .None }
+    .Some(move path)
+}
+
+fn Workbench.ensure_home(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    if s.home.is_empty() { s.notice("Enable a user profile to use this command."); return false }
+    if !(std.sys.Fs.exists(s.home) ?? false) {
+        std.sys.Fs.create_dir_mode(s.home, 448) ?? { s.notice("Cannot create the profile folder."); return false }
+    }
+    true
+}
+
+fn Workbench.account_menu(s: Workbench) -> Vec<Choice> {
+    let name = s.profiles.name
+    [
+        item("Local Profile: $name", .Profiles),
+        item("Import Profile...", .ImportProfile), item("Export Profile...", .ExportProfile),
+        item("Configure Language Servers...", .LanguageConfig),
+        item("Configure Debug Adapters...", .AdapterConfig),
+        item("Open Profile Folder", .RevealProfile)
+    ]
+}
+
+fn Workbench.choose_profile(mut s: Workbench) needs { std.sys.Fs } {
+    if s.home.is_empty() && !s.render { s.notice("Enable a user profile to use this command."); return }
+    let items: Vec<Choice> = [item("Default", .Profiles)]
+    if !s.profiles.base.is_empty() {
+        let dir = join(s.profiles.base, "profiles")
+        if workspace_dir(dir, s.profiles.base) && (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+            for e in entries {
+                if items.len() >= 256 { break }
+                if e.kind != .Dir || std.text.lower(e.name) == "default" || !profile_name(e.name) { continue }
+                if s.profiles.directory(e.name, false).is_some() { items.push(item(e.name, .Profiles)) }
+            }
+        }
+    }
+    items.sort_by(command_order)
+    for i in 0..items.len() {
+        if same_path(items[i].title, s.profiles.name) { items[i].detail = "Current profile" }
+    }
+    items.push(item("New Profile...", .CreateProfile))
+    items.push(item("Import Profile...", .ImportProfile))
+    s.profiles.items = move items
+    s.pick(.Profiles)
+}
+
+fn Workbench.open_profile(mut s: Workbench, name: str) needs { std.sys.Fs } {
+    if s.profiles.directory(name, false).is_none() {
+        s.notice("This profile is no longer available.")
+        return
+    }
+    s.cancel()
+    s.profiles.next = name.clone()
+    s.new_window = true
+}
+
+fn Workbench.create_profile(mut s: Workbench) needs { std.sys.Fs } {
+    let name = s.prompt.buffer.text().trim().clone()
+    if !profile_name(name) { s.status = "Choose a name of up to 80 characters without path separators."; return }
+    if std.text.lower(name) == "default" { s.status = "The Default profile already exists."; return }
+    if s.home.is_empty() || s.profiles.base.is_empty() { s.status = "Enable a user profile first."; return }
+    let dir = join(s.profiles.base, "profiles")
+    let path = join(dir, name)
+    if !s.ensure_home() || !profile_folder(dir, s.profiles.base, true) { s.status = "Cannot create the profile folder."; return }
+    // Exclusive create. Never import into or replace a pre-existing profile.
+    std.sys.Fs.create_dir_mode(path, 448) ?? { s.status = "This name is unavailable. Choose a different profile name."; return }
+    if !workspace_dir(path, s.profiles.base) { s.status = "Cannot use this profile folder."; return }
+    if s.profiles.template is .Some(template) && !template.write(path) {
+        s.status = "Cannot save the profile. Check the destination folder."
+        return
+    }
+    s.profiles.template = .None
+    s.open_profile(name)
+}
+
+fn Workbench.tool_settings(mut s: Workbench, language: bool) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if !s.ensure_home() { return }
+    let name = if language { "language-servers.json" } else { "debug-adapters.json" }
+    let path = join(s.home, name)
+    s.cancel()
+    if s.open_file(path, false, true) && !s.tabs[s.active].existed && s.tabs[s.active].model.buffer.len() == 0 {
+        s.on_text("{\n    \n}\n")
+        s.tabs[s.active].model.goto(editor.Position { line: 2, column: 5 })
+    }
+}

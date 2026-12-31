@@ -1,0 +1,90 @@
+// Port of src/vs/editor/common/model/indentationGuesser.ts in Code OSS.
+// Copyright (c) Microsoft Corporation. Distributed under the MIT license,
+// see docs/licenses/vscode.txt. The buffer here holds normalized UTF-8.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub struct Indentation {
+    pub size: u64
+    pub spaces: bool
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn spaces_in(text: str, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    for i in start..end { if text.byte(i) == 32 { count += 1 } }
+    count
+}
+
+// A pure run of tabs on one side and spaces on the other can reveal the
+// tab width. A mixed run after the common prefix gives no reliable signal.
+priv fn indent_difference(a: str, left: u64, b: str, right: u64) -> (u64, bool) {
+    let first: u64 = 0
+    while first < left && first < right && a.byte(first) == b.byte(first) { first += 1 }
+    let sa = spaces_in(a, first, left)
+    let sb = spaces_in(b, first, right)
+    let ta = left - first - sa
+    let tb = right - first - sb
+    if (ta > 0 && sa > 0) || (tb > 0 && sb > 0) { return (0, false) }
+    let tabs = distance(ta, tb)
+    let spaces = distance(sa, sb)
+    if tabs > 0 { return (if spaces % tabs == 0 { spaces / tabs } else { 0u64 }, false) }
+    // A continuation after a trailing comma may line up with a declaration
+    // above. The comparison column on that line is in UTF-16 code units.
+    if spaces > 0 && sb > 0 && sb < b.len() && b.byte(sb) != 32 && a.ends_with(",") {
+        let at = column_byte(a, sb)
+        if at < a.len() && a.byte(at) == 32 { return (spaces, true) }
+    }
+    (spaces, false)
+}
+
+pub fn Buffer.guess_indentation(b: Buffer, defaults: Indentation) -> Indentation {
+    let previous = ""
+    let prior: u64 = 0
+    let tabs: u64 = 0
+    let spaces: u64 = 0
+    let votes: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..std.num.min(10000u64, b.lines()) {
+        let text = b.line(i + 1)
+        let n = indentation(text)
+        if n == text.len() { continue }
+        if spaces_in(text, 0, n) < n { tabs += 1 }
+        else if n > 1 { spaces += 1 }
+        let (step, aligned) = indent_difference(previous, prior, text, n)
+        if aligned && !(defaults.spaces && defaults.size == step) { continue }
+        if step <= 8 { votes[step] += 1 }
+        prior = n
+        previous = move text
+    }
+    let result = defaults
+    if tabs != spaces { result.spaces = tabs < spaces }
+    if result.spaces {
+        let best: u64 = 0
+        for size in [2u64, 4, 6, 8, 3, 5, 7] {
+            if votes[size] > best { result.size = size; best = votes[size] }
+        }
+        if result.size == 4 && votes[2] > 0 && votes[2] * 3 >= votes[4] * 2 { result.size = 2 }
+    }
+    result
+}
+
+pub fn Model.detect_indentation(mut m: Model) {
+    let style = m.buffer.guess_indentation(Indentation { size: m.tab_size, spaces: m.spaces })
+    m.spaces = style.spaces
+    m.tab_size = style.size
+}
+
+test "indentation detection prefers real nesting over aligned columns, ignores blank lines and preserves defaults on ties" {
+    let base = Indentation { size: 4, spaces: true }
+    let a = Buffer.new("const a = 1,\n      b = 2;\n\n    \n  c = 1;\n    d = 2;")
+    assert a.guess_indentation(base) == Indentation { size: 2, spaces: true }
+    let b = Buffer.new("\t(one\n\t\ttwo)\n \tthree")
+    assert b.guess_indentation(base) == Indentation { size: 4, spaces: false }
+    let c = Buffer.new(" \n\t \t\n# title\n- item")
+    assert c.guess_indentation(base) == base
+    let d = Buffer.new("a\n    b\n        c\n    d\n  e\nf")
+    assert d.guess_indentation(base) == Indentation { size: 2, spaces: true }
+    let e = Buffer.new("x${"\n".repeat(10000)}  ignored")
+    assert e.guess_indentation(base) == base
+}

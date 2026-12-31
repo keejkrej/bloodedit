@@ -1,0 +1,73 @@
+namespace bloodedit
+
+test "Ctrl+Enter previews local rename on the correct untitled document and applies only checked edits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 800.0, width: 1280.0 }
+        s.new_file()
+        s.on_text("other")
+        s.new_file()
+        let code = "const café = 1;\nuse(café);\nconst π = café; // café\n"
+        s.tabs[1].lang = "ts"
+        s.on_text(code)
+        s.tabs[1].model.goto(editor.Position { line: 1, column: 8 })
+        s.on_key(.F { n: 2 }, ui.Mods {})
+        assert s.mode == .RenameSymbol
+        s.on_text("total")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.in_refactor() && !s.panel_visible && s.dimensions().panel.h == 258.0
+        assert s.review.len() == 1 && s.refactor.rows.len() == 4
+        assert s.measure_labels()
+        assert s.refactor.rows[1].old == "café" && s.refactor.rows[1].new == "total"
+        let l = s.dimensions()
+        let p = render(s, l)
+        assert p.hit(l.panel.x + 52.0, l.panel.y + 67.0) == .ReviewCheck(1)
+        assert p.hit(l.panel.x + 46.0, l.panel.y + l.panel.h - 36.0) == .ApplyReview
+        s.on_key(.Down, ui.Mods {})
+        assert s.refactor.preview is .Some(d) && d.new.line(1) == "const total = 1;"
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Space, ui.Mods {})
+        assert s.review[0].omitted.contains(1)
+        assert s.refactor.preview is .Some(second) && second.new.line(2) == "use(café);"
+        assert s.tabs[1].model.buffer.text() == code
+        s.on_key(.Left, ui.Mods {})
+        s.on_key(.Left, ui.Mods {})
+        assert s.refactor.rows.len() == 1
+        s.on_key(.Right, ui.Mods {})
+        assert s.refactor.rows.len() == 4
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && s.dimensions().panel.h == 0.0
+        assert s.active == 1 && s.tabs[0].model.buffer.text() == "other"
+        assert s.tabs[1].model.buffer.text() == "const total = 1;\nuse(café);\nconst π = total; // café\n"
+        s.command(.Undo)
+        assert s.tabs[1].model.buffer.text() == code
+    }
+}
+
+test "Refactor Preview discards stale edits and leaves an already open panel intact" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { panel_visible: true, panel: .Output }
+        s.new_file()
+        s.on_text("let key = key")
+        s.command(.RenameSymbol)
+        s.on_text("value")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.in_refactor() && s.review.len() == 1
+        s.command(.ReviewCheck(0))
+        assert !s.review[0].include
+        s.command(.ReviewCheck(1))
+        assert s.review[0].include && s.review[0].omitted.len() == 1
+        s.command(.ReviewCheck(0))
+        assert s.review[0].include && s.review[0].omitted.is_empty()
+        let _ = s.tabs[0].model.insert("!")
+        s.command(.ApplyReview)
+        assert s.mode == .Normal && s.panel_visible && s.panel == .Output
+        assert s.tabs[0].model.buffer.text() == "let key = key!"
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 6 })
+        s.command(.RenameSymbol)
+        s.on_text("value")
+        s.on_key(.Enter, ui.Mods { cmd: true })
+        assert s.in_refactor()
+        s.on_key(.Escape, ui.Mods {})
+        assert !s.in_refactor() && s.review.is_empty() && s.tabs[0].model.buffer.text() == "let key = key!"
+    }
+}

@@ -1,0 +1,152 @@
+namespace bloodedit
+
+// Only plain insertions are offered. Check document identity, version and
+// caret before drawing or accepting anything returned by a provider.
+struct InlineCompletion {
+    items: Vec<str> = []
+    selected: u64 = 0
+    document: u64 = 0
+    version: u64 = 0
+    at: u64 = 0
+    due: u64 = 0
+    toolbar: bool = false
+}
+
+fn Workbench.inline_ready(s: Workbench) -> bool {
+    if !s.has_file() || s.mode != .Normal || s.welcome || s.focus_tree || s.in_terminal() || s.has_picker() { return false }
+    let tab = s.tabs[s.active]
+    if tab.readonly || tab.picture.is_some() || tab.markdown.is_some() || tab.model.has_snippet() ||
+        tab.model.selections.len() != 1 || !tab.model.primary().empty() { return false }
+    let at = tab.model.caret()
+    let row = tab.model.buffer.line_at(at)
+    at == tab.model.buffer.end(row) && at - tab.model.buffer.start(row) <= 8192
+}
+
+fn Workbench.inline_visible(s: Workbench) -> bool {
+    if s.ghost.selected >= s.ghost.items.len() || s.assist.visible() || !s.inline_ready() { return false }
+    let tab = s.tabs[s.active]
+    tab.document_id == s.ghost.document && tab.model.version == s.ghost.version && tab.model.caret() == s.ghost.at
+}
+
+fn Workbench.clear_inline(mut s: Workbench) {
+    s.ghost = InlineCompletion {}
+    if s.ls.current == .InlineTrigger || s.ls.current == .InlineAuto { s.ls.current = .None }
+    if s.ls.pending == .InlineTrigger || s.ls.pending == .InlineAuto { s.ls.pending = .None }
+}
+
+fn Workbench.offer_inline(mut s: Workbench, move items: Vec<str>) {
+    if items.is_empty() || !s.inline_ready() { return }
+    let i = s.active
+    let document = s.doc_key(i)
+    s.assist = Assist {}
+    s.ghost = InlineCompletion { document, version: s.tabs[i].model.version, at: s.tabs[i].model.caret(), items: move items }
+}
+
+fn Workbench.trigger_inline(mut s: Workbench) {
+    s.clear_inline()
+    if !s.inline_ready() { return }
+    s.assist = Assist {}
+    let items = s.tabs[s.active].model.inline_candidates()
+    s.offer_inline(move items)
+    let _ = s.request_language(.InlineTrigger)
+}
+
+fn Workbench.queue_inline(mut s: Workbench) {
+    if s.active_options().editor.inline_suggest && !s.assist.visible() && s.can_request(.InlineAuto) && s.inline_ready() {
+        s.ghost.due = s.now_ns + 180000000
+    }
+}
+
+fn Workbench.poll_inline(mut s: Workbench) {
+    if s.ghost.due == 0 || s.now_ns < s.ghost.due { return }
+    s.ghost.due = 0
+    if !s.active_options().editor.inline_suggest || !s.inline_ready() || s.assist.visible() ||
+        s.ls.pending != .None || s.ls.current != .None { return }
+    let _ = s.request_language(.InlineAuto)
+}
+
+fn Workbench.server_inline(mut s: Workbench, result: std.json.Value) {
+    if !s.inline_ready() || s.assist.visible() { return }
+    let list = if result.is_array() { result.clone() } else { field(result, "items") }
+    if !list.is_array() { return }
+    let m = s.tabs[s.active].model
+    let at = m.caret()
+    let line = m.buffer.line_at(at)
+    let items: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in 0..std.num.min(list.len(), 80u64) {
+        let .Some(item) = list.at_view(i) else { continue }
+        // Snippet objects and commands need capabilities outside this
+        // provider. Never interpret command strings or expand variables.
+        let text = string_field(item, "insertText")
+        if text.is_empty() || text.len() > 8192 || text.contains("\x00") { continue }
+        let start = at
+        if item.get_view("range") is .Some(raw) {
+            let .Some(range) = wire_range(m, raw) else { continue }
+            if range.hi() != at || m.buffer.line_at(range.lo()) != line { continue }
+            start = range.lo()
+        } else {
+            let word = m.completion_prefix()
+            if !word.is_empty() { start -= word.len() }
+        }
+        let prefix = m.buffer.slice(start, at)
+        if !text.starts_with(prefix) || text.len() == prefix.len() { continue }
+        let suffix = editor.normalized(text[prefix.len()..].clone())
+        if suffix.is_empty() || !seen.insert(suffix.clone()) { continue }
+        items.push(move suffix)
+        if items.len() >= 12 { break }
+    }
+    s.offer_inline(move items)
+}
+
+fn Workbench.inline_accept(mut s: Workbench, action: Action) {
+    if !s.inline_visible() { return }
+    let text = s.ghost.items[s.ghost.selected].clone()
+    let n = if action == .InlineWord { editor.next_inline_word(text) }
+        else if action == .InlineLine { editor.next_inline_line(text) } else { text.len() }
+    let index = s.active
+    if !s.tabs[index].model.insert(text[..n]) { return }
+    s.changed()
+    if n < text.len() { s.offer_inline([text[n..].clone()]) }
+}
+
+fn Workbench.inline_type(mut s: Workbench, text: str) -> bool {
+    if !s.inline_visible() || text.is_empty() { return false }
+    let tail = s.ghost.items[s.ghost.selected]
+    if !tail.starts_with(text) { return false }
+    let rest = tail[text.len()..].clone()
+    if !s.tabs[s.active].model.insert(text, true) { return false }
+    s.changed()
+    if !rest.is_empty() { s.offer_inline([move rest]) }
+    true
+}
+
+fn Workbench.inline_action(mut s: Workbench, action: Action) {
+    if action == .InlineHide { s.clear_inline(); return }
+    if action == .InlineTrigger { s.trigger_inline(); return }
+    if action == .InlineNext || action == .InlinePrev {
+        if !s.inline_visible() { s.trigger_inline(); return }
+        let n = s.ghost.items.len()
+        s.ghost.selected = (s.ghost.selected + if action == .InlineNext { 1u64 } else { n - 1 }) % n
+        return
+    }
+    s.inline_accept(action)
+}
+
+fn Workbench.inline_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if !s.inline_visible() { return false }
+    let sequence = pressed_key(key, mods)
+    let fallback: Action = match sequence {
+        "tab" => .InlineAccept, "ctrl+right" => .InlineWord, "escape" => .InlineHide
+        "alt+]" => .InlineNext, "alt+[" => .InlinePrev
+        _ => .None
+    }
+    let action = s.binding(sequence, fallback) ?? fallback
+    if action == .None {
+        if key == .Space && !mods.cmd && !mods.opt { return false }
+        s.clear_inline()
+        return false
+    }
+    s.command(action)
+    true
+}
