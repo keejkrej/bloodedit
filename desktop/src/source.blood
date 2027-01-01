@@ -1,7 +1,7 @@
 namespace bloodedit
 
 @derive(Copy, Eq)
-enum GitOp { Idle, Checkout, Status, History, Show(u64), Stage(u64), StageChange(u64), StageCompared(u64, u64), Diff(u64), StageGroup(bool), Prepare, Commit }
+enum GitOp { BlameCommit, Idle, Checkout, Status, History, Show(u64), Stage(u64), StageChange(u64), StageCompared(u64, u64), Diff(u64), StageGroup(bool), Prepare, Commit }
 
 struct Change {
     rel: str
@@ -18,9 +18,13 @@ struct Repository {
     branch: str = ""
     head: str = ""
     index: str = ""
+    commit: str = ""
+    // Counts the parsed answers, so a late one from a worker is discarded.
+    revision: u64 = 0
     head_stamp: Option<FileMark> = .None
     index_stamp: Option<FileMark> = .None
     decorations: Map<str, str> = Map.new()
+    folders: Map<str, str> = Map.new()
     error: str = ""
     changes: Vec<Change> = []
     unmerged: u64 = 0
@@ -33,6 +37,8 @@ struct Repository {
     review_state: str = ""
     review_branch: str = ""
 }
+
+const STATUS_ARGS: [str; 6] = ["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=all"]
 
 fn git_command(exe: str, root: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command(exe)
@@ -62,6 +68,7 @@ fn Repository.run(mut repo: Repository, exe: str, args: [str]) -> Option<str> ne
 }
 
 fn Repository.parse(mut repo: Repository, output: str) {
+    repo.revision += 1
     repo.changes.clear()
     repo.unmerged = 0
     repo.branch = ""
@@ -110,13 +117,14 @@ fn Repository.parse(mut repo: Repository, output: str) {
     for change in work { repo.changes.push(change.clone()) }
     repo.decorations = Map.new()
     for entry in repo.changes { repo.decorations.insert(git_key(clean(join(repo.root, entry.rel))), entry.code.clone()) }
+    repo.mark_folders()
     if repo.top >= repo.changes.len() { repo.top = 0 }
 }
 
 fn Repository.status(mut repo: Repository, exe: str) needs { std.sys.Process } {
     repo.changes.clear()
     repo.unmerged = 0
-    let .Some(out) = repo.run(exe, ["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=all"]) else { return }
+    let .Some(out) = repo.run(exe, STATUS_ARGS) else { return }
     repo.parse(out)
     repo.ready = true
 }
@@ -138,6 +146,10 @@ fn Workbench.document(mut s: Workbench, name: str, content: str, lang: str) need
     let tab = Tab { name: name.clone(), path: "", model: editor.Model.new(content), readonly: true, lang: lang.clone() }
     for i in 0..s.tabs.len() {
         if s.tabs[i].readonly && s.tabs[i].name == name {
+            // A document that is open in the other group only stays there.
+            if !s.in_group(i, s.right) { s.other_group() }
+            tab.views = s.tabs[i].views
+            tab.views.spare = ViewState {}
             s.tabs[i] = move tab
             s.activate(i)
             return
@@ -166,6 +178,7 @@ fn Workbench.git(mut s: Workbench) needs { std.sys.Process, std.sys.Env, std.sys
     s.repo.pending = .Idle
     if operation == .History { s.read_timeline(); return }
     if operation is .Show(i) { s.timeline_commit(i); return }
+    if operation == .BlameCommit { s.open_blame(); return }
     s.repo.error = ""
     if s.tree.root.is_empty() { s.repo.error = "Open a folder to use Source Control."; return }
     let project = s.resource_root()
@@ -204,7 +217,7 @@ fn Workbench.git(mut s: Workbench) needs { std.sys.Process, std.sys.Env, std.sys
         }
         .Prepare => s.prepare_commit(exe)
         .Commit => s.commit_staged(exe)
-        .History | .Show(_) => {}
+        .History | .Show(_) | .BlameCommit => {}
         .Stage(i) | .Diff(i) => {
             if i >= s.repo.changes.len() { return }
             let change = s.repo.changes[i].clone()

@@ -1,0 +1,97 @@
+namespace bloodedit
+
+// Files that Git ignores are dimmed in the Explorer. Blood reads the ignore
+// rules itself, so no Git process runs and a restricted folder works too.
+struct IgnoreScope {
+    repo: git.Repo = git.Repo { root: "", git_dir: "", common_dir: "", prefix: "" }
+    rules: walk.Ignore = walk.Ignore.empty()
+}
+
+struct TrackedFiles {
+    path: str = ""
+    stamp: Option<FileMark> = .None
+    index: git.index.Index = git.index.Index.empty()
+}
+
+const RULE_BYTES: u64 = 1048576
+
+// Empty unless the folder itself is a repository.
+fn IgnoreScope.open(folder: str) -> IgnoreScope needs { std.sys.Fs } {
+    let scope = IgnoreScope {}
+    if !(std.sys.Fs.exists(join(folder, ".git")) ?? false) { return scope }
+    let repo = git.open(folder) ?? return scope
+    if repo.bare || !same_path(repo.root, folder) { return scope }
+    scope.repo = move repo
+    if std.os.target() is .Windows { scope.rules.set_fold(.Insensitive) }
+    let exclude = join(join(scope.repo.common_dir, "info"), "exclude")
+    if ignore_text(exclude) is .Some(text) { scope.rules.add_tiered("", .UnderRoot, text, .Exclude) }
+    scope
+}
+
+fn IgnoreScope.active(scope: IgnoreScope) -> bool { !scope.repo.root.is_empty() }
+
+priv fn ignore_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, RULE_BYTES) ?? return .None
+    let content = editor.decode(bytes.view_of(), .LF) ?? return .None
+    .Some(move content.text)
+}
+
+fn IgnoreScope.relative(scope: IgnoreScope, path: str) -> str {
+    if same_path(path, scope.repo.root) { return "" }
+    std.path.relative_in(std.path.host_flavor(), clean(scope.repo.root), path).replace("\\", "/")
+}
+
+fn IgnoreScope.add_rules(mut scope: IgnoreScope, folder: str, file: str) needs { std.sys.Fs } {
+    if !scope.active() { return }
+    let text = ignore_text(file) ?? return
+    scope.rules.add(scope.relative(folder), text)
+}
+
+// A tracked file is never ignored, nor is a folder that holds one.
+fn TrackedFiles.has(mut t: TrackedFiles, repo: git.Repo, rel: str, dir: bool) -> bool needs { std.sys.Fs } {
+    let path = repo.index_path()
+    let stamp = file_stamp(path)
+    if t.path != path || t.stamp != stamp {
+        t.index = git.index.Index.empty()
+        if stamp is .Some(mark) && mark.length <= 8388608 {
+            t.index = git.index.read_with(repo.git_dir, git.index.Options.all()) ?? git.index.Index.empty()
+        }
+        t.path = move path
+        t.stamp = stamp
+    }
+    if dir { t.index.has_dir_prefix(rel) } else { t.index.find(rel).is_some() }
+}
+
+test "ignored files follow nested rules, exclude files, tracked files and nested repositories" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Git is required for this integration test"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-ignored")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let init = std.sys.Process.run(git_command(exe, root, ["init", "-q", "-b", "main"]))?
+        assert init.status == (std.sys.Exit.Code { code: 0 })
+        for folder in ["build", "src", "src/gen", "inner", "inner/.git", "docs"] { std.sys.Fs.create_dir(join(root, folder))? }
+        for file in ["build/out.js", "build/kept.txt", "src/a.log", "src/keep.log", "src/gen/x.ts", "inner/a.log", "notes.tmp", "docs/README.md"] {
+            std.sys.Fs.write(join(root, file), std.bytes.of_str("text\n"))?
+        }
+        std.sys.Fs.write(join(root, ".gitignore"), std.bytes.of_str("/build\n*.log\n"))?
+        std.sys.Fs.write(join(root, "src/.gitignore"), std.bytes.of_str("!keep.log\n/gen/\n"))?
+        std.sys.Fs.write(join(root, ".git/info/exclude"), std.bytes.of_str("*.tmp\n"))?
+        let add = std.sys.Process.run(git_command(exe, root, ["add", "-f", "build/kept.txt"]))?
+        assert add.status == (std.sys.Exit.Code { code: 0 })
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        for folder in ["build", "src", "src/gen", "inner"] { let _ = s.tree.expanded.insert(clean(join(s.tree.root, folder))) }
+        s.tree.refresh()
+        let hidden: Vec<str> = []
+        for row in s.tree.rows { if row.ignored { hidden.push(s.tree.relative(row.path).replace("\\", "/")) } }
+        // The nested repository has its own rules and build holds a tracked file.
+        assert hidden == ["build/out.js", "src/gen", "src/gen/x.ts", "src/a.log", "notes.tmp"]
+        std.sys.Fs.write(join(root, ".gitignore"), std.bytes.of_str("*.log\n"))?
+        for _ in 0..4u64 { let _ = s.poll_files() }
+        for row in s.tree.rows { if row.name == "out.js" { assert !row.ignored } }
+        assert s.open_file(join(root, "src/a.log"))
+        assert s.tabs[s.active].ignored
+        assert s.open_file(join(root, "src/keep.log"))
+        assert !s.tabs[s.active].ignored
+    }
+}

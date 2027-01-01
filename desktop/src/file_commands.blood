@@ -59,12 +59,14 @@ fn Workbench.close_remaining(mut s: Workbench) needs { std.sys.Fs } {
     }
     if s.closing { s.quit = true; return }
     if s.closing_all {
+        let group = s.group_members(s.right)
         let n = s.tabs.len()
         for k in 0..n {
             let i = n - k - 1
             if !s.keep_other { s.close_tab(i, true) }
-            else if i != s.keep_index && (!s.only_right || i > s.keep_index) && s.in_group(i, s.right) { s.close_editor(i) }
+            else if i != s.keep_index && (!s.only_right || i > s.keep_index) && group.contains(i) { s.close_editor(i) }
         }
+        if s.closing_folder { s.forget_folder() }
         s.closing_all = false
         s.keep_other = false
         s.only_right = false
@@ -174,12 +176,14 @@ fn Workbench.retarget(mut s: Workbench, old: str, dest: str) {
     for i in 0..s.recent.len() { s.recent[i] = moved_path(s.recent[i], old, dest) }
     for i in 0..s.closed.len() { s.closed[i] = moved_path(s.closed[i], old, dest) }
     for i in 0..s.location.len() { s.location[i].path = moved_path(s.location[i].path, old, dest) }
-    for i in 0..s.future.len() { s.future[i].path = moved_path(s.future[i].path, old, dest) }
-    for e in s.tree.rows {
-        if !e.open { continue }
-        let path = moved_path(e.path, old, dest)
-        if path != e.path { let _ = s.tree.expanded.remove(e.path); let _ = s.tree.expanded.insert(path) }
+    if s.last_edit is .Some(spot) {
+        let path = moved_path(spot.path, old, dest)
+        s.last_edit = .Some(Spot { path, pos: spot.pos, document: spot.document })
     }
+    for i in 0..s.future.len() { s.future[i].path = moved_path(s.future[i].path, old, dest) }
+    let expanded = Set.new<str>()
+    for folder in s.tree.expanded.items() { let _ = expanded.insert(moved_path(folder, old, dest)) }
+    s.tree.expanded = move expanded
     s.profile_dirty = true
     s.recovery.urgent = true
     s.sync_symbols()
@@ -254,7 +258,7 @@ fn Workbench.remember_recent(mut s: Workbench, path: str) {
     }
     let list: Vec<str> = [path.clone()]
     for p in s.recent {
-        if list.len() >= 30 { break }
+        if list.len() >= EDITOR_HISTORY { break }
         list.push(p.clone())
     }
     s.recent = move list

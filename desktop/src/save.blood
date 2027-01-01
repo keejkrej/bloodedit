@@ -16,7 +16,7 @@ struct FormatSave {
 fn Workbench.queue_format(mut s: Workbench, index: u64) -> bool {
     if index >= s.tabs.len() { return false }
     let cfg = s.document_options(s.tabs[index])
-    if !cfg.editor.format_save || cfg.editor.formatter == 1 ||
+    if !cfg.editor.format_save || cfg.editor.formatter == 1 || !s.tabs[index].library.is_empty() ||
         !s.ls.ready || !s.ls.includes(s.tabs[index]) || !s.ls.supports(.Format) || !s.tabs[index].existed { return false }
     let id = s.next_format
     s.next_format += 1

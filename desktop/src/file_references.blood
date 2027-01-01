@@ -7,6 +7,16 @@ struct ReferenceList {
     active: bool = false
     focus: bool = false
     list: Workspace = Workspace {}
+    kind: RefKind = .Files
+    search: PastSearch = PastSearch {}
+    past: Vec<PastSearch> = []
+    calls: CallTree = CallTree {}
+    ticket: u64 = 0
+    waiting: bool = false
+    textual: bool = false
+    partial: bool = false
+    cleared: bool = false
+    error: str = ""
 }
 
 fn Workbench.find_file_refs(mut s: Workbench, target: str) {
@@ -18,7 +28,8 @@ fn Workbench.find_file_refs(mut s: Workbench, target: str) {
     s.focus_tree = false
     s.side_visible = true
     s.side = .References
-    s.refs = ReferenceList { target: target.clone(), project: s.tree.identity(), active: true }
+    let past = s.reset_references()
+    s.refs = ReferenceList { target: target.clone(), project: s.tree.identity(), active: true, past: move past }
     let file = std.json.encode(file_uri(target))
     if in_folder(target, s.ls.root) && s.request_language(.FileReferences) {
         s.ls.fix_payload = "{\"command\":\"typescript.tsserverRequest\",\"arguments\":[\"fileReferences\",{\"file\":$file},{\"expectsResult\":true}]}"

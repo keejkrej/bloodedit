@@ -47,8 +47,8 @@ fn draw_extension_group(s: Workbench, side: ui.Rect, group: u64, y: f32, mut p: 
     p.text(rect(x + 29.0, y, w - 67.0, 27.0), name, t.text, 12.0, ui.FACE_SEMIBOLD)
     let size = if count >= 10 { 23.0f32 } else { 19.0f32 }
     let badge = rect(x + w - size - 12.0, y + 4.0, size, 19.0)
-    p.box(badge, t.accent, 10.0)
-    p.text(badge, "$count", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+    p.box(badge, t.bars.badge, 10.0, t.bars.badge_edge)
+    p.text(badge, "$count", t.bars.badge_text, 11.0, ui.FACE_SEMIBOLD, .Center)
 }
 
 fn draw_extension_row(s: Workbench, side: ui.Rect, i: u64, y: f32, mut p: Surface) {

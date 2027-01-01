@@ -136,7 +136,7 @@ fn draw_hunk_lines(s: Workbench, tab: Tab, l: Layout, box: ui.Rect, mut p: Surfa
         if row.new > 0 { p.text(rect(box.x + 27.0, y, 38.0, l.line_h), "${row.new}", t.line_number, l.font, CODE, .Right) }
         let number = if row.new > 0 { row.new } else { row.old }
         let current = ViewRow { line: number, sub: 0, band: editor.Band { left: s.hunk.left, right: s.hunk.left + inner.columns, final_row: true } }
-        paint_line(mut p, inner, tab, text, runs, current, y, l.font, s.whitespace)
+        paint_line(mut p, inner, tab, text, runs, current, y, l.font, s.editor_options.render_whitespace == ALL_WHITESPACE)
         if row.new > 0 { p.target(line, .HunkLine(row.new)) }
     }
     if preview.rows.len() > count {

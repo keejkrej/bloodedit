@@ -1,0 +1,162 @@
+namespace bloodedit
+
+// Colors and badges of files, folders and tabs, as MarkerDecorations and
+// extensions/git/src/decorationProvider.ts supply them (Code OSS, MIT).
+// Problems outrank Git. Folders show the state of their contents with a dot.
+@derive(Copy, Eq, Show)
+struct IssueTally { errors: u64 = 0, warnings: u64 = 0 }
+
+struct IssueMarks {
+    files: Map<str, IssueTally> = Map.new()
+    folders: Map<str, bool> = Map.new()
+}
+
+struct Decoration {
+    ink: u32 = UNSET_RGB
+    // The badge can have another color than the label.
+    mark: u32 = UNSET_RGB
+    badge: str = ""
+    dot: bool = false
+}
+
+fn Tab.tally(tab: Tab) -> IssueTally { tally_issues(tab.issues) }
+
+priv fn tally_issues(issues: Vec<Issue>) -> IssueTally {
+    let n = IssueTally {}
+    for issue in issues {
+        if issue.info { continue }
+        if issue.warning { n.warnings += 1 } else { n.errors += 1 }
+    }
+    n
+}
+
+fn IssueTally.count(n: IssueTally) -> u64 { n.errors + n.warnings }
+fn IssueTally.label(n: IssueTally) -> str { if n.count() < 10 { "${n.count()}" } else { "9+" } }
+
+fn Workbench.issue_marks(s: Workbench) -> IssueMarks {
+    let marks = IssueMarks {}
+    for tab in s.tabs { s.mark_issues(mut marks, tab.path, tab.tally()) }
+    // Servers also report files that are not open.
+    for i in s.unopened_files() { s.mark_issues(mut marks, s.unopened[i].path, tally_issues(s.unopened[i].issues)) }
+    move marks
+}
+
+fn Workbench.mark_issues(s: Workbench, mut marks: IssueMarks, file: str, n: IssueTally) {
+    if n.count() == 0 || file.is_empty() { return }
+    let path = clean(file)
+    marks.files.insert(git_key(path), n)
+    let root = s.tree.root_for(path)
+    if root.is_empty() { return }
+    for _ in 0..64u64 {
+        if same_path(path, root) { break }
+        path = parent(path)
+        let key = git_key(path)
+        // The folders above it already show at least this state.
+        if (try marks.folders.get(key)).ok() is .Some(error) && (error || n.errors == 0) { break }
+        marks.folders.insert(move key, n.errors > 0)
+    }
+}
+
+// Deleted files do not color their folder. The first changed file decides.
+fn Repository.mark_folders(mut repo: Repository) {
+    repo.folders = Map.new()
+    let sorted: Vec<Change> = repo.changes.clone()
+    sorted.sort_by(|a: Change, b: Change| -> Ordering { a.rel.cmp(b.rel) })
+    let last = ""
+    for item in sorted {
+        if item.code == "D" { continue }
+        // A file with staged and unstaged changes shows the unstaged state.
+        if item.rel == last { continue }
+        last = item.rel.clone()
+        let code = repo.decorations.get(git_key(clean(join(repo.root, item.rel)))) ?? item.code
+        let rel = item.rel.clone()
+        while (try rel.rfind("/")).ok() is .Some(end) {
+            rel = rel[0..end].clone()
+            let key = git_key(clean(join(repo.root, rel)))
+            if repo.folders.contains(key) { break }
+            repo.folders.insert(move key, code.clone())
+        }
+    }
+}
+
+fn git_ink(t: Theme, code: str) -> u32 {
+    match code {
+        "!" => t.marks.git_conflict
+        "A" | "C" => t.marks.git_added
+        "U" => t.marks.git_untracked
+        "R" => t.marks.git_renamed
+        "D" => t.marks.git_deleted
+        _ => t.marks.git_modified
+    }
+}
+
+// The badges have an opacity of 75 %.
+fn badge_ink(ink: u32, ground: u32) -> u32 { mix_rgb(ink, ground, 191) }
+
+priv fn decorated(n: IssueTally, code: str, t: Theme, ground: u32) -> Decoration {
+    let d = Decoration {}
+    if n.count() > 0 { d.ink = if n.errors > 0 { t.marks.list_error } else { t.marks.list_warning }; d.badge = n.label() }
+    else if !code.is_empty() { d.ink = git_ink(t, code) }
+    else { return d }
+    if !code.is_empty() { d.badge = if d.badge.is_empty() { code.clone() } else { "${d.badge}, $code" } }
+    d.mark = badge_ink(d.ink, ground)
+    d
+}
+
+fn Workbench.decorate(s: Workbench, marks: IssueMarks, e: Entry, t: Theme) -> Decoration {
+    let key = git_key(clean(e.path))
+    if e.dir {
+        let ink = if (try marks.folders.get(key)).ok() is .Some(error) { if error { t.marks.list_error } else { t.marks.list_warning } }
+            else if s.repo.ready && (try s.repo.folders.get(key)).ok() is .Some(code) { git_ink(t, code) }
+            else { return Decoration { ink: if e.ignored { t.marks.git_ignored } else { UNSET_RGB } } }
+        return Decoration { ink, mark: mix_rgb(ink, t.chrome, 102), dot: true }
+    }
+    let d = decorated(marks.files.get(key) ?? IssueTally {}, s.repo.decoration(e.path), t, t.chrome)
+    if d.ink == UNSET_RGB && e.ignored { d.ink = t.marks.git_ignored }
+    d
+}
+
+fn Workbench.decorate_tab(s: Workbench, tab: Tab, t: Theme, ground: u32) -> Decoration {
+    let code = s.repo.tab_status(tab)
+    let n = if tab.comparison.is_some() { IssueTally {} } else { tab.tally() }
+    if tab.merge.is_some() {
+        n = for other in s.tabs { if !tab.path.is_empty() && same_path(other.path, tab.path) && !other.issues.is_empty() { break other.tally() } } else { n }
+    }
+    let d = decorated(n, code, t, ground)
+    if d.ink == UNSET_RGB && tab.ignored { d.ink = t.marks.git_ignored }
+    d
+}
+
+fn badge_width(badge: str) -> f32 {
+    if badge.is_empty() { 0.0 } else { 11.0 + (badge.len() - 1).to_f32() * 5.0 }
+}
+
+fn git_state(change: Change) -> str {
+    let name = match change.code {
+        "!" => return "Conflict"
+        "U" => return "Untracked"
+        "A" => "Added", "D" => "Deleted", "R" => "Renamed", "C" => "Copied", "T" => "Type Changed"
+        _ => "Modified"
+    }
+    if change.staged { "Index $name" } else { move name }
+}
+
+// The tooltip lists every decoration after the path.
+fn Workbench.path_hint(s: Workbench, path: str, dir: bool) -> str {
+    if path.is_empty() { return "" }
+    let hint = path.clone()
+    let key = git_key(clean(path))
+    let marks = s.issue_marks()
+    if dir {
+        if marks.folders.contains(key) || (s.repo.ready && s.repo.folders.contains(key)) { hint.push(" • Contains emphasized items") }
+        return move hint
+    }
+    if (try marks.files.get(key)).ok() is .Some(n) { hint.push(if n.count() == 1 { " • 1 problem in this file" } else { " • ${n.count()} problems in this file" }) }
+    if s.repo.ready && s.repo.decorations.contains(key) {
+        for i in 0..s.repo.changes.len() {
+            let change = s.repo.changes[s.repo.changes.len() - 1 - i]
+            if git_key(clean(join(s.repo.root, change.rel))) == key { hint.push(" • ${git_state(change)}"); break }
+        }
+    }
+    move hint
+}

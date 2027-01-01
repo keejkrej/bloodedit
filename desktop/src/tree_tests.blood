@@ -1,0 +1,158 @@
+namespace bloodedit
+
+fn settle_index(mut s: Workbench) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    for _ in 0..60u64 { if s.index_busy() { handle(mut s, .Index) } }
+}
+
+fn plant(root: str, files: [str]) needs { std.sys.Fs } {
+    for file in files {
+        for i in 0..file.len() {
+            if file.byte(i) == 47 { std.sys.Fs.create_dir(join(root, file[0..i].clone())) ?? () }
+        }
+        std.sys.Fs.write(join(root, file), b"needle\n") ?? ()
+    }
+}
+
+test "Explorer moves by typing, whole pages and to both ends" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tree-keys")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for i in 0..80u64 { std.sys.Fs.write(join(root, "row$i.txt"), b"x")? }
+        for name in ["makefile", "main.rs", "mapper.rs", "Zed.rs"] { std.sys.Fs.write(join(root, name), b"x")? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        s.command(.FocusExplorer)
+        handle(mut s, .Text("m"))
+        assert base(s.tree.selected) == "main.rs"
+        // Another letter narrows from the same row; a pause starts a new word.
+        handle(mut s, .Text("ak"))
+        assert base(s.tree.selected) == "makefile"
+        s.now_ns += TYPE_PAUSE
+        handle(mut s, .Text("m"))
+        assert base(s.tree.selected) == "mapper.rs"
+        s.now_ns += TYPE_PAUSE
+        handle(mut s, .Text("M"))
+        assert base(s.tree.selected) == "main.rs"
+        s.now_ns += TYPE_PAUSE
+        handle(mut s, .Text("w4"))
+        assert base(s.tree.selected) == "row4.txt" && s.tabs.is_empty()
+        s.on_key(.Home, ui.Mods {})
+        let page = s.tree_page()
+        assert s.tree.selected == s.tree.rows[0].path && page > 5 && page < 60
+        s.on_key(.PageDown, ui.Mods {})
+        assert s.tree.row_of(s.tree.selected) == .Some(page - 1) && s.tree.top == 0
+        s.on_key(.PageDown, ui.Mods {})
+        assert s.tree.row_of(s.tree.selected) == .Some(page * 2 - 1) && s.tree.top == page
+        s.on_key(.PageUp, ui.Mods {})
+        assert s.tree.row_of(s.tree.selected) == .Some(page) && s.tree.top == page
+        s.on_key(.End, ui.Mods {})
+        assert s.tree.row_of(s.tree.selected) == .Some(83) && s.tree.top == 84 - page
+        s.on_key(.PageDown, ui.Mods {})
+        assert s.tree.row_of(s.tree.selected) == .Some(83)
+        // Every row in the page is painted above the Outline section.
+        let l = s.dimensions()
+        assert render(s, l).hit(l.sidebar.x + ACTIVITY + 60.0, l.sidebar.y + 61.0 + (page.to_f32() - 0.5) * ROW) == .Node(83)
+    }
+}
+
+test "Find in the Explorer highlights matches in closed folders and filters to them" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tree-find")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant(root, ["alpha/one/parser.ts", "alpha/one/lexer.ts", "beta/parse_tree.rs", "beta/notes.md", "node_modules/parse.js", "ignored/parse.log", "zebra.txt"])
+        std.sys.Fs.write(join(root, ".gitignore"), b"ignored\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        s.tree.toggle(join(s.tree.root, "beta"))
+        s.command(.FocusExplorer)
+        s.on_key(.Char { ch: 102 }, ui.Mods { cmd: true, opt: true })
+        assert s.mode == .TreeFind && s.tree.find.open
+        s.on_text("parse")
+        settle_index(mut s)
+        // Ignored files count, node_modules is left out by search.exclude.
+        assert s.tree.find.count == 3 && base(s.tree.selected) == "parse_tree.rs"
+        assert s.tree.find.inside.lookup(git_key(join(s.tree.root, "alpha"))) == .Some(1)
+        assert row_names(s.tree) == "alpha beta notes.md parse_tree.rs ignored node_modules .gitignore zebra.txt"
+        let l = s.dimensions()
+        assert render(s, l).hit(tree_find_field(l).x + 4.0, tree_find_field(l).y + 4.0) == .Input(0)
+        s.on_key(.Down, ui.Mods {})
+        assert s.mode == .Normal && s.focus_tree && s.tree.find.open
+        s.on_key(.Down, ui.Mods {})
+        assert base(s.tree.selected) == "ignored"
+        s.on_key(.Up, ui.Mods {})
+        s.on_key(.Up, ui.Mods {})
+        assert base(s.tree.selected) == "alpha"
+        s.on_key(.Up, ui.Mods {})
+        assert base(s.tree.selected) == "alpha"
+        s.on_key(.F { n: 3 }, ui.Mods {})
+        assert s.mode == .TreeFind && s.prompt.buffer.text() == "parse"
+        s.command(.ToggleTreeFilter)
+        settle_index(mut s)
+        assert row_names(s.tree) == "alpha one parser.ts beta parse_tree.rs ignored parse.log"
+        s.on_text("prsrt")
+        settle_index(mut s)
+        assert row_names(s.tree) == "alpha one parser.ts"
+        s.command(.ToggleTreeFuzzy)
+        settle_index(mut s)
+        assert s.tree.rows.is_empty() && s.tree.find.count == 0
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && s.focus_tree && !s.tree.find.open
+        assert row_names(s.tree) == "alpha beta notes.md parse_tree.rs ignored node_modules .gitignore zebra.txt"
+        // The filter reopens with the last text. A file opened from it stays revealed.
+        s.command(.FindInTree)
+        assert s.prompt.buffer.text() == "prsrt"
+        s.on_text("lex")
+        settle_index(mut s)
+        assert row_names(s.tree) == "alpha one lexer.ts"
+        s.on_key(.Enter, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert base(s.tabs[s.active].path) == "lexer.ts"
+        s.command(.CloseTreeFind)
+        assert base(s.tree.selected) == "lexer.ts" && row_names(s.tree).starts_with("alpha${path_mark()}one lexer.ts parser.ts beta notes.md")
+    }
+}
+
+test "matched letters of a name are contiguous first and scattered only in fuzzy mode" {
+    assert name_ranges("ParserTest.ts", "ser", true) == [(3u64, 6u64)]
+    assert name_ranges("ParserTest.ts", "pts", true) == [(0u64, 1u64), (6u64, 7u64), (8u64, 9u64)]
+    assert name_ranges("ParserTest.ts", "pts", false).is_empty() && name_ranges("abc", "abcd", true).is_empty()
+}
+
+test "Find in Folder limits Search to the chosen folders and Collapse keeps workspace folders open first" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-find-folder")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant(root, ["one/src/a.ts", "one/lib/src/b.ts", "one/[x]/c.ts", "two/src/d.ts"])
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(join(root, "one"))
+        s.command(.FocusExplorer)
+        s.tree.select_one(join(s.tree.root, "src"))
+        s.on_key(.Char { ch: 102 }, ui.Mods { shift: true, opt: true })
+        assert s.mode == .WorkspaceSearch && s.filter == "./src" && s.work.details
+        s.on_text("needle")
+        settle_index(mut s)
+        assert s.work.matched == 1 && base(s.work.results[0].path) == "a.ts"
+        s.command(.FocusExplorer)
+        s.tree.select_one(join(s.tree.root, "[x]"))
+        s.command(.FindInFolder)
+        settle_index(mut s)
+        assert s.filter == "./[[]x[]]" && s.work.matched == 1 && base(s.work.results[0].path) == "c.ts"
+        // A file keeps Shift+Alt+F for Format Document.
+        let file = join(root, "both.code-workspace")
+        std.sys.Fs.write(file, b"{\"folders\": [{\"path\": \"one\"}, {\"path\": \"two\"}]}")?
+        assert s.open_workspace(file)
+        s.command(.FocusExplorer)
+        s.tree.toggle(join(s.tree.projects[1].path, "src"))
+        s.tree.select_one(join(join(s.tree.projects[1].path, "src"), "d.ts"))
+        assert !s.folder_selected()
+        s.tree.select_one(join(s.tree.projects[1].path, "src"))
+        s.command(.FindInFolder)
+        assert s.filter == "./two/src"
+        s.command(.FocusExplorer)
+        s.tree.select_one(join(join(s.tree.projects[1].path, "src"), "d.ts"))
+        s.on_key(.Left, ui.Mods { cmd: true })
+        assert row_names(s.tree) == "one [x] lib src two src" && base(s.tree.selected) == "src"
+        s.on_key(.Left, ui.Mods { cmd: true })
+        assert row_names(s.tree) == "one two" && same_path(s.tree.selected, s.tree.projects[1].path)
+    }
+}

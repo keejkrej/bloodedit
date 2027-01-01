@@ -18,7 +18,7 @@ fn read_with_provider(id: str, file_name: str, source: str, uses: editor.Positio
     let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
     s.folder(root)
     assert s.open_file(file)
-    let server: Option<std.sys.PipeChild> = .None
+    let server: Option<std.sys.IoChild> = .None
     defer end_child(move server)
     s.command(.LanguageStart)
     drive_client(mut s, mut server)

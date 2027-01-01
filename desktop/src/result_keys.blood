@@ -64,7 +64,7 @@ fn Workbench.visit_result(mut s: Workbench, index: u64, aside: bool) needs { std
     if row.kind != .Match { s.work.toggle_row(index); return }
     let entry = s.work.results[row.index].clone()
     if aside { s.open_to_side(entry.path) }
-    s.jump(entry)
+    s.jump(entry, .Center)
 }
 
 fn Workbench.next_result(mut s: Workbench, forward: bool) needs { std.sys.Fs } {

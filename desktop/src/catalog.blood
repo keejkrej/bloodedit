@@ -22,6 +22,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Save All", .SaveAll, "Ctrl+K S"), item("Auto Save", .ToggleAutoSave),
             item("Preferences: Open Settings", .Settings, "Ctrl+,"), item("Revert File", .Revert),
             item("Close Editor", .Close, "Ctrl+W"), item("Close All Editors", .CloseAll, "Ctrl+K Ctrl+W"),
+            item("Close Folder", .CloseFolder, "Ctrl+K F"),
             item("Exit", .Quit, "Alt+F4")
         ]
         1 => [
@@ -46,6 +47,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Show Next Inline Suggestion", .InlineNext, "Alt+]"),
             item("Show Previous Inline Suggestion", .InlinePrev, "Alt+["),
             item("Hide Inline Suggestion", .InlineHide, "Escape"),
+            item("Open Link", .OpenLink),
             item("Trigger Suggest", .Suggest, "Ctrl+Space"), item("Trigger Parameter Hints", .Signature, "Ctrl+Shift+Space"),
             item("Language Server: Start for Current File", .LanguageStart), item("Language Server: Stop", .LanguageStop),
             item("Language Server: Show Status", .LanguageStatus),
@@ -92,7 +94,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Toggle Zen Mode", .Zen, "Ctrl+K Z"),
             item("Toggle Full Screen", .Fullscreen, "F11"),
             item("Zoom In", .FontUp, "Ctrl++"), item("Zoom Out", .FontDown, "Ctrl+-"),
-            item("Reset Zoom", .ResetZoom, "Ctrl+0")
+            item("Reset Zoom", .ResetZoom)
         ]
         4 => [
             item("Back", .Back, "Alt+Left"), item("Forward", .Forward, "Alt+Right"),
@@ -114,8 +116,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Go to Next Problem (Error, Warning, Info)", .NextInEditor, "Alt+F8"),
             item("Go to Previous Problem (Error, Warning, Info)", .PreviousInEditor, "Shift+Alt+F8"),
             item("Next Editor", .NextTab, "Ctrl+PageDown"), item("Previous Editor", .PrevTab, "Ctrl+PageUp"),
-            item("Reopen Closed Editor", .Reopen, "Ctrl+Shift+T"),
-            item("Show All Editors", .QuickOpen, "Ctrl+E")
+            item("Reopen Closed Editor", .Reopen, "Ctrl+Shift+T")
         ]
         5 => [
             item("Start Debugging / Continue", .DebugStart, "F5"),
@@ -141,11 +142,12 @@ fn menu_items(index: u64) -> Vec<Choice> {
         9 => [
             item("Go to Definition", .GoDefinition, "F12"), item("Go to Declaration", .GoDeclaration),
             item("Go to Type Definition", .GoType), item("Go to Implementations", .GoImplementation, "Ctrl+F12"),
-            item("Go to References", .References, "Shift+F12"), item("Show Hover", .ShowHover, "Ctrl+K Ctrl+I"),
-            item("Go to Symbol...", .Symbols, "Ctrl+Shift+O"),
-            item("Rename Symbol", .RenameSymbol, "F2"), item("Change All Occurrences", .SelectMatches, "Ctrl+F2"),
-            item("Format Document", .Format, "Shift+Alt+F"), item("Quick Fix...", .QuickFix, "Ctrl+."),
-            item("Organize Imports", .OrganizeImports, "Shift+Alt+O"),
+            item("Go to References", .References, "Shift+F12"), item("Peek", .Menu(35)),
+            item("Find All References", .FindReferences, "Shift+Alt+F12"),
+            item("Find All Implementations", .FindImplementations), item("Show Call Hierarchy", .CallHierarchy),
+            item("Rename Symbol", .RenameSymbol, "F2"), item("Change All Occurrences", .ChangeAll, "Ctrl+F2"),
+            item("Format Document", .Format, "Shift+Alt+F"), item("Refactor...", .Refactor, "Ctrl+Shift+R"),
+            item("Source Action...", .SourceAction),
             item("Cut", .Cut, "Ctrl+X"), item("Copy", .Copy, "Ctrl+C"), item("Paste", .Paste, "Ctrl+V"),
             item("Command Palette...", .Commands, "Ctrl+Shift+P")
         ]
@@ -155,6 +157,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Reveal in File Explorer", .RevealFile, "Shift+Alt+R"), item("Open in Integrated Terminal", .TerminalHere),
             item("Select for Compare", .SelectCompare), item("Compare with Selected", .CompareSelected),
             item("Find File Name in Files", .SearchName), item("Open Timeline", .OpenTimeline),
+            item("Find in Folder...", .FindInFolder, "Shift+Alt+F"),
             item("Cut", .Cut, "Ctrl+X"), item("Copy", .Copy, "Ctrl+C"), item("Paste", .Paste, "Ctrl+V"),
             item("Copy Path", .CopyPath, "Shift+Alt+C"), item("Copy Relative Path", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
             item("Rename...", .Rename, "F2"), item("Delete", .Trash, "Del"),
@@ -162,12 +165,12 @@ fn menu_items(index: u64) -> Vec<Choice> {
         ]
         11 => [
             item("Close", .Close, "Ctrl+F4"), item("Close Others", .CloseOthers), item("Close to the Right", .CloseRight),
-            item("Close Saved", .CloseSaved, "Ctrl+K U"), item("Close All", .CloseAll, "Ctrl+K W"),
+            item("Close Saved", .CloseSaved, "Ctrl+K U"), item("Close All", .CloseGroup, "Ctrl+K W"),
             item("Copy Path", .CopyPath, "Shift+Alt+C"), item("Copy Relative Path", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
             item("Copy Breadcrumbs Path", .CopyCrumbs), item("Reopen Editor With...", .ReopenWith),
             item("Reveal in File Explorer", .RevealFile, "Shift+Alt+R"), item("Reveal in Explorer View", .RevealExplorer),
             item("Pin", .Pin, "Ctrl+K Shift+Enter"), item("Split Right", .Split, "Ctrl+\\"),
-            item("Move Editor into Next Group", .MoveGroup), item("Copy into New Window", .CopyWindow),
+            item("Move Editor into Next Group", .MoveGroup), item("Copy into New Window", .CopyWindow, "Ctrl+K O"),
             item("Find File Name in Files", .SearchName)
         ]
         27 => [item("Install from VSIX...", .InstallVsix), item("Load Extension Folder...", .LoadExtension), item("Refresh Extensions", .ReloadExtensions),
@@ -207,8 +210,14 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Outline", .Auxiliary(.Outline)), item("Open Editors", .Auxiliary(.OpenEditors)),
             item("Timeline", .Auxiliary(.Timeline))
         ]
+        35 => [
+            item("Peek Call Hierarchy", .PeekCalls, "Shift+Alt+H"), item("Peek Definition", .PeekDefinition, "Alt+F12"),
+            item("Peek Declaration", .PeekDeclaration), item("Peek Type Definition", .PeekType),
+            item("Peek Implementations", .PeekImplementation, "Ctrl+Shift+F12"), item("Peek References", .PeekReferences)
+        ]
         18 => [
             item("New File...", .NewFile), item("New Folder...", .NewFolder), item("Copy Path", .CopyPath),
+            item("Find in Folder...", .FindInFolder, "Shift+Alt+F"),
             item("Add Folder to Workspace...", .AddFolder), item("Remove Folder from Workspace...", .RemoveFolder)
         ]
         14 => [
@@ -254,9 +263,22 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("File: Close Editors to the Right", .CloseRight),
             item("File: Reopen Editor With...", .ReopenWith),
             item("File: Reveal Active File in Explorer View", .RevealExplorer),
-            item("File: Copy Active File into New Window", .CopyWindow),
+            item("File: Copy Active File into New Window", .CopyWindow, "Ctrl+K O"),
             item("Go to Implementations", .GoImplementation, "Ctrl+F12"),
             item("Go to Type Definition", .GoType), item("Go to Declaration", .GoDeclaration),
+            item("Open Definition to the Side", .RevealAside, "Ctrl+K F12"),
+            item("Peek Declaration", .PeekDeclaration), item("Peek Type Definition", .PeekType),
+            item("Peek Implementations", .PeekImplementation, "Ctrl+Shift+F12"),
+            item("Peek Call Hierarchy", .PeekCalls, "Shift+Alt+H"),
+            item("Calls: Show Call Hierarchy", .CallHierarchy),
+            item("References: Find All References", .FindReferences, "Shift+Alt+F12"),
+            item("References: Find All Implementations", .FindImplementations),
+            item("References: Go to Next Reference", .NextReference, "F4"),
+            item("References: Go to Previous Reference", .PreviousReference, "Shift+F4"),
+            item("References: Show History", .ReferenceHistory),
+            item("References: Clear History", .ClearReferenceHistory),
+            item("Refactor...", .Refactor, "Ctrl+Shift+R"), item("Source Action...", .SourceAction),
+            item("Show Editor Context Menu", .ShowContextMenu, "Shift+F10"),
             item("File: Select for Compare", .SelectCompare), item("File: Compare with Selected", .CompareSelected),
             item("File: Open Timeline", .OpenTimeline),
             item("Git: Open Merge Editor", .MergeEditor),
@@ -279,6 +301,8 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Local History: Find Entry to Restore", .HistoryAction(.RestorePicker)),
             item("Local History: Restore Contents", .HistoryAction(.FromEditor)),
             item("Git: Checkout to...", .Branches),
+            item("Git: Toggle Git Blame Status Bar Item", .ToggleBlame),
+            item("Git: Open Changes", .OpenIndexDiff),
             item("Git: Create Branch...", .NewBranch),
             item("Git: Create Branch From...", .BranchFrom),
             item("Git: Checkout Detached...", .DetachBranch),
@@ -300,7 +324,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Markdown: Open Preview", .Markdown, "Ctrl+Shift+V"),
             item("Markdown: Open Preview to the Side", .MarkdownSide, "Ctrl+K V"),
             item("Markdown: Show Source", .MarkdownSource),
-            item("File: Compare Active File with Saved", .CompareSaved),
+            item("File: Compare Active File with Saved", .CompareSaved, "Ctrl+K D"),
             item("File: Compare Two Files...", .CompareFiles),
             item("Diff Editor: Toggle Inline View", .ToggleDiff),
             item("Go to Next Symbol Highlight", .NextHighlight, "F7"),
@@ -320,6 +344,26 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("View: Focus Second Editor Group", .SecondGroup, "Ctrl+2"),
             item("View: Join All Editor Groups", .HideSplit), item("View: Move Editor into Other Group", .MoveGroup),
             item("View: Focus Files Explorer", .FocusExplorer),
+            item("Search: Find in Folder...", .FindInFolder, "Shift+Alt+F"),
+            item("View: Show All Editors By Appearance", .ShowEditors, "Ctrl+K Ctrl+P"),
+            item("View: Open Editor at Index 1", .TabAt(0), "Alt+1"), item("View: Open Editor at Index 2", .TabAt(1), "Alt+2"),
+            item("View: Open Editor at Index 3", .TabAt(2), "Alt+3"), item("View: Open Editor at Index 4", .TabAt(3), "Alt+4"),
+            item("View: Open Editor at Index 5", .TabAt(4), "Alt+5"), item("View: Open Editor at Index 6", .TabAt(5), "Alt+6"),
+            item("View: Open Editor at Index 7", .TabAt(6), "Alt+7"), item("View: Open Editor at Index 8", .TabAt(7), "Alt+8"),
+            item("View: Open Editor at Index 9", .TabAt(8), "Alt+9"),
+            item("View: Open Last Editor in Group", .TabAt(LAST_TAB), "Alt+0"),
+            item("View: Focus into Primary Side Bar", .FocusSideBar, "Ctrl+0"),
+            item("View: Focus Next Part", .NextPart, "F6"), item("View: Focus Previous Part", .PreviousPart, "Shift+F6"),
+            item("View: Focus Left Editor Group", .LeftGroup, "Ctrl+K Ctrl+Left"),
+            item("View: Focus Right Editor Group", .RightGroup, "Ctrl+K Ctrl+Right"),
+            item("View: Move Editor into Next Group", .MoveNextGroup, "Ctrl+Alt+Right"),
+            item("View: Move Editor into Previous Group", .MovePreviousGroup, "Ctrl+Alt+Left"),
+            item("View: Close All Editors in Group", .CloseGroup, "Ctrl+K W"),
+            item("Workspaces: Close Folder", .CloseFolder, "Ctrl+K F"),
+            item("File: Compare Active File with Clipboard", .CompareClipboard, "Ctrl+K C"),
+            item("Output: Show Output Channels...", .OutputChannels),
+            item("List: Find", .FindInTree, "Ctrl+Alt+F"), item("List: Close Find", .CloseTreeFind, "Escape"),
+            item("List: Toggle Find Mode", .ToggleTreeFilter), item("List: Toggle Find Match Type", .ToggleTreeFuzzy),
             item("Undo Across Files...", .ChooseUndo),
             item("Extensions: Install from VSIX...", .InstallVsix),
             item("Extensions: Load Extension Folder...", .LoadExtension),
@@ -330,7 +374,7 @@ fn menu_items(index: u64) -> Vec<Choice> {
             item("Preferences: Configure Language Specific Settings...", .SettingsLanguage),
             item("Change End of Line Sequence", .ToggleEol), item("Change Indentation", .ToggleIndent),
             item("File: Copy Relative Path of Active File", .CopyRelative, "Ctrl+K Ctrl+Shift+C"),
-            item("Copy Path of Active File", .CopyPath, "Ctrl+K P"), item("Reveal Active File in File Explorer", .RevealFile),
+            item("Copy Path of Active File", .CopyPath, "Ctrl+K P"), item("Reveal Active File in File Explorer", .RevealFile, "Ctrl+K R"),
             item("Refresh Explorer", .Refresh), item("Collapse Folders in Explorer", .Collapse),
             item("Toggle Outline", .ToggleOutline), item("Toggle Timeline", .ToggleTimeline)
         ]
@@ -350,12 +394,13 @@ fn commands(only_keys: bool) -> Vec<Choice> {
         let heading = if group < 8 { MENU_NAMES[group].clone() } else { "Preferences" }
         for c in menu_items(group) {
             if only_keys && c.shortcut.is_empty() { continue }
-            let name = if c.title.contains(":") || group == 1 || group == 2 || group == 4 { c.title.clone() }
+            let name = if c.title.contains(":") || group == 1 || group == 2 || group == 4 || plain_command(c.action) { c.title.clone() }
                 else { "$heading: ${c.title}" }
             list.push(item(name, c.action, c.shortcut))
         }
     }
     fold_commands(mut list, only_keys)
+    caret_commands(mut list, only_keys)
     list.sort_by(command_order)
     move list
 }

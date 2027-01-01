@@ -1,0 +1,94 @@
+namespace bloodedit
+
+const MAX_MATCH_WINDOW: u64 = 1048576
+
+// Text equal to the selection in some lines: the visible ones to paint it, all
+// of them for the overview ruler. The find
+// widget's case and word options apply, as in VS Code.
+fn Workbench.selection_matches(s: Workbench, tab: Tab, o: Options, first: u64, last: u64, window: u64 = MAX_MATCH_WINDOW) -> Vec<editor.Selection> {
+    if !o.selection_highlight || tab.model.selections.is_empty() { return [] }
+    let b = tab.model.buffer
+    let main = tab.model.primary()
+    let size = main.hi() - main.lo()
+    if size == 0 || size > 4096 { return [] }
+    let lines = b.line_at(main.hi()) - b.line_at(main.lo())
+    if lines > 0 && !o.selection_multiline { return [] }
+    let needle = b.slice(main.lo(), main.hi())
+    if needle.trim().is_empty() && !needle.contains("\n") { return [] }
+    if o.selection_maximum > 0 && editor.utf16_len(needle) > o.selection_maximum { return [] }
+    let options = s.occurrence_options(o)
+    let folded = if s.options.sensitive { needle.clone() } else { std.text.lower(needle) }
+    if tab.model.selections.len() > 1 {
+        for sel in tab.model.selections {
+            if sel.hi() - sel.lo() > 4096 { return [] }
+            let text = b.slice(sel.lo(), sel.hi())
+            if !s.options.sensitive { text = std.text.lower(text) }
+            if text != folded { return [] }
+        }
+    }
+    // The find widget already marks these matches.
+    if is_find(s.mode) && !s.options.regexp && options.sensitive == s.options.sensitive && options.word == s.options.word {
+        if (if s.options.sensitive { s.last_find.clone() } else { std.text.lower(s.last_find) }) == folded { return [] }
+    }
+    let from = b.start(std.num.max(1u64, first.saturating_sub(lines)))
+    let to = b.end(std.num.min(b.lines(), last + lines))
+    if to - from > window { return [] }
+    let query = editor.Query.compile(needle, options) ?? return []
+    let result: Vec<editor.Selection> = []
+    for hit in query.collect(b.slice(from, to), RESULT_LIMIT) {
+        let found = editor.Selection { anchor: from + hit.anchor, caret: from + hit.caret }
+        let taken = for sel in tab.model.selections {
+            if sel.lo() < found.hi() && found.lo() < sel.hi() { break true }
+        } else { false }
+        if !taken { result.push(found) }
+    }
+    move result
+}
+
+// editor.selectedTextMatchMode for a selection that the user made.
+fn Workbench.occurrence_options(s: Workbench, o: Options) -> editor.FindOptions {
+    if o.selection_case != 0 { return editor.FindOptions { sensitive: o.selection_case == 1 } }
+    editor.FindOptions { sensitive: s.options.sensitive, word: s.options.word }
+}
+
+fn draw_matches(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, matches: [editor.Selection], active: bool) {
+    let ink = blend(p.t.reading.selection_match, if active { p.t.current } else { p.t.editor })
+    for hit in matches { highlight(mut p, l, tab, row, y, hit, ink, p.t.reading.selection_edge, 1.0) }
+}
+
+test "selection highlight follows find options, limits and multiple selections" {
+    let s = Workbench {}
+    let tab = Tab.fresh("a.txt", "")
+    tab.model = editor.Model.new("a + b\nA + B\nxa + by\n  \n  \n")
+    let o = Options {}
+    tab.model.select(editor.Selection { anchor: 0, caret: 5 })
+    let hits = s.selection_matches(tab, o, 1, 5)
+    assert hits.len() == 2 && hits[0].lo() == 6 && hits[1].lo() == 13
+    s.options.sensitive = true
+    assert s.selection_matches(tab, o, 1, 5).len() == 1
+    o.selection_case = 2
+    assert s.selection_matches(tab, o, 1, 5).len() == 2
+    o.selection_case = 0
+    s.options.sensitive = false
+    s.options.word = true
+    assert s.selection_matches(tab, o, 1, 5).len() == 1
+    s.options.word = false
+    o.selection_maximum = 4
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+    o.selection_maximum = 200
+    s.mode = .Find
+    s.last_find = "A + b"
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+    s.mode = .Normal
+    tab.model.selections.push(editor.Selection { anchor: 6, caret: 11 })
+    assert s.selection_matches(tab, o, 1, 5).len() == 1
+    tab.model.selections[1] = editor.Selection { anchor: 6, caret: 10 }
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+    tab.model.select(editor.Selection { anchor: 20, caret: 22 })
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+    tab.model.select(editor.Selection { anchor: 0, caret: 7 })
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+    o.selection_highlight = false
+    tab.model.select(editor.Selection { anchor: 0, caret: 5 })
+    assert s.selection_matches(tab, o, 1, 5).is_empty()
+}

@@ -2,7 +2,7 @@ namespace bloodedit
 
 // The window owns the actual process handles. They never enter view snapshots.
 struct DebugHost {
-    stdio: Option<std.sys.PipeChild> = .None
+    stdio: Option<std.sys.IoChild> = .None
     node: Option<inspector.Session> = .None
     adapter: NodeAdapter = NodeAdapter {}
 }

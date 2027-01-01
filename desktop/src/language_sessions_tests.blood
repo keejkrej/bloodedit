@@ -84,9 +84,9 @@ test "automatic language services keep TypeScript and Python warm and revoke the
         let s = Workbench { home: root.clone(), trust: WorkspaceTrust { enabled: true } }
         s.folder(root)
         assert s.open_file(ts)
-        let active: Option<std.sys.PipeChild> = .None
+        let active: Option<std.sys.IoChild> = .None
         defer end_child(move active)
-        let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+        let parked: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
         defer close_language_pipes(move parked)
         assert s.load_trust() && s.prompt_trust()
         let _ = s.language_frame(mut active, mut parked)

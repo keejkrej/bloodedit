@@ -15,6 +15,8 @@ struct Theme {
     focus: u32 = 0x377794
     hover: u32 = 0x2c2d2e
     selected: u32 = 0x313233
+    // The selected row of a list without the focus.
+    row: u32 = 0x2c2d2e
     active: u32 = 0xededed
     selection: u32 = 0x245b73
     word: u32 = 0x19303b
@@ -59,6 +61,9 @@ struct Theme {
     current_removed_line: u32 = UNSET_RGB
     current_added_text: u32 = UNSET_RGB
     current_removed_text: u32 = UNSET_RGB
+    marks: MarkPalette = MarkPalette {}
+    bars: BarPalette = BarPalette {}
+    reading: ReadingPalette = ReadingPalette {}
 }
 
 fn theme(light: bool) -> Theme {
@@ -67,13 +72,14 @@ fn theme(light: bool) -> Theme {
         light: true, chrome: 0xfafafd, editor: 0xffffff, border: 0xf0f1f2, edge: 0xe2e2e5
         marker_error: 0xe51400, marker_warning: 0x855f00, marker_info: 0x1a75ff
         text: 0x202020, code: 0x202020, secondary: 0x606060, line_number: 0x606060
-        focus: 0x0069cc, hover: 0xe7e7e8, selected: 0xd6d6d6, active: 0x202020
+        focus: 0x0069cc, hover: 0xe7e7e8, selected: 0xd6d6d6, row: 0xe7e7e8, active: 0x202020
         selection: 0xbfd9f2, word: 0xd9e9f7, suggest: 0xd6d6d8, guide: 0xf6f6f7
         read_use: 0xd9e9f7, read_active: 0xd5e4f3, write_use: 0xd9e9f7, write_active: 0xd5e4f3
         text_use: 0xd9e9f7, text_active: 0xd5e4f3
         active_guide: 0xadaeb0, folded: 0xe7f2fa, folded_active: 0xddeaef
         current: 0xfafafa, popup: 0xfafafd, tabstrip: 0xf0f0f3
         accent: 0x0069cc, link: 0x0069cc, error: 0xad0707, key: 0xe2e2e5
+        marks: light_marks(), bars: light_bars(), reading: ReadingPalette.modern(true)
     }
 }
 
@@ -160,6 +166,7 @@ fn Surface.file(mut p: Surface, x: f32, y: f32, h: f32, name: str, language: str
             ink = color
         }
     }
+    if p.t.light { ink = seti_light(ink) }
     if ext(name) == "blood" || language == "blood" { p.icon(rect(x, y, 18.0, h), "flame", 0xf26c74, 15.0) }
     else { p.text(rect(x - 4.0, y, 26.0, h), glyph(cp), ink, 19.5, SETI, .Center) }
 }

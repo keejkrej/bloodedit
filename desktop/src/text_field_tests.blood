@@ -1,0 +1,58 @@
+namespace bloodedit
+
+test "workbench shortcuts run from text fields and typing keys stay in the field" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.on_text("one\ntwo one\n")
+        s.command(.Find)
+        s.on_text("one")
+        assert is_find(s.mode)
+        let shown = s.side_visible
+        // The Find widget keeps the focus while the layout around it changes.
+        s.on_key(char_key("b"), ui.Mods { cmd: true })
+        assert s.side_visible != shown && is_find(s.mode)
+        s.on_key(char_key("b"), ui.Mods { cmd: true })
+        assert s.side_visible == shown && is_find(s.mode) && s.prompt.buffer.text() == "one"
+        s.on_key(char_key("a"), ui.Mods { cmd: true })
+        assert is_find(s.mode) && s.prompt.selected() == "one" && s.tabs[0].model.selected() != s.tabs[0].model.buffer.text()
+        s.on_key(char_key("g"), ui.Mods { cmd: true })
+        assert s.mode == .GoLine
+        s.command(.SearchFiles)
+        assert s.mode == .WorkspaceSearch
+        s.on_key(char_key("e"), ui.Mods { cmd: true, shift: true })
+        assert s.side == .Explorer && s.mode == .Normal && s.focus_tree
+        s.command(.SearchFiles)
+        s.on_key(char_key("z"), ui.Mods { cmd: true })
+        assert s.mode == .WorkspaceSearch
+        s.on_key(char_key("j"), ui.Mods { cmd: true })
+        assert s.panel_visible
+    }
+}
+
+test "a comparison opens in the focused group of a split and scrolls in either one" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.on_text("text\n")
+        s.command(.Split)
+        assert s.split.is_some() && s.right
+        s.compare("a ↔ b", "row\n".repeat(200), "${"row\n".repeat(199)}new\n", "a", "b", "", "a.txt")
+        assert s.split == .Some(0) && s.right && s.in_diff()
+        s.other_group()
+        assert !s.right && s.split is .Some(n) && s.tabs[n].side_by_side() && !s.in_diff()
+        let l = s.dimensions()
+        let screen = render(s, l)
+        let (x, y) = (l.other.x + l.other.w * 0.25, l.other.y + l.other.h * 0.5)
+        assert screen.hit(x, y) == .SwitchGroup
+        let before = if s.tabs[1].comparison is .Some(d) { d.top } else { NO_TAB }
+        s.scroll(x, y, 0.0, -300.0, ui.Mods {})
+        assert s.tabs[1].comparison is .Some(d) && d.top < before
+        // Opening the same comparison again uses the group that shows it.
+        s.compare("a ↔ b", "1\n", "2\n", "a", "b", "", "a.txt")
+        assert s.right && s.active == 1 && s.tabs.len() == 2 && s.split == .Some(0) && s.in_diff()
+        s.command(.Split)
+        assert s.split == .Some(1) && s.active == 1 && s.in_diff()
+        let _ = render(s, s.dimensions())
+    }
+}

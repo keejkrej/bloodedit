@@ -12,13 +12,18 @@ fn action_request(tab: Tab, uri: str, action: Action) -> str {
     let start = tab.model.buffer.position(sel.lo())
     let end = tab.model.buffer.position(sel.hi())
     let diagnostics = ""
-    for issue in tab.issues {
+    for i in 0..tab.diagnostic_count() {
+        let issue = tab.diagnostic(i)
         if issue.diagnostic.is_empty() || issue.pos.line > end.line || issue.end.line < start.line { continue }
         if diagnostics.len() >= 262144 { break }
         if !diagnostics.is_empty() { diagnostics.push(",") }
         diagnostics.push(issue.diagnostic)
     }
-    let only = if action == .OrganizeImports { ",\"only\":[\"source.organizeImports\"]" } else { "" }
+    let only = match action {
+        .OrganizeImports => ",\"only\":[\"source.organizeImports\"]"
+        .Refactor => ",\"only\":[\"refactor\"]", .SourceAction => ",\"only\":[\"source\"]"
+        _ => ""
+    }
     let range = "{\"start\":${wire_position(start)},\"end\":${wire_position(end)}}"
     "{\"textDocument\":{\"uri\":$uri},\"range\":$range,\"context\":{\"diagnostics\":[$diagnostics],\"triggerKind\":1$only}}"
 }
@@ -81,6 +86,7 @@ fn Workbench.action_results(mut s: Workbench, list: std.json.Value, action: Acti
             if title.is_empty() { continue }
             if action == .OrganizeImports && !kind.starts_with("source.organizeImports") { continue }
             if action == .QuickFix && kind.starts_with("source.") { continue }
+            if action == .Refactor && !kind.starts_with("refactor") || action == .SourceAction && !kind.starts_with("source") { continue }
             if !field(item, "edit").is_object() && !s.supported_refactor(item) &&
                 !(resolve && item.get_view("data").is_some() && item.get_view("command").is_none()) { continue }
             offers.push(CodeFix { title: move title, group: action_group(kind), server: move item })

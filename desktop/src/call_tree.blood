@@ -1,0 +1,274 @@
+namespace bloodedit
+
+// The model behind the call hierarchy, used by both the References view and
+// the inline peek. Children are requested when a row is opened. A recursive
+// call is an ordinary child, so it only grows as far as the reader opens it.
+const CALL_NODES: u64 = 5000
+const CALL_CHILDREN: u64 = 1000
+const CALL_SITES: u64 = 500
+const CALL_ITEM_BYTES: u64 = 65536
+
+@derive(Copy, Eq)
+enum Branch { Fresh, Loading, Ready }
+
+struct CallNode {
+    name: str
+    detail: str = ""
+    kind: str = ""
+    path: str = ""
+    pos: editor.Position = editor.Position {}
+    length: u64 = 0
+    sites: Vec<editor.Range> = []
+    // The server's own item is returned to it unchanged, including its data.
+    wire: str = ""
+    parent: Option<u64> = .None
+    depth: u64 = 0
+    open: bool = false
+    branch: Branch = .Fresh
+    children: Vec<u64> = []
+    stamp: u64 = 0
+    width: f32 = 0.0
+}
+
+struct CallTree {
+    active: bool = false
+    outgoing: bool = false
+    waiting: bool = false
+    settle: bool = false
+    ticket: u64 = 0
+    root: str = ""
+    language: str = ""
+    note: str = ""
+    full: bool = false
+    nodes: Vec<CallNode> = []
+    roots: Vec<u64> = []
+    rows: Vec<u64> = []
+    cursor: u64 = 0
+    top: u64 = 0
+}
+
+fn wire_span(value: std.json.Value) -> Option<editor.Range> {
+    let start = parse_wire_position(field(value, "start")) ?? return .None
+    let end = parse_wire_position(field(value, "end")) ?? return .None
+    if end.before(start) { return .None }
+    .Some(editor.Range { start, end })
+}
+
+fn call_order(a: editor.Range, b: editor.Range) -> Ordering {
+    if a.start.before(b.start) { .Less } else if b.start.before(a.start) { .Greater } else { .Equal }
+}
+
+fn call_node(item: std.json.Value, sites: std.json.Value) -> Option<CallNode> {
+    let name = limited(single_line(string_field(item, "name")), 256)
+    let path = uri_file(string_field(item, "uri")) ?? return .None
+    let span = wire_span(field(item, "selectionRange")) ?? return .None
+    let wire = item.encode()
+    if name.is_empty() || wire.len() > CALL_ITEM_BYTES { return .None }
+    let length = if span.start.line == span.end.line { span.end.column - span.start.column } else { 0u64 }
+    let node = CallNode {
+        name: move name, path: move path, pos: span.start, length, wire: move wire,
+        detail: limited(single_line(string_field(item, "detail")), 256),
+        kind: symbol_kind(number_field(item, "kind") ?? 0)
+    }
+    if sites.is_array() {
+        for i in 0..std.num.min(CALL_SITES, sites.len()) {
+            if sites.at_view(i) is .Some(site) && wire_span(site) is .Some(range) { node.sites.push(range) }
+        }
+    }
+    node.sites.sort_by(call_order)
+    .Some(move node)
+}
+
+fn CallTree.add(mut t: CallTree, move node: CallNode, parent: Option<u64>) -> bool {
+    let n = t.nodes.len()
+    if n >= CALL_NODES { t.full = true; return false }
+    node.parent = parent
+    if parent is .Some(p) {
+        node.depth = t.nodes[p].depth + 1
+        t.nodes[p].children.push(n)
+    } else { t.roots.push(n) }
+    t.nodes.push(move node)
+    true
+}
+
+fn CallTree.prepare(mut t: CallTree, list: std.json.Value) {
+    t.nodes.clear()
+    t.roots.clear()
+    t.rows.clear()
+    t.cursor = 0
+    t.top = 0
+    t.waiting = false
+    if !list.is_array() { return }
+    for i in 0..std.num.min(100u64, list.len()) {
+        if list.at_view(i) is .Some(item) && call_node(item, .Null) is .Some(node) { let _ = t.add(move node, .None) }
+    }
+    t.rebuild()
+}
+
+fn call_place(a: CallNode, b: CallNode) -> Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.pos.before(b.pos) { .Less } else if b.pos.before(a.pos) { .Greater } else { .Equal }
+}
+
+fn CallTree.grow(mut t: CallTree, parent: u64, list: std.json.Value) {
+    if parent >= t.nodes.len() || t.nodes[parent].branch != .Loading { return }
+    t.nodes[parent].branch = .Ready
+    let found: Vec<CallNode> = []
+    let key = if t.outgoing { "to" } else { "from" }
+    if list.is_array() {
+        for i in 0..std.num.min(CALL_CHILDREN, list.len()) {
+            if list.at_view(i) is .Some(call) && call_node(field(call, key), field(call, "fromRanges")) is .Some(node) {
+                found.push(move node)
+            }
+        }
+    }
+    found.sort_by(call_place)
+    for node in found { if !t.add(node.clone(), .Some(parent)) { break } }
+    t.rebuild()
+}
+
+fn CallTree.rebuild(mut t: CallTree) {
+    let current: Option<u64> = if t.cursor < t.rows.len() { .Some(t.rows[t.cursor]) } else { .None }
+    t.rows.clear()
+    let stack: Vec<u64> = []
+    for i in 0..t.roots.len() { stack.push(t.roots[t.roots.len() - 1 - i]) }
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        t.rows.push(n)
+        if !t.nodes[n].open { continue }
+        let count = t.nodes[n].children.len()
+        for i in 0..count { stack.push(t.nodes[n].children[count - 1 - i]) }
+    }
+    if current is .Some(n) {
+        for i in 0..t.rows.len() { if t.rows[i] == n { t.cursor = i; break } }
+    }
+    t.cursor = std.num.min(t.cursor, t.rows.len().saturating_sub(1))
+    t.top = std.num.min(t.top, t.rows.len().saturating_sub(1))
+}
+
+// Returns true when the children still have to be requested.
+fn CallTree.set_open(mut t: CallTree, n: u64, open: bool) -> bool {
+    if n >= t.nodes.len() { return false }
+    t.nodes[n].open = open
+    let needed = open && t.nodes[n].branch == .Fresh
+    if needed { t.nodes[n].branch = .Loading }
+    t.rebuild()
+    needed
+}
+
+fn CallTree.fail(mut t: CallTree, n: u64) {
+    if n >= t.nodes.len() { return }
+    t.nodes[n].branch = .Fresh
+    t.nodes[n].open = false
+    t.rebuild()
+}
+
+// Start again from the same symbols in the other direction.
+fn CallTree.turn(mut t: CallTree, outgoing: bool) {
+    let roots: Vec<CallNode> = []
+    for n in t.roots {
+        let node = t.nodes[n].clone()
+        node.children.clear()
+        node.branch = .Fresh
+        node.open = false
+        roots.push(move node)
+    }
+    t.outgoing = outgoing
+    t.full = false
+    t.note = ""
+    t.nodes = move roots
+    t.roots.clear()
+    for i in 0..t.nodes.len() { t.roots.push(i) }
+    t.rows.clear()
+    t.cursor = 0
+    t.top = 0
+    t.rebuild()
+}
+
+fn CallTree.collapse(mut t: CallTree) {
+    for i in 0..t.nodes.len() { t.nodes[i].open = false }
+    t.cursor = 0
+    t.rebuild()
+}
+
+fn CallTree.dismiss(mut t: CallTree, n: u64) {
+    if n >= t.nodes.len() { return }
+    let list = if t.nodes[n].parent is .Some(p) { std.mem.replace(mut t.nodes[p].children, []) } else { std.mem.replace(mut t.roots, []) }
+    for i in 0..list.len() { if list[i] == n { let _ = list.try_remove(i); break } }
+    if t.nodes[n].parent is .Some(p) { t.nodes[p].children = move list } else { t.roots = move list }
+    t.rebuild()
+}
+
+fn CallTree.select(mut t: CallTree, n: u64) {
+    if n >= t.nodes.len() { return }
+    let above = t.nodes[n].parent
+    while above is .Some(p) { t.nodes[p].open = true; above = t.nodes[p].parent }
+    t.rebuild()
+    for i in 0..t.rows.len() { if t.rows[i] == n { t.cursor = i; break } }
+}
+
+// Enter the loaded children first, then continue with the siblings.
+fn CallTree.neighbor(t: CallTree, forward: bool) -> Option<u64> {
+    if t.cursor >= t.rows.len() { return .None }
+    let n = t.rows[t.cursor]
+    let own = t.nodes[n].children
+    if !own.is_empty() { return .Some(if forward { own[0] } else { own[own.len() - 1] }) }
+    let list = if t.nodes[n].parent is .Some(p) { t.nodes[p].children.clone() } else { t.roots.clone() }
+    let count = list.len()
+    for i in 0..count { if list[i] == n { return .Some(list[if forward { (i + 1) % count } else { (i + count - 1) % count }]) } }
+    .None
+}
+
+fn CallTree.keep_visible(mut t: CallTree, capacity: u64) {
+    if t.cursor < t.top { t.top = t.cursor }
+    if t.cursor >= t.top + capacity { t.top = t.cursor + 1 - capacity }
+    t.top = std.num.min(t.top, t.rows.len().saturating_sub(capacity))
+}
+
+// The first call in a caller, or the declaration for everything else.
+fn CallTree.place(t: CallTree, n: u64) -> Choice {
+    let node = t.nodes[n]
+    let pos = if !t.outgoing && !node.sites.is_empty() { node.sites[0].start } else { node.pos }
+    Choice { title: node.name.clone(), path: node.path.clone(), pos }
+}
+
+// What the peek previews: the calls themselves, which for an outgoing call
+// are in the parent's file, or the declaration of a root.
+fn CallTree.preview(t: CallTree, n: u64) -> Vec<Choice> {
+    let node = t.nodes[n]
+    let path = if t.outgoing && node.parent is .Some(p) { t.nodes[p].path.clone() } else { node.path.clone() }
+    let list: Vec<Choice> = []
+    for site in node.sites {
+        let highlight = if site.start.line == site.end.line { site.end.column - site.start.column } else { 0u64 }
+        list.push(Choice { title: node.name.clone(), path: path.clone(), pos: site.start, highlight })
+    }
+    if list.is_empty() { list.push(Choice { title: node.name.clone(), path: move path, pos: node.pos, highlight: node.length }) }
+    move list
+}
+
+enum CallMove { Ignored, Moved, Open(u64), Close(u64) }
+
+fn CallTree.travel(mut t: CallTree, key: ui.KeyIn, page: u64) -> CallMove {
+    let count = t.rows.len()
+    if count == 0 { return .Ignored }
+    let n = t.rows[t.cursor]
+    let node = t.nodes[n]
+    match key {
+        .Up => t.cursor = t.cursor.saturating_sub(1)
+        .Down => t.cursor = std.num.min(count - 1, t.cursor + 1)
+        .PageUp => t.cursor = t.cursor.saturating_sub(page)
+        .PageDown => t.cursor = std.num.min(count - 1, t.cursor + page)
+        .Home => t.cursor = 0
+        .End => t.cursor = count - 1
+        .Right => {
+            if !node.open { return .Open(n) }
+            if !node.children.is_empty() { t.cursor += 1 }
+        }
+        .Left => {
+            if node.open { return .Close(n) }
+            if node.parent is .Some(p) { t.select(p) }
+        }
+        _ => return .Ignored
+    }
+    .Moved
+}

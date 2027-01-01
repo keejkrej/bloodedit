@@ -20,7 +20,7 @@ struct FixMenu {
 fn Tab.can_fix(tab: Tab) -> bool {
     if tab.readonly || tab.model.buffer.len() > SEARCH_BYTES { return false }
     let pos = tab.model.position()
-    for issue in tab.issues { if issue.pos.line == pos.line { return true } }
+    for i in 0..tab.diagnostic_count() { if tab.diagnostic(i).pos.line == pos.line { return true } }
     if !tab.model.primary().empty() { return false }
     let name = tab.language_file()
     if ext(name) != "ts" && ext(name) != "tsx" { return false }
@@ -119,6 +119,8 @@ fn Workbench.present_fixes(mut s: Workbench, move offers: Vec<CodeFix>, action: 
     if offers.is_empty() && action == .QuickFix { s.tabs[i].local_fixes(mut offers) }
     if offers.is_empty() {
         s.notice(if action == .OrganizeImports { "No import edits available. Start a language server that supports Organize Imports." }
+            else if action == .Refactor { "No refactorings available." }
+            else if action == .SourceAction { "No source actions available." }
             else { "No code actions available." })
         return
     }

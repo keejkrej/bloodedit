@@ -97,7 +97,54 @@ struct FoldTest {
 }
 
 @derive(std.Json)
+struct WordStop {
+    source: str
+    at: editor.Position
+    left: editor.Position
+    several: editor.Position
+    right: editor.Position
+    back: editor.Position
+    forward: editor.Position
+}
+
+@derive(std.Json)
+struct WordDrag {
+    source: str
+    start: editor.Position
+    end: editor.Position
+    destination: editor.Position
+    anchor: editor.Position
+    caret: editor.Position
+}
+
+fn compare_words(suite: Suite) -> u64 needs { std.sys.Stdio } {
+    let failures: u64 = 0
+    for w in suite.words {
+        let b = editor.Buffer.new(w.source)
+        let at = b.offset(w.at)
+        let got = [b.word_left(at), b.word_left(at, true), b.word_right(at), b.word_delete_left(at), b.word_delete_right(at)]
+        let want = [w.left, w.several, w.right, w.back, w.forward]
+        let names = ["left", "left with several cursors", "right", "delete left", "delete right"]
+        for i in 0..5u64 {
+            if b.position(got[i]) == want[i] { continue }
+            if failures < 8 { std.sys.Stdio.eprintln("Word ${names[i]} from ${w.at} on ${std.json.encode(w.source)}: expected ${want[i]}, got ${b.position(got[i])}.") }
+            failures += 1
+        }
+    }
+    for d in suite.word_drags {
+        let b = editor.Buffer.new(d.source)
+        let got = b.drag_words(editor.Selection { anchor: b.offset(d.start), caret: b.offset(d.end) }, b.offset(d.destination))
+        if b.position(got.anchor) == d.anchor && b.position(got.caret) == d.caret { continue }
+        if failures < 8 { std.sys.Stdio.eprintln("Word drag from ${d.start}..${d.end} to ${d.destination} on ${std.json.encode(d.source)}: expected ${d.anchor}..${d.caret}, got ${b.position(got.anchor)}..${b.position(got.caret)}.") }
+        failures += 1
+    }
+    failures
+}
+
+@derive(std.Json)
 struct Suite {
+    words: Vec<WordStop>
+    word_drags: Vec<WordDrag>
     folds: Vec<FoldTest>
     merges: Vec<MergeExample>
     drags: Vec<Drag>
@@ -163,7 +210,7 @@ pub fn main() -> u8 {
         }
         let guesses: u64 = 0
         let edits: u64 = 0
-        let failures: u64 = 0
+        let failures = compare_words(suite)
         let guide_checks = 0u64
         for i in 0..suite.folds.len() {
             let item = suite.folds[i]
@@ -262,7 +309,7 @@ pub fn main() -> u8 {
             guesses += traces[i].guesses.len()
         }
         if failures > 0 { return 1 }
-        std.sys.Stdio.write_out("Matched ${traces.len()} Code OSS traces with $guesses indentation checks, ${suite.folds.len()} fold maps, $guide_checks guides, ${suite.cases.len()} replacements, ${suite.blocks.len()} block comments, ${suite.drags.len()} drags, ${suite.merges.len()} conflict resolutions and $edits edits, probes, undo and redo.\n") ?? return 2
+        std.sys.Stdio.write_out("Matched ${traces.len()} Code OSS traces with $guesses indentation checks, ${suite.folds.len()} fold maps, $guide_checks guides, ${suite.cases.len()} replacements, ${suite.blocks.len()} block comments, ${suite.drags.len()} drags, ${suite.words.len()} word stops, ${suite.word_drags.len()} word drags, ${suite.merges.len()} conflict resolutions and $edits edits, probes, undo and redo.\n") ?? return 2
         0
     }
 }

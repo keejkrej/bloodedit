@@ -17,7 +17,7 @@ fn Workbench.scoped_editor(s: Workbench) -> bool {
 
 fn scoped_action(a: Action) -> bool {
     match a {
-        .ToggleAutoClose | .ToggleWhitespace | .ToggleWrap | .ToggleMinimap | .ToggleTrim |
+        .ToggleAutoClose | .ToggleWrap | .ToggleMinimap | .ToggleTrim |
         .SettingFont | .FontFamily | .LineHeight => true
         .Setting(key) => key != .Preview
         _ => false
@@ -38,7 +38,6 @@ fn Workbench.settings_snapshot(s: Workbench, id: str) -> Workbench {
     view.editor_options = options.editor
     view.tab_size = options.size
     view.spaces = options.spaces
-    view.whitespace = options.whitespace
     view.auto_close = options.auto_close
     view.numbers = options.numbers
     view.minimap = options.minimap
@@ -49,7 +48,6 @@ fn Workbench.settings_snapshot(s: Workbench, id: str) -> Workbench {
     view.prefs.tab_size = view.tab_size
     view.prefs.spaces = view.spaces
     view.prefs.numbers = view.numbers
-    view.prefs.whitespace = view.whitespace
     view.prefs.auto_close = view.auto_close
     view.prefs.minimap = view.minimap
     view.prefs.wrap = view.wrap
@@ -92,7 +90,6 @@ fn Workbench.scoped_edit(mut s: Workbench, action: Action, value: u64, text: str
         .ToggleWrap => view.prefs.wrap = !view.prefs.wrap
         .ToggleMinimap => view.prefs.minimap = !view.prefs.minimap
         .ToggleTrim => view.prefs.trim = !view.prefs.trim
-        .ToggleWhitespace => view.prefs.whitespace = !view.prefs.whitespace
         .SettingFont => {
             if value < 8 || value > 40 { s.notice("Font size must be between 8 and 40 pixels."); return }
             view.prefs.font_size = value

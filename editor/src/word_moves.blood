@@ -1,0 +1,196 @@
+namespace editor
+
+// Word stops of the default Windows keys: cursorWordLeft (WordStartFast),
+// cursorWordEndRight (WordEnd) and deleteWordLeft/Right. Words never cross a
+// line, and everything outside the default wordSeparators is a word character.
+priv fn word_kind(b: u8) -> u8 {
+    if b == 9 || b == 32 { return 0 }
+    if b < 33 || b > 126 || b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { return 1 }
+    2
+}
+
+/// A run of one character class. The outer class is the one behind the run in
+/// the direction of the scan.
+@derive(Copy)
+struct WordRun { start: u64, end: u64, kind: u8, outer: u8 = 0 }
+
+fn WordRun.single(w: WordRun) -> bool { w.kind == 2 && w.end - w.start == 1 && w.outer == 1 }
+
+priv fn word_run(text: str, at: u64) -> WordRun {
+    let kind = word_kind(text.byte(at))
+    let start = at
+    let end = at + 1
+    while start > 0 && word_kind(text.byte(start - 1)) == kind { start -= 1 }
+    while end < text.len() && word_kind(text.byte(end)) == kind { end += 1 }
+    WordRun { start, end, kind }
+}
+
+priv fn run_before(text: str, at: u64) -> Option<WordRun> {
+    let i = at
+    while i > 0 && word_kind(text.byte(i - 1)) == 0 { i -= 1 }
+    if i == 0 { return .None }
+    let run = word_run(text, i - 1)
+    if run.start > 0 { run.outer = word_kind(text.byte(run.start - 1)) }
+    .Some(run)
+}
+
+priv fn run_after(text: str, at: u64) -> Option<WordRun> {
+    let i = at
+    while i < text.len() && word_kind(text.byte(i)) == 0 { i += 1 }
+    if i == text.len() { return .None }
+    let run = word_run(text, i)
+    if run.end < text.len() { run.outer = word_kind(text.byte(run.end)) }
+    .Some(run)
+}
+
+/// Several cursors stop at every separator so that they stay aligned.
+pub fn Buffer.word_left(b: Buffer, at: u64, several: bool = false) -> u64 {
+    let row = b.line_at(at)
+    let caret = at
+    if at == b.start(row) && row > 1 {
+        row -= 1
+        caret = b.end(row)
+    }
+    let start = b.start(row)
+    let text = b.line(row)
+    let .Some(run) = run_before(text, caret - start) else { return start }
+    if !several && run.single() { run = run_before(text, run.start) ?? return start }
+    start + run.start
+}
+
+pub fn Buffer.word_right(b: Buffer, at: u64) -> u64 {
+    let row = b.line_at(at)
+    let caret = at
+    if at == b.end(row) && row < b.lines() {
+        row += 1
+        caret = b.start(row)
+    }
+    let start = b.start(row)
+    let text = b.line(row)
+    let .Some(run) = run_after(text, caret - start) else { return b.end(row) }
+    if run.single() { run = run_after(text, run.end) ?? return b.end(row) }
+    start + run.end
+}
+
+/// Start of the text removed by Ctrl+Backspace. Two or more blanks before the
+/// caret go on their own, and a line start joins the previous line.
+pub fn Buffer.word_delete_left(b: Buffer, at: u64) -> u64 {
+    let start = b.start(b.line_at(at))
+    if at == start { return b.previous(at) }
+    let text = b.line(b.line_at(at))
+    let col = at - start
+    let blank = col
+    while blank > 0 && word_kind(text.byte(blank - 1)) == 0 { blank -= 1 }
+    if col - blank > 1 { return start + blank }
+    let .Some(run) = run_before(text, col) else { return start }
+    start + run.start
+}
+
+/// End of the text removed by Ctrl+Delete.
+pub fn Buffer.word_delete_right(b: Buffer, at: u64) -> u64 {
+    let row = b.line_at(at)
+    let start = b.start(row)
+    let text = b.line(row)
+    let col = at - start
+    if col == text.len() {
+        if row == b.lines() { return at }
+        let next = b.start(row + 1)
+        let .Some(run) = run_after(b.line(row + 1), 0) else { return b.end(row + 1) }
+        return next + run.start
+    }
+    let blank = col
+    while blank < text.len() && word_kind(text.byte(blank)) == 0 { blank += 1 }
+    if blank > col { return start + blank }
+    let .Some(run) = run_after(text, col) else { return b.end(row) }
+    start + run.end
+}
+
+/// Continue a double-click selection. The caret snaps to the far side of a
+/// word only when the pointer is inside it.
+pub fn Buffer.drag_words(b: Buffer, first: Selection, at: u64) -> Selection {
+    let row = b.line_at(at)
+    let start = b.start(row)
+    let text = b.line(row)
+    let col = at - start
+    let lo = at
+    let hi = at
+    if col > 0 && col < text.len() && word_kind(text.byte(col)) == 1 && word_kind(text.byte(col - 1)) == 1 {
+        let run = word_run(text, col)
+        lo = start + run.start
+        hi = start + run.end
+    }
+    if at >= first.lo() && at <= first.hi() { return Selection { anchor: first.lo(), caret: first.hi() } }
+    if at < first.lo() { return Selection { anchor: first.hi(), caret: lo } }
+    Selection { anchor: first.lo(), caret: hi }
+}
+
+/// Continue a triple-click selection by complete lines.
+pub fn Buffer.drag_lines(b: Buffer, first: Selection, at: u64) -> Selection {
+    let row = b.line_at(at)
+    let origin = b.line_at(first.lo())
+    if row < origin { return Selection { anchor: first.hi(), caret: b.start(row) } }
+    if row == origin { return Selection { anchor: first.lo(), caret: first.hi() } }
+    let end = if row < b.lines() { b.start(row + 1) } else { b.len() }
+    Selection { anchor: first.lo(), caret: end }
+}
+
+test "word movement stops where the default Windows keys stop" {
+    let b = Buffer.new("  foo.bar_1 += $$x;\n\n  end")
+    let stops: Vec<u64> = []
+    let at: u64 = 0
+    while at < b.len() { at = b.word_right(at); stops.push(at) }
+    assert stops == [5u64, 11, 14, 17, 18, 19, 25]
+    stops.clear()
+    while at > 0 { at = b.word_left(at); stops.push(at) }
+    assert stops == [22u64, 20, 19, 16, 15, 12, 6, 2, 0]
+}
+
+test "several cursors stop at a separator" {
+    let b = Buffer.new("foo.bar")
+    assert b.word_left(4) == 0 && b.word_left(4, true) == 3
+    let m = Model.new("a.foo\nb.foo")
+    m.select(Selection.at(2))
+    assert m.add_cursor(Selection.at(8))
+    m.navigate(.WordLeft, false)
+    assert m.selections == [Selection.at(1), Selection.at(7)]
+}
+
+test "deleting by words uses the whitespace heuristics" {
+    let m = Model.new("one   two\n  three")
+    m.select(Selection.at(6))
+    assert m.erase(true, true) && m.buffer.text() == "onetwo\n  three"
+    assert m.undo() && m.erase(false, true) && m.buffer.text() == "one   \n  three"
+    assert m.erase(false, true) && m.buffer.text() == "one   three"
+    m.select(Selection.at(4))
+    assert m.erase(true, true) && m.buffer.text() == "  three"
+    m.select(Selection.at(0))
+    assert !m.erase(true, true)
+    assert m.erase(false, true) && m.buffer.text() == "three"
+    m.navigate(.End, false)
+    assert !m.erase(false, true)
+}
+
+test "Ctrl+Backspace removes an empty pair" {
+    let m = Model.new("call()")
+    m.select(Selection.at(5))
+    assert m.erase(true, true) && m.buffer.text() == "call"
+}
+
+test "dragging after a double click extends by words" {
+    let b = Buffer.new("alpha beta gamma\nnext line")
+    let first = Selection { anchor: 6, caret: 10 }
+    assert b.drag_words(first, 8) == first
+    assert b.drag_words(first, 13) == Selection { anchor: 6, caret: 16 }
+    assert b.drag_words(first, 11) == Selection { anchor: 6, caret: 11 }
+    assert b.drag_words(first, 2) == Selection { anchor: 10, caret: 0 }
+    assert b.drag_words(first, 19) == Selection { anchor: 6, caret: 21 }
+}
+
+test "dragging after a triple click extends by lines" {
+    let b = Buffer.new("one\ntwo\nthree\nfour")
+    let first = Selection { anchor: 4, caret: 8 }
+    assert b.drag_lines(first, 6) == first
+    assert b.drag_lines(first, 1) == Selection { anchor: 8, caret: 0 }
+    assert b.drag_lines(first, 9) == Selection { anchor: 4, caret: 14 }
+    assert b.drag_lines(first, 16) == Selection { anchor: 4, caret: 18 }
+}

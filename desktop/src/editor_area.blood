@@ -9,7 +9,11 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
         draw_markdown(s, index, m, l.area, mut p)
         return
     }
-    if focused && tab.comparison is .Some(d) && !d.inline { draw_comparison(s, tab, d, l, mut p); return }
+    if tab.comparison is .Some(d) && !d.inline {
+        draw_comparison(s, tab, d, l, mut p, focused)
+        if !focused { p.target(rect(l.area.x, l.area.y + TABS, l.area.w, l.area.h - TABS), .SwitchGroup) }
+        return
+    }
     let cfg = s.document_options(tab)
     let t = p.t
     t.guides = cfg.editor.guides
@@ -37,7 +41,12 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
     let provider = words && s.provider_highlights(tab)
     let matches = provider && s.ls.highlights.query.matches(tab)
     let word = if words && (!provider || matches && s.ls.highlights.query.fallback) { tab.active_word() } else { "" }
-    let pairs = tab.active_pairs()
+    let pairs = tab.active_pairs(cfg.editor.match_brackets)
+    let pair_guides = if rows.is_empty() { [] } else { tab.pair_guides(cfg.editor, view.sel.caret, rows[0].line, rows[rows.len() - 1].line) }
+    let styles: Vec<TextStyle> = []
+    if !rows.is_empty() { tab.tag_styles(cfg.editor, t, rows[0].line, rows[rows.len() - 1].line, mut styles) }
+    let shown_tab = if focused { s.active } else { s.split ?? s.active }
+    let same_text = if focused && !rows.is_empty() { s.selection_matches(tab, cfg.editor, rows[0].line, rows[rows.len() - 1].line) } else { [] }
     if tab.search_page is .Some(page) { draw_document_header(s, l, page, mut p, focused) }
     let searching = (tab.search_page.is_some() || (s.side_visible && s.side == .Search)) && !tab.search_marks.is_empty()
     let light = focused && (s.mode == .Normal || s.mode == .Marker || s.mode == .WorkspaceSearch || s.mode == .Change || s.mode == .References) && !s.focus_tree && !s.in_terminal() && !s.assist.visible() && tab.model.selections.len() == 1 && tab.can_fix()
@@ -52,8 +61,9 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
     let projection = s.projections[if focused { 0u64 } else { 1u64 }]
     let total = projection.total(count)
     let top = std.num.min(total, projection.row(first, view.sub))
-    let start_row = if total > map_rows { 1 + (top - 1) * (total - map_rows) / total } else { 1u64 }
-    let end_row = std.num.min(total, start_row + map_rows - 1)
+    let shown = minimap_rows(track.content, l.map_w, total, top)
+    let start_row = shown.first
+    let end_row = shown.last
     let map_first = projection.location(start_row).top
     let map_last = projection.location(end_row).top
     let lexer = syntax.start(language(tab.language_file()))
@@ -94,20 +104,12 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
         else if tab.search_page is .Some(page) { search_line_tokens(page, line, text, mut spans) }
         else if xml { tags.line(text, mut spans) }
         else if !markdown { syntax.lex_line(mut lexer, text, mut spans) }
-        if map_rows > 0 && line >= map_first && line <= map_last && projection.contains(line) {
-            let row = projection.row(line)
-            let wrapped = projection.row(line, 1) != row
-            if wrapped {
-                let bands = tab.lines_at(line, l, true, 0)
-                for i in 0..bands.len() {
-                    if row + i > end_row { break }
-                    if row + i >= start_row { paint_map_line(mut p, track, text, spans, row + i - start_row, tab.model.tab_size, bands[i]) }
-                }
-            } else if row >= start_row && row <= end_row {
-                paint_map_line(mut p, track, text, spans, row - start_row, tab.model.tab_size)
-            }
+        let mapped = map_rows > 0 && line >= map_first && line <= map_last && projection.contains(line)
+        if long {
+            runs.clear()
+            runs.push(InkSpan { lo: 0, hi: text.len(), ink: t.code, kind: .Plain })
         }
-        if !long && line <= last {
+        if !long && (mapped || line <= last) {
             if tab.search_page.is_some() && spans.len() == 1 && spans[0].tone == .Info {
                 runs.clear()
                 runs.push(InkSpan { lo: 0, hi: text.len(), ink: if t.light { 0x0451a5 } else { 0x9cdcfe }, kind: .Info })
@@ -118,6 +120,28 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
                 else { color_runs(text, spans, t, mut colors, mut runs) }
             }
             if cfg.editor.semantic { s.overlay_semantic(tab, line, t, mut runs) }
+        }
+        if mapped {
+            let row = projection.row(line)
+            let wrapped = projection.row(line, 1) != row
+            if wrapped {
+                let bands = tab.lines_at(line, l, true, 0)
+                for i in 0..bands.len() {
+                    if row + i > end_row { break }
+                    if row + i >= start_row { paint_map_line(mut p, track, text, runs, row + i - start_row, tab.model.tab_size, bands[i]) }
+                }
+            } else if row >= start_row && row <= end_row {
+                paint_map_line(mut p, track, text, runs, row - start_row, tab.model.tab_size)
+            }
+        }
+        if !long && line <= last {
+            apply_styles(styles, start, text, t.editor, mut runs)
+            if cfg.editor.links {
+                let links: Vec<TextStyle> = []
+                for link in tab.line_links(start, text) { links.push(TextStyle { lo: link.lo, hi: link.hi, underline: true }) }
+                apply_styles(links, start, text, t.editor, mut runs)
+            }
+            if s.link_active(shown_tab, !focused) { apply_styles([s.link_style(t)], start, text, t.editor, mut runs) }
             if l.swatch > 0.0 && !tab.colors.entries.is_empty() { tab.inject_colors(line, start, mut runs) }
             if l.hint_gap > 0.0 && !tab.inlays.hints.is_empty() { tab.inject_inlays(line, start, mut runs) }
         }
@@ -174,8 +198,7 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
                 let index = mark_start
                 while index < tab.search_marks.len() && tab.search_marks[index].line <= line {
                     let hit = tab.search_marks[index].selection
-                    let ink = if t.light { 0xb9dbefu32 } else if active { 0x264654u32 } else { 0x1d3d4bu32 }
-                    highlight(mut p, l, tab, row, y, hit, ink)
+                    highlight(mut p, l, tab, row, y, hit, blend(t.reading.find_match, if active { t.current } else { t.editor }), t.reading.find_match_edge, 1.0)
                     index += 1
                 }
             }
@@ -185,35 +208,39 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
                 if matches && !s.ls.highlights.query.uses.is_empty() {
                     s.ls.highlights.query.paint(mut p, l, tab, row, y, active && empty && cfg.editor.highlight)
                 } else if text.len() <= 16384 { draw_word(mut p, l, tab, row, y, text, word) }
+                draw_matches(mut p, l, tab, row, y, same_text.view_of(), active && empty && cfg.editor.highlight)
                 for found in pairs { draw_pair(mut p, l, tab, row, y, found) }
                 if s.find_scope is .Some(scope) { highlight(mut p, l, tab, row, y, scope, t.word) }
                 while find_start < s.hits.len() && s.hits[find_start].hi() < start { find_start += 1 }
                 for k in find_start..s.hits.len() {
                     let hit = s.hits[k]
                     if hit.lo() > end { break }
-                    let matched = if !is_find(s.mode) { t.focus } else if t.light { 0xb9dbefu32 } else { 0x1d3d4bu32 }
-                    highlight(mut p, l, tab, row, y, hit, matched)
+                    if s.find_lit() { highlight(mut p, l, tab, row, y, hit, blend(t.reading.find_match, if active { t.current } else { t.editor }), t.reading.find_match_edge, 1.0) }
+                    else { highlight(mut p, l, tab, row, y, hit, t.focus) }
                 }
                 for idx in sel_idx..sel_end {
                     let sel = selections[idx]
-                    if is_find(s.mode) && s.selected < s.hits.len() && sel == s.hits[s.selected] {
-                        highlight(mut p, l, tab, row, y, sel, if t.light { t.selection } else { 0x285669 }, if t.light { t.focus } else { 0x3994bc })
+                    if s.find_lit() && s.match_index(sel).is_some() {
+                        highlight(mut p, l, tab, row, y, sel, blend(t.reading.find_current, if active { t.current } else { t.editor }), t.reading.find_edge)
                     } else { highlight(mut p, l, tab, row, y, sel, t.selection) }
                 }
             } else if tab.model.buffer.boundary(view.sel.lo()) && tab.model.buffer.boundary(view.sel.hi()) {
                 highlight(mut p, l, tab, row, y, view.sel, t.selected)
             }
-            if long { draw_long_line(mut p, l, tab, row, y, l.font, cfg.whitespace, focused) }
+            if long { draw_long_line(mut p, l, tab, row, y, l.font, cfg.editor.render_whitespace == ALL_WHITESPACE, focused) }
             else {
                 let info = LineGuides {}
                 if t.guides {
                     info.depth = guides.level(tab.model.buffer, line)
-                    if line >= guide.first && line <= guide.last { info.active = guide.level }
+                    if line >= guide.first && line <= guide.last && !guided(pair_guides.view_of(), line) { info.active = guide.level }
                 }
-                paint_line(mut p, l, tab, text, runs, row, y, l.font, cfg.whitespace, focused, 0, .Some(info))
+                paint_line(mut p, l, tab, text, runs, row, y, l.font, false, focused, 0, .Some(info))
+                draw_blanks(mut p, l, tab, row, y, text, cfg.editor.render_whitespace, selections[sel_idx..sel_end])
+                if !pair_guides.is_empty() { draw_pair_guides(mut p, l, tab, row, y, pair_guides.view_of()) }
             }
             if inline_text && line == current && row.band.final_row { inline_space = draw_inline(s, tab, l, row, y, mut p) }
             draw_squiggles(tab, row, l, y, mut p)
+            if !tab.hints.is_empty() { draw_hint_marks(tab, row, l, y, mut p) }
             if light && row.line == bulb_row && row.sub == 0 {
                 let x = if bulb_row != current { c.x } else { c.x - 19.0 }
                 let bulb = rect(x, y, 17.0, l.line_h)
@@ -221,6 +248,7 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
                 p.icon(bulb, "lightbulb", if t.light { 0x8a6700 } else { 0xffcc00 }, 16.0)
                 p.target(bulb, .QuickFix)
             }
+            if tab.model.anchor is .Some(at) { paint_anchor(mut p, l, row, tab, y, at) }
             if s.drag == .TextMove && s.text_drag.moved && focused != s.text_drag.other {
                 paint_drop(s, tab, l, row, y, mut p)
             } else if focused && (!cfg.editor.blink || !s.cursor_hidden || s.mode != .Normal || s.render) && !s.in_terminal() && !s.focus_tree && (s.mode == .Normal || is_find(s.mode)) {
@@ -231,10 +259,12 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
     }
     if l.map_w > 0.0 { p.target(rect(c.x + c.w, track.content.y, l.map_w, track.content.h), if focused { .Minimap } else { .OtherMap }) }
     draw_sticky(s, tab, l, view, focused, mut p)
-    if focused && is_find(s.mode) { paint_result_marks(tab, s.find_marks, track, projection, start_row, end_row, mut p) }
-    else if searching { paint_result_marks(tab, tab.search_marks, track, projection, start_row, end_row, mut p) }
+    let marks = s.editor_marks(tab, focused, pairs)
+    if focused && s.find_lit() { add_result_marks(s.find_marks, mut marks) }
+    else if searching { add_result_marks(tab.search_marks, mut marks) }
+    paint_map_marks(tab, marks, track, projection, MapRange { first: start_row, last: end_row }, mut p)
+    paint_ruler(marks, track, projection, total, projection.row(current), mut p)
     draw_scrollbars(s, tab, view, track, rows, focused, mut p)
-    paint_change_ruler(tab, l, projection, mut p)
     if cfg.editor.merge_colors { paint_conflict_ruler(tab, l, projection, mut p) }
     if focused {
         if tab.merge.is_some() { draw_merge_editor(s, tab, l, mut p) }
@@ -242,7 +272,7 @@ fn draw_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface, focused: bool 
     }
     let map_hit: Action = if focused { .Minimap } else { .OtherMap }
     if total > l.rows && l.map_w > 0.0 && (s.hover == map_hit || s.drag == map_hit) {
-        p.box(rect(c.x + c.w, c.y + (top - start_row).to_f32() * 2.0, l.map_w, l.rows.to_f32() * 2.0), t.secondary, 0.0, 0, 0.25)
+        p.box(rect(c.x + c.w, track.content.y + (top - start_row).to_f32() * 2.0, l.map_w, l.rows.to_f32() * 2.0), t.secondary, 0.0, 0, 0.25)
     }
 }
 

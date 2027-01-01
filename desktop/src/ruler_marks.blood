@@ -1,0 +1,260 @@
+namespace bloodedit
+
+// Decorations of the overview ruler and the minimap. Lanes, heights and
+// merging follow decorationsOverviewRuler.ts and minimap.ts in Code OSS (MIT).
+// The order is the painting order.
+@derive(Copy, Eq, Show)
+enum MarkKind { Added, Modified, Deleted, Select, Text, Read, Write, Bracket, Find, Info, Warning, Error, Selection }
+
+@derive(Copy, Eq, Show)
+enum RulerLane { Left, Center, Right, None }
+
+@derive(Copy)
+struct EditorMark { line: u64, last: u64, lo: u64, hi: u64, kind: MarkKind }
+
+const RULER_KINDS: [MarkKind; 12] = [.Added, .Modified, .Deleted, .Select, .Text, .Read, .Write, .Bracket, .Find, .Info, .Warning, .Error]
+const COPY_LIMIT: u64 = 999
+
+fn MarkKind.lane(k: MarkKind) -> RulerLane {
+    match k {
+        .Added | .Modified | .Deleted => .Left
+        .Info | .Warning | .Error => .Right
+        .Selection => .None
+        _ => .Center
+    }
+}
+
+fn MarkKind.ruler_ink(k: MarkKind, c: MarkPalette) -> u32 {
+    match k {
+        .Added => c.ruler_added, .Modified => c.ruler_modified, .Deleted => c.ruler_deleted
+        .Select => c.ruler_select, .Text => c.ruler_text, .Read => c.ruler_read, .Write => c.ruler_write
+        .Bracket => c.ruler_bracket, .Find => c.ruler_find
+        .Info => c.ruler_info, .Warning => c.ruler_warning, .Error => c.ruler_error
+        .Selection => c.map_selection
+    }
+}
+
+fn MarkKind.map_ink(k: MarkKind, c: MarkPalette) -> u32 {
+    match k {
+        .Added => c.map_added, .Modified => c.map_modified, .Deleted => c.map_deleted
+        .Find => c.map_find, .Info => c.map_info, .Warning => c.map_warning, .Error => c.map_error
+        .Selection => c.map_selection
+        _ => c.map_occurrence
+    }
+}
+
+// Text matches of the word at the cursor and of the selection. The host loop
+// searches the document once for a new cursor, painting only reads the result.
+struct TextCopies {
+    document: u64 = 0
+    version: u64 = 0
+    range: editor.Selection = editor.Selection.at(0)
+    cursors: u64 = 0
+    options: str = ""
+    word: str = ""
+    words: Vec<editor.Selection> = []
+    copies: Vec<editor.Selection> = []
+}
+
+fn TextCopies.fits(c: TextCopies, tab: Tab) -> bool {
+    if c.document == 0 || c.document != tab.document_id || c.version != tab.model.version || c.cursors != tab.model.selections.len() { return false }
+    let range = tab.model.primary()
+    c.range == range || (c.range.empty() && range.empty() && !c.word.is_empty() && tab.active_word() == c.word)
+}
+
+// Everything besides the document and the cursor that changes the matches.
+fn Workbench.copy_options(s: Workbench, o: Options) -> str {
+    let find = if is_find(s.mode) && !s.options.regexp { s.last_find.clone() } else { "" }
+    "${s.options.sensitive} ${s.options.word} ${o.selection_highlight} ${o.selection_multiline} ${o.selection_maximum} ${o.selection_case} $find"
+}
+
+fn Workbench.refresh_copies(mut s: Workbench) -> bool {
+    if !s.has_file() { return false }
+    let active = s.active
+    let _ = s.doc_key(active)
+    let tab = s.tabs[active]
+    let wanted = s.highlight_editor() && s.drag == .None && tab.model.buffer.len() <= SEARCH_BYTES
+    let o = s.active_options().editor
+    let options = s.copy_options(o)
+    if wanted && s.copies.fits(tab) && s.copies.options == options { return false }
+    let found = TextCopies { document: tab.document_id, version: tab.model.version, range: tab.model.primary(), cursors: tab.model.selections.len(), options: move options }
+    if wanted {
+        let provided = s.provider_highlights(tab) && !s.ls.highlights.query.fallback
+        if !provided { found.word = tab.active_word() }
+        found.copies = s.selection_matches(tab, o, 1, tab.model.buffer.lines(), SEARCH_BYTES)
+    }
+    if found.word.is_empty() && found.copies.is_empty() {
+        let had = !s.copies.words.is_empty() || !s.copies.copies.is_empty()
+        s.copies = move found
+        return had
+    }
+    let text = tab.model.buffer.text()
+    if editor.Query.compile(found.word, editor.FindOptions { sensitive: true, word: true }) is .Some(query) {
+        found.words = query.collect(text, COPY_LIMIT)
+    }
+    s.copies = move found
+    true
+}
+
+fn Tab.mark(tab: Tab, sel: editor.Selection, kind: MarkKind) -> EditorMark {
+    let line = tab.model.buffer.line_at(sel.lo())
+    let last = if sel.empty() { line } else { tab.model.buffer.line_at(sel.hi()) }
+    EditorMark { line, last, lo: sel.lo(), hi: sel.hi(), kind }
+}
+
+fn Tab.change_marks(tab: Tab, mut marks: Vec<EditorMark>) {
+    if tab.lines.version != tab.model.version { return }
+    for h in tab.lines.hunks {
+        let kind: MarkKind = if h.added == 0 { .Deleted } else if h.removed == 0 { .Added } else { .Modified }
+        marks.push(EditorMark { line: h.line, last: h.line + h.added.saturating_sub(1), lo: h.start, hi: h.start, kind })
+    }
+}
+
+fn Tab.issue_marks(tab: Tab, mut marks: Vec<EditorMark>) {
+    let count = tab.model.buffer.lines()
+    for issue in tab.issues {
+        if issue.pos.line > count { continue }
+        let end = if issue.end.before(issue.pos) || issue.end.line > count { issue.pos } else { issue.end }
+        let kind: MarkKind = if issue.info { .Info } else if issue.warning { .Warning } else { .Error }
+        marks.push(EditorMark { line: issue.pos.line, last: end.line, lo: tab.model.buffer.offset(issue.pos), hi: tab.model.buffer.offset(end), kind })
+    }
+}
+
+fn Workbench.editor_marks(s: Workbench, tab: Tab, focused: bool, pairs: [Pair]) -> Vec<EditorMark> {
+    let marks: Vec<EditorMark> = []
+    if focused {
+        for sel in tab.model.selections { if !sel.empty() { marks.push(tab.mark(sel, .Selection)) } }
+    }
+    tab.change_marks(mut marks)
+    if focused {
+        let highlights = s.highlight_editor()
+        let provider = highlights && s.provider_highlights(tab)
+        if provider && s.ls.highlights.query.matches(tab) {
+            for entry in s.ls.highlights.query.uses {
+                marks.push(tab.mark(entry.span, if entry.kind == 3 { .Write } else if entry.kind == 2 { .Read } else { .Text }))
+            }
+        }
+        if highlights && s.copies.fits(tab) {
+            // The provider already reports the selected symbol.
+            if !provider { for hit in s.copies.copies { marks.push(tab.mark(hit, .Select)) } }
+            if !provider || s.ls.highlights.query.fallback { for hit in s.copies.words { marks.push(tab.mark(hit, .Text)) } }
+        }
+        for pair in pairs {
+            marks.push(tab.mark(editor.Selection { anchor: pair.open, caret: pair.open + 1 }, .Bracket))
+            marks.push(tab.mark(editor.Selection { anchor: pair.close, caret: pair.close + 1 }, .Bracket))
+        }
+    }
+    tab.issue_marks(mut marks)
+    move marks
+}
+
+fn add_result_marks(found: [SearchMark], mut marks: Vec<EditorMark>) {
+    for hit in found {
+        marks.push(EditorMark { line: hit.line, last: std.num.max(hit.line, hit.last), lo: hit.selection.lo(), hi: hit.selection.hi(), kind: .Find })
+    }
+}
+
+// The extent includes the room below the last line that scrolling can show.
+fn ruler_unit(l: Layout, total: u64) -> f32 {
+    let page = l.content.h / l.line_h
+    if !l.beyond { return l.content.h / std.f32.max(page, total.to_f32()) }
+    l.content.h / (page + total.saturating_sub(1).to_f32())
+}
+
+fn paint_ruler(marks: [EditorMark], l: Layout, map: RowProjection, total: u64, current: u64, mut p: Surface) {
+    let left = l.area.x + l.area.w - 15.0
+    let top = l.content.y
+    let height = l.content.h
+    let unit = ruler_unit(l, total)
+    let palette = p.t.marks
+    p.box(rect(left, top, 1.0, height), palette.ruler_border)
+    for kind in RULER_KINDS {
+        let (x, w) = match kind.lane() { .Left => (left + 1.0, 4.0f32), .Center => (left + 5.0, 5.0f32), .Right => (left + 10.0, 4.0f32), .None => (left, 0.0f32) }
+        let ink = kind.ruler_ink(palette)
+        let (from, to) = (0.0f32, -1.0f32)
+        for mark in marks {
+            if mark.kind != kind { continue }
+            let y1 = std.f32.floor((map.row(mark.line) - 1).to_f32() * unit)
+            let y2 = std.f32.floor(map.row(mark.last).to_f32() * unit)
+            if y2 - y1 < 6.0 {
+                let center = std.f32.clamp(std.f32.floor((y1 + y2) * 0.5), 3.0, height - 3.0)
+                y1 = center - 3.0
+                y2 = center + 3.0
+            }
+            if y1 <= to + 1.0 && y1 >= from { to = std.f32.max(to, y2); continue }
+            if to > from { p.box(rect(x, top + from, w, to - from), ink) }
+            from = y1
+            to = y2
+        }
+        if to > from { p.box(rect(x, top + from, w, to - from), ink) }
+    }
+    let y = std.f32.clamp(std.f32.floor((current - 1).to_f32() * unit), 1.0, height - 1.0)
+    p.box(rect(left + 1.0, top + y - 1.0, 13.0, 2.0), palette.ruler_cursor)
+}
+
+@derive(Copy)
+struct MapRange { first: u64, last: u64 }
+
+priv fn MarkKind.map_rank(k: MarkKind) -> u64 {
+    match k {
+        .Error => 6, .Warning => 5, .Info => 4, .Find => 3, .Selection => 2
+        .Select | .Text | .Read | .Write => 1
+        _ => 0
+    }
+}
+
+// One faint band for each line, then the exact ranges. The marks are in
+// painting order, so a later decoration covers the ranges below it.
+fn paint_map_marks(tab: Tab, marks: [EditorMark], l: Layout, map: RowProjection, rows: MapRange, mut p: Surface) {
+    if l.map_w <= 8.0 || rows.last < rows.first { return }
+    let left = l.content.x + l.content.w
+    let bands: Vec<Option<MarkKind>> = []
+    for _ in rows.first..rows.last + 1 { bands.push(.None) }
+    let shown: Vec<EditorMark> = []
+    for mark in marks {
+        let from = std.num.max(map.row(mark.line), rows.first)
+        let to = std.num.min(map.row(mark.last), rows.last)
+        if to < from || mark.kind == .Bracket || mark.kind.map_ink(p.t.marks) == UNSET_RGB { continue }
+        let rank = mark.kind.map_rank()
+        if rank == 0 {
+            p.box(rect(left + 3.0, l.content.y + (from - rows.first).to_f32() * 2.0, 2.0, (to - from + 1).to_f32() * 2.0), mark.kind.map_ink(p.t.marks))
+            continue
+        }
+        if shown.len() < 4096 { shown.push(mark) }
+        for row in from..to + 1 {
+            if bands[row - rows.first] is .Some(old) && old.map_rank() >= rank { continue }
+            bands[row - rows.first] = .Some(mark.kind)
+        }
+    }
+    for i in 0..bands.len() {
+        let .Some(kind) = bands[i] else { continue }
+        p.box(rect(left + 8.0, l.content.y + i.to_f32() * 2.0, l.map_w - 8.0, 2.0), kind.map_ink(p.t.marks), 0.0, 0, 0.5)
+    }
+    for mark in shown {
+        let line = std.num.max(mark.line, map.location(rows.first).top)
+        while line <= mark.last && map.row(line) <= rows.last {
+            if map.contains(line) { paint_map_range(tab, mark, line, l, map, rows, mut p) }
+            line += 1
+        }
+    }
+}
+
+// Columns are one pixel. A range that continues on the next line fills its row.
+priv fn paint_map_range(tab: Tab, mark: EditorMark, line: u64, l: Layout, map: RowProjection, rows: MapRange, mut p: Surface) {
+    let b = tab.model.buffer
+    if b.end(line) - b.start(line) > editor.LONG_LINE { return }
+    let width = (l.map_w - 8.0).to_u64()
+    let lo = if mark.line == line { tab.model.visual(mark.lo) } else { 0u64 }
+    let hi = if mark.last == line { std.num.max(lo + 1, tab.model.visual(mark.hi)) } else { 1000000u64 }
+    let row = map.row(line)
+    let bands: Vec<editor.Band> = if map.row(line, 1) == row { [editor.Band { left: 0, right: 1000000, final_row: true }] }
+        else { tab.lines_at(line, l, true, 0) }
+    for i in 0..bands.len() {
+        let band = bands[i]
+        if row + i < rows.first || row + i > rows.last || hi <= band.left || lo >= band.right { continue }
+        let x = std.num.max(lo, band.left) - band.left
+        let end = std.num.min(width, std.num.min(hi, band.right) - band.left)
+        if end <= x { continue }
+        p.box(rect(l.content.x + l.content.w + 8.0 + x.to_f32(), l.content.y + (row + i - rows.first).to_f32() * 2.0, (end - x).to_f32(), 2.0), mark.kind.map_ink(p.t.marks))
+    }
+}

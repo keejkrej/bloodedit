@@ -1,0 +1,193 @@
+namespace bloodedit
+
+// Resolve the bundled file, the built-in 2026 values must be the same.
+priv fn bundled(s: Workbench, name: str) -> (MarkPalette, BarPalette) needs { std.sys.Fs } {
+    for entry in s.addons.themes {
+        if entry.label != name { continue }
+        let t = theme(entry.light)
+        let colors = t
+        let table = ColorTable { light: entry.light }
+        assert colors.read_theme(entry.file, entry.root, 0, mut table)
+        return (table.marks(t), table.bars(t))
+    }
+    (MarkPalette {}, BarPalette {})
+}
+
+test "built-in decoration and bar colors match the bundled 2026 themes" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        let (dark, dark_bars) = bundled(s, "Dark 2026")
+        let (light, white_bars) = bundled(s, "Light 2026")
+        assert dark == MarkPalette {}
+        assert dark_bars == BarPalette {}
+        assert light == light_marks()
+        assert white_bars == light_bars()
+    }
+}
+
+test "other themes color the bars, badges and decorations" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets") }
+        s.discover()
+        assert s.use_theme("Monokai")
+        let t = s.custom_theme ?? Theme {}
+        assert t.bars.status == 0x414339 && t.bars.status_text == 0xffffff
+        assert t.bars.activity == 0x272822 && t.bars.badge == 0x75715e
+        assert s.use_theme("Abyss")
+        let deep = s.custom_theme ?? Theme {}
+        assert deep.bars.status == 0x10192c && deep.bars.activity == 0x051336
+        assert deep.marks.git_modified == 0xe2c08d
+        let table = ColorTable { light: true }
+        table.read(std.json.Value.parse("{\"statusBar.background\":\"#123456\",\"list.errorForeground\":\"nonsense\"}")?)
+        let plain = theme(true)
+        assert table.bars(plain).status == 0x123456 && table.bars(plain).activity == 0x2c2c2c
+        assert table.marks(plain).list_error == 0xb01011
+    }
+}
+
+priv fn filled(p: Surface, ink: u32, edge: u32 = 0) -> u64 {
+    let n = 0u64
+    for layer in p.layers { for box in layer.boxes {
+        if box.fill != ui.Color.from_rgb(ink, 1.0) { continue }
+        if if edge == 0 { box.border_w == 0.0 } else { box.border_w == 1.0 && box.border_color == ui.Color.from_rgb(edge, 1.0) } { n += 1 }
+    } }
+    n
+}
+
+priv fn themed_bench(name: str, text: str) -> Workbench needs { std.sys.Fs, std.os.Libc, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let s = Workbench { assets: absolute("desktop/assets") }
+    s.discover()
+    assert s.use_theme(name)
+    s.new_file()
+    s.on_text(text)
+    s.focus_tree = false
+    move s
+}
+
+priv fn colors_of(s: Workbench) -> Theme { s.custom_theme ?? Theme {} }
+
+test "the selected picker row takes the list colors of the theme and keeps its text readable" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Dark Modern", "one")
+        let c = colors_of(s).marks
+        assert c.pick_row == 0x04395e && c.pick_text == 0xffffff && c.pick_edge == 0 && c.list_match_active == 0x2aaaff
+        s.pick(.Commands, "go to")
+        assert filled(render(s, s.dimensions()), 0x04395e) == 1
+        assert s.use_theme("Quiet Light")
+        let quiet = colors_of(s).marks
+        assert quiet.pick_row == 0xcadeb9 && quiet.pick_text == 0x6c6c6c && quiet.list_match_active == 0x9769dc
+        assert s.use_theme("Light+")
+        assert colors_of(s).marks.pick_row == 0x0060c0 && colors_of(s).marks.list_match_active == 0xbbe7ff
+        assert s.use_theme("Dark High Contrast")
+        let t = colors_of(s)
+        assert t.marks.pick_row == t.popup && t.marks.pick_text == t.text && t.marks.list_match_active == 0xf38518
+        assert filled(render(s, s.dimensions()), t.popup, 0xf38518) == 1
+        s.discover()
+        for entry in s.addons.themes {
+            assert s.use_theme(entry.label)
+            let marks = colors_of(s).marks
+            if entry.label.ends_with("2026") { continue }
+            assert (std.num.parse_f64(contrast(marks.pick_text, marks.pick_row)) ?? 0.0) > 3.4
+            // Monokai Dimmed has the lowest value in Code OSS as well, 1.82.
+            assert (std.num.parse_f64(contrast(marks.list_match_active, marks.pick_row)) ?? 0.0) > 1.8
+        }
+    }
+}
+
+test "high contrast outlines the matches of a selection and leaves them out of the minimap" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Dark High Contrast", "name one\nname two\nname")
+        s.tabs[0].model.select(editor.Selection { anchor: 0, caret: 4 })
+        let _ = s.refresh_copies()
+        let t = colors_of(s)
+        assert t.reading.selection_match == 0 && t.marks.map_occurrence == UNSET_RGB
+        let p = render(s, s.dimensions())
+        // The activity bar item and two matches.
+        assert filled(p, 0x000000, 0xf38518) == 3 && filled(p, 0x999999) == 0
+        // The minimap band of a line has this opacity.
+        for layer in p.layers { for box in layer.boxes { assert box.fill != ui.Color.from_rgb(UNSET_RGB, 0.5) } }
+        let table = ColorTable { contrast: true }
+        table.read(std.json.Value.parse("{\"editor.selectionHighlightBackground\":\"#334455\",\"editor.selectionHighlightBorder\":\"#112233\"}")?)
+        t.reading.finish(table, t)
+        assert table.marks(t).map_occurrence == 0x334455 && t.reading.selection_edge == 0x112233
+        assert s.use_theme("Dark+")
+        assert colors_of(s).reading.selection_match == 0xadd6ff26 && colors_of(s).reading.selection_edge == 0
+        assert s.use_theme("Abyss")
+        assert colors_of(s).reading.selection_match == colors_of(s).selection << 8 | 0x99
+    }
+}
+
+test "themes without a side bar color use the registered one, and high contrast badges have an edge" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Dark+", "one")
+        let dark = colors_of(s)
+        assert dark.chrome == 0x252526 && dark.popup == 0x252526 && dark.tabstrip == 0x252526 && dark.row == 0x37373d
+        assert s.use_theme("Light+")
+        assert colors_of(s).chrome == 0xf3f3f3 && colors_of(s).popup == 0xf3f3f3 && colors_of(s).row == 0xe4e6f1
+        assert s.use_theme("Light High Contrast")
+        assert colors_of(s).chrome == 0xffffff && colors_of(s).bars.activity == 0xffffff
+        assert s.use_theme("Dark High Contrast")
+        let t = colors_of(s)
+        assert t.chrome == 0 && t.popup == 0x0c141f && t.bars.activity == 0 && t.bars.status == 0
+        s.debug.active = true
+        assert filled(render(s, s.dimensions()), 0x000000, 0x6fc3df) == 1
+        assert s.use_theme("Monokai")
+        assert colors_of(s).chrome == 0x1e1f1c
+    }
+}
+
+test "the active activity bar item uses the colors of the bar" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Light+", "one")
+        let b = colors_of(s).bars
+        assert b.activity == 0x2c2c2c && b.activity_text == 0xffffff && b.activity_hot == 0xffffff
+        assert b.activity_active == mix_rgb(0xe4e6f1, 0x2c2c2c, 34) && b.activity_hover == mix_rgb(0xe8e8e8, 0x2c2c2c, 34)
+        s.hover = .Activity(.Search)
+        let p = render(s, s.dimensions())
+        assert filled(p, b.activity_active) == 1 && filled(p, b.activity_hover) == 1
+        assert s.use_theme("Monokai")
+        assert colors_of(s).bars.activity_active == 0x414339 && colors_of(s).bars.activity_edge == 0
+        assert s.use_theme("Dark High Contrast")
+        s.hover = .None
+        assert colors_of(s).bars.activity_active == 0 && filled(render(s, s.dimensions()), 0x000000, 0xf38518) == 1
+    }
+}
+
+test "find results in the text use the find colors of the theme" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Dark Modern", "note one\nnote two\nnote")
+        s.tabs[0].model.navigate(.Top, false)
+        s.pick(.Find, "note")
+        s.find_step(true)
+        let t = colors_of(s)
+        assert t.reading.find_match == 0xea5c0055 && t.reading.find_current == 0x9e6a03ff
+        let p = render(s, s.dimensions())
+        assert filled(p, blend(0xea5c0055, t.editor)) == 2 && filled(p, 0x9e6a03) == 1
+        assert filled(p, 0x1d3d4b) == 0 && filled(p, 0x285669) == 0
+        assert s.use_theme("Dark High Contrast")
+        assert filled(render(s, s.dimensions()), blend(0xf3851859, 0), 0xf38518) == 2
+        assert s.use_theme("Dark 2026")
+        let modern = render(s, s.dimensions())
+        assert filled(modern, 0x1d3d4b) == 2 && filled(modern, 0x285669) == 1
+        let side = Surface { t, hover: .None }
+        side.match_box(rect(0.0, 0.0, 9.0, 9.0))
+        assert filled(side, blend(0xea5c0055, t.chrome)) == 1
+    }
+}
+
+test "matched letters in the Explorer have the highlight color of the theme" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = themed_bench("Monokai", "one")
+        s.tree.find.open = true
+        s.tree.find.query = "li"
+        s.tree.find.labels.push(TreeLabel { path: "/lib", width: 20.0, spans: [TreeSpan { text: "li", x: 0.0, hit: true }, TreeSpan { text: "b", x: 9.0, hit: false }] })
+        for t in [colors_of(s), theme(false)] {
+            let p = Surface { t, hover: .None }
+            assert draw_tree_match(s, Entry { path: "/lib", name: "lib", dir: false, depth: 0 }, rect(0.0, 0.0, 99.0, 22.0), t.text, mut p)
+            assert p.layers[0].runs[0].mark.color == ui.Color.from_rgb(t.marks.list_match, 1.0)
+            assert p.layers[0].runs[1].mark.color == ui.Color.from_rgb(t.text, 1.0)
+        }
+        assert colors_of(s).marks.list_match == 0xf8f8f2
+    }
+}

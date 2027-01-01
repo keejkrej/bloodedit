@@ -1,0 +1,251 @@
+namespace bloodedit
+
+fn char_key(text: str) -> ui.KeyIn { .Char { ch: text.byte(0).to_u32() } }
+
+test "Alt with a digit opens tabs of the focused group and Ctrl+9 or Alt+0 the last one" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        for _ in 0..5u64 { s.new_file() }
+        s.on_key(char_key("2"), ui.Mods { opt: true })
+        assert s.active == 1
+        s.on_key(char_key("7"), ui.Mods { opt: true })
+        assert s.active == 1
+        s.on_key(char_key("9"), ui.Mods { cmd: true })
+        assert s.active == 4
+        s.on_key(char_key("1"), ui.Mods { opt: true })
+        s.on_key(char_key("0"), ui.Mods { opt: true })
+        assert s.active == 4
+        // The last editor alone moves to a new group on the right.
+        s.on_key(.Right, ui.Mods { cmd: true, opt: true })
+        assert s.split.is_some() && s.right && s.group_members(true).len() == 1 && s.group_members(false).len() == 4
+        s.on_key(.Right, ui.Mods { cmd: true, opt: true })
+        assert s.right && s.group_members(true).len() == 1
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_key(.Left, ui.Mods { cmd: true })
+        assert !s.right && s.active < 4
+        s.on_key(char_key("3"), ui.Mods { opt: true })
+        assert s.active == 2 && !s.right
+        s.on_key(.Left, ui.Mods { cmd: true, opt: true })
+        assert s.group_members(false).len() == 4
+        s.on_key(.Right, ui.Mods { cmd: true, opt: true })
+        assert s.right && s.group_members(true).len() == 2
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_key(char_key("p"), ui.Mods { cmd: true })
+        assert s.mode == .QuickOpen && s.choices.len() == 5 && s.choices[0].group == "Group 1" && s.choices[3].group == "Group 2"
+        s.accept(0)
+        assert s.active == 0 && !s.right
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_key(.Right, ui.Mods { cmd: true })
+        assert s.right
+        // Ctrl+K W closes this group only, Ctrl+K Ctrl+W everything.
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_text("w")
+        assert s.split.is_none() && s.tabs.len() == 3
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_key(char_key("w"), ui.Mods { cmd: true })
+        assert s.tabs.is_empty()
+    }
+}
+
+test "F6 walks the visible parts, pauses a running program and Ctrl+0 focuses the side bar" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-parts")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "a.txt"), b"text")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.txt"))
+        s.focus_tree = false
+        s.panel_visible = true
+        s.panel = .Problems
+        s.on_key(.F { n: 6 }, ui.Mods {})
+        assert s.mode == .ProblemList
+        s.on_key(.F { n: 6 }, ui.Mods {})
+        assert s.mode == .Normal && s.focus_tree
+        s.on_key(.F { n: 6 }, ui.Mods {})
+        assert !s.focus_tree && s.focused_part() == .Editor
+        s.on_key(.F { n: 6 }, ui.Mods { shift: true })
+        assert s.focus_tree
+        s.on_key(.F { n: 6 }, ui.Mods { shift: true })
+        assert s.mode == .ProblemList
+        s.command(.FocusEditor)
+        s.panel_visible = false
+        s.on_key(.F { n: 6 }, ui.Mods {})
+        assert s.focus_tree
+        s.command(.FocusEditor)
+        s.debug.active = true
+        s.on_key(.F { n: 6 }, ui.Mods {})
+        assert !s.focus_tree
+        s.debug.active = false
+        s.command(.ToggleSide)
+        s.side = .Search
+        s.on_key(char_key("0"), ui.Mods { cmd: true })
+        assert s.side_visible && s.mode == .WorkspaceSearch
+    }
+}
+
+test "Ctrl+K tells apart second keys with and without Ctrl" {
+    let expected: [(str, Action); 18] = [("o", .CopyWindow), ("ctrl+o", .Folder), ("f", .CloseFolder), ("w", .CloseGroup), ("ctrl+w", .CloseAll),
+        ("ctrl+shift+w", .CloseAll), ("d", .CompareSaved), ("ctrl+d", .SkipNext), ("c", .CompareClipboard), ("ctrl+c", .AddComment), ("r", .RevealFile),
+        ("ctrl+r", .None), ("p", .CopyPath), ("ctrl+p", .ShowEditors), ("ctrl+shift+c", .CopyRelative), ("ctrl+left", .LeftGroup), ("ctrl+right", .RightGroup), ("u", .CloseSaved)]
+    for (key, action) in expected { assert chord_action(key.replace("ctrl+", ""), key.starts_with("ctrl+")) == action }
+}
+
+test "Close Folder asks about unsaved files, closes the editors and leaves an empty window" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-close-folder")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "a.txt")
+        std.sys.Fs.write(file, b"text")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(file)
+        s.on_text("new ")
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_text("f")
+        assert s.mode == .Unsaved
+        s.command(.Cancel)
+        assert !s.tree.root.is_empty() && s.tabs.len() == 1 && !s.closing_folder
+        s.command(.CloseFolder)
+        s.command(.Discard)
+        assert s.tree.root.is_empty() && s.tree.rows.is_empty() && s.tabs.is_empty() && s.mode == .Normal
+        assert std.sys.Fs.read(file)? == std.bytes.of_str("text")
+        s.command(.QuickOpen)
+        assert s.work.files.is_empty()
+    }
+}
+
+test "Compare with Clipboard shows the clipboard on the left" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-compare-clip")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "a.txt")
+        std.sys.Fs.write(file, b"one\ntwo\n")?
+        let s = Workbench { width: 1280.0, height: 800.0, test_clipboard: "one\r\n2\r\n" }
+        assert s.open_file(file)
+        s.command(.CompareClipboard)
+        assert s.in_diff() && s.tabs[s.active].name == "Clipboard ↔ a.txt"
+        let .Some(diff) = s.tabs[s.active].comparison else { return }
+        assert diff.before == "Clipboard" && diff.old.text() == "one\n2\n"
+    }
+}
+
+test "workbench shortcuts leave the terminal while shell editing keys stay" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        let skips = [("ctrl+p", ui.Mods { cmd: true }), ("ctrl+j", ui.Mods { cmd: true }), ("ctrl+0", ui.Mods { cmd: true }), ("ctrl+1", ui.Mods { cmd: true }),
+            ("ctrl+=", ui.Mods { cmd: true }), ("ctrl+,", ui.Mods { cmd: true }), ("ctrl+e", ui.Mods { cmd: true, shift: true }), ("ctrl+f", ui.Mods { cmd: true, shift: true }), ("ctrl+g", ui.Mods { cmd: true, shift: true })]
+        for (name, mods) in skips { let key = char_key(name[5..]); assert s.skips_shell(s.shortcut_now(key, mods), key, mods) }
+        for name in ["b", "t", "r", "w", "d", "a", "n", "s", "z", "o", "g", "h", "l", "y", "/", "]"] {
+            let mods = ui.Mods { cmd: true }
+            assert !s.skips_shell(s.shortcut_now(char_key(name), mods), char_key(name), mods)
+        }
+        for n in [5u64, 6, 11] { let key = ui.KeyIn.F { n: n.to_u8() }; assert s.skips_shell(s.shortcut_now(key, ui.Mods {}), key, ui.Mods {}) }
+        for n in [3u64, 8, 9, 10, 12] { let key = ui.KeyIn.F { n: n.to_u8() }; assert !s.skips_shell(s.shortcut_now(key, ui.Mods {}), key, ui.Mods {}) }
+        assert s.skips_shell(.RecentEditor, .Tab, ui.Mods { cmd: true })
+        assert !s.skips_shell(s.shortcut_now(char_key("1"), ui.Mods { opt: true }), char_key("1"), ui.Mods { opt: true })
+        s.debug.paused = true
+        assert s.skips_shell(s.shortcut_now(.F { n: 10 }, ui.Mods {}), .F { n: 10 }, ui.Mods {})
+    }
+}
+
+test "a focused terminal passes Ctrl+B to the shell and starts Ctrl+K chords in the workbench" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.console.sessions.push(Console { name: "test", term: vt.Terminal.new(4, 30) })
+        s.panel_open(.Terminal, false)
+        s.on_key(char_key("b"), ui.Mods { cmd: true })
+        assert s.side_visible && s.console.sessions[0].input.len() == 1
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        assert s.chord && s.console.sessions[0].input.len() == 1
+        s.on_text("z")
+        assert s.zen && s.console.sessions[0].input.len() == 1
+        s.zen = false
+        // Editing commands do not reach the editor behind the terminal.
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_key(char_key("c"), ui.Mods { cmd: true })
+        assert !s.tabs[0].model.dirty() && s.in_terminal()
+        s.on_key(char_key("e"), ui.Mods { cmd: true, shift: true })
+        assert s.focus_tree && !s.in_terminal() && s.side == .Explorer
+    }
+}
+
+test "editor shortcuts leave the file alone while the focus is in the Explorer or a field" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-focus-keys")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "a.ts"), b"one\ntwo\nthree\n")?
+        let ctrl = ui.Mods { cmd: true }
+        let s = Workbench { home: root.clone(), width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.ts"))
+        for mode in [Mode.Find, .WorkspaceSearch, .QuickOpen, .CommitInput] {
+            if mode == .CommitInput { s.mode = .CommitInput } else { s.pick(mode, "x") }
+            s.on_key(char_key("k"), ctrl)
+            s.on_key(char_key("c"), ctrl)
+            assert !s.chord && !s.tabs[0].model.dirty()
+            s.cancel()
+        }
+        s.focus_tree = true
+        s.on_key(char_key("/"), ctrl)
+        s.on_key(char_key("k"), ui.Mods { cmd: true, shift: true })
+        s.on_key(.Down, ui.Mods { opt: true })
+        s.on_key(char_key("l"), ctrl)
+        assert !s.tabs[0].model.dirty() && s.tabs[0].model.primary().empty()
+        // Word wrap has no focus condition, and neither has a user's own rule.
+        s.on_key(char_key("z"), ui.Mods { opt: true })
+        assert s.wrap
+        std.sys.Fs.write(join(root, "keybindings.json"), b"[{\"key\":\"ctrl+j\",\"command\":\"editor.action.commentLine\"}]")?
+        s.load_keys()
+        s.on_key(char_key("j"), ctrl)
+        assert s.tabs[0].model.buffer.line(1) == "// one"
+        s.focus_tree = false
+        s.on_key(char_key("/"), ctrl)
+        assert s.tabs[0].model.buffer.line(1) == "one"
+    }
+}
+
+test "a removed or changed shortcut does not run its default in fields and pickers" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-removed-key")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "a.ts"), b"one\n")?
+        std.sys.Fs.write(join(root, "keybindings.json"), b"[{\"key\":\"ctrl+w\",\"command\":\"-workbench.action.closeActiveEditor\"},{\"key\":\"ctrl+b\",\"command\":\"editor.action.commentLine\"},{\"key\":\"ctrl+enter\",\"command\":\"-editor.action.insertLineAfter\"}]")?
+        let ctrl = ui.Mods { cmd: true }
+        let s = Workbench { home: root.clone(), width: 1280.0, height: 800.0 }
+        s.load_keys()
+        assert s.open_file(join(root, "a.ts"))
+        s.side_visible = true
+        for mode in [Mode.Normal, .WorkspaceSearch, .Find, .QuickOpen] {
+            if mode != .Normal { s.pick(mode, "x") }
+            s.on_key(char_key("w"), ctrl)
+            assert s.tabs.len() == 1
+            if mode == .Normal { continue }
+            s.on_key(char_key("b"), ctrl)
+            assert s.side_visible && s.mode == mode && !s.tabs[0].model.dirty()
+        }
+        s.mode = .CommitInput
+        s.on_key(.Enter, ctrl)
+        assert s.repo.message.buffer.len() == 0 && s.repo.pending == .Prepare
+    }
+}
+
+test "Ctrl+K S in the commit box saves all files instead of typing" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-commit-chord")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "a.ts"), b"one\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.ts"))
+        s.on_text("x")
+        s.mode = .CommitInput
+        s.on_key(char_key("k"), ui.Mods { cmd: true })
+        s.on_text("s")
+        assert s.repo.message.buffer.len() == 0 && !s.chord && !s.tabs[0].model.dirty()
+        s.mode = .CommitInput
+        s.on_text("s")
+        assert s.repo.message.buffer.text() == "s"
+    }
+}

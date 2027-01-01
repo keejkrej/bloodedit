@@ -14,6 +14,7 @@ fn placeholder(mode: Mode) -> str {
         .OpenRecent => "Select to open (hold Ctrl-key to force new window or Alt-key for same window)"
         .QuickOpen => "Search files by name (append : to go to line or @ to go to symbol)"
         .References => "Filter references"
+        .ReferenceHistory => "Select previous reference search"
         .Breadcrumbs => "Filter files and folders"
         .RemoveFolder => "Select a folder to remove from the workspace"
         .NewFile => "File name"
@@ -58,6 +59,7 @@ fn field_box(l: Layout, mode: Mode, index: u64) -> ui.Rect {
         let space = if r.w > 246.0 { 166.0f32 } else { 83.0f32 }
         return rect(r.x + 6.0, r.y + 4.0, r.w - space, 25.0)
     }
+    if mode == .TreeFind { return tree_find_field(l) }
     if mode == .ProblemFilter { return problem_field(l) }
     if mode == .ExtensionFilter { return rect(l.sidebar.x + ACTIVITY + 9.0, l.sidebar.y + 37.0, l.sidebar.w - ACTIVITY - 20.0, 26.0) }
     if debug_focus(mode) { return debug_input_box(l, mode) }
@@ -169,7 +171,7 @@ fn draw_field(mut p: Surface, at: ui.Rect, m: editor.Model, hint: str, prefix: s
     }
 }
 
-fn draw_options(mut p: Surface, at: ui.Rect, opts: editor.FindOptions, document: bool = false) {
+fn draw_options(mut p: Surface, at: ui.Rect, opts: editor.FindOptions, document: bool = false, find: bool = false) {
     if at.w <= 140.0 { return }
     let selected = [opts.sensitive, opts.word, opts.regexp]
     let actions: [Action; 3] = [.MatchCase, .WholeWord, .Regexp]
@@ -178,32 +180,37 @@ fn draw_options(mut p: Surface, at: ui.Rect, opts: editor.FindOptions, document:
     for i in 0..3u64 {
         let r = rect(at.x + at.w - 67.0 + 21.0 * i.to_f32(), at.y + 3.0, 21.0, 21.0)
         if selected[i] { p.box(r, t.selection, 4.0, t.focus) }
-        p.button(r, icons[i], if document { .DocumentOption(i) } else { actions[i] })
+        p.button(r, icons[i], if find { .FindOption(i) } else if document { .DocumentOption(i) } else { actions[i] })
     }
 }
 
-fn draw_preserve(mut p: Surface, at: ui.Rect, active: bool) {
+fn draw_preserve(mut p: Surface, at: ui.Rect, active: bool, action: Action = .PreserveCase) {
     if at.w <= 96.0 { return }
     let r = rect(at.x + at.w - 22.0, at.y + 2.0, 21.0, 21.0)
     let t = p.t
     if active { p.box(r, t.selection, 4.0, t.focus) }
-    p.button(r, "preserve-case", .PreserveCase)
+    p.button(r, "preserve-case", action)
 }
 
 fn draw_find(s: Workbench, l: Layout, mut p: Surface) {
     p.next()
     let t = p.t
-    let replace = s.mode == .Replace
+    let replace = s.find_replacing()
+    let focused = is_find(s.mode)
+    let mode: Mode = if replace { .Replace } else { .Find }
     let r = find_box(l, replace)
-    let field = field_box(l, s.mode, 0)
+    let field = field_box(l, mode, 0)
     p.box(r, t.popup, 6.0, t.key)
     p.target(r, .Separator)
     p.button(rect(r.x + 2.0, r.y + 8.0, 19.0, 21.0), if replace { "chevron-down" } else { "chevron-right" },
-        if replace { .Find } else { .Replace })
-    draw_field(mut p, field, s.prompt, "Find", "", s.input == 0, s.find_bad, 0, field_padding(s.mode, 0, field.w))
-    draw_options(mut p, field, s.options)
-    let n = s.hits.len()
-    let status = if s.find_bad { "Invalid regex" } else if n == 0 { "No results" } else { "${s.selected + 1} of $n" }
+        .FindToggle)
+    let pad = field_padding(mode, 0, field.w)
+    if focused { draw_field(mut p, field, s.prompt, "Find", "", s.input == 0, s.find_bad, 0, pad) }
+    else { idle_field(mut p, field, s.last_find, "Find", s.find_bad, 0, pad) }
+    draw_options(mut p, field, s.options, false, true)
+    let n = s.finder.count
+    let more = if n >= RESULT_LIMIT { "+" } else { "" }
+    let status = if s.find_bad { "Invalid regex" } else if n == 0 { "No results" } else if s.finder.position == 0 { "? of $n$more" } else { "${s.finder.position} of $n$more" }
     let right = r.x + r.w
     if r.w > 324.0 {
         p.text(rect(field.x + field.w + 6.0, field.y, 78.0, 27.0), status, if n == 0 && !s.last_find.is_empty() { t.error } else { t.text }, 12.0)
@@ -213,11 +220,13 @@ fn draw_find(s: Workbench, l: Layout, mut p: Surface) {
     let scope = rect(right - 51.0, field.y + 2.0, 22.0, 22.0)
     if s.find_scope.is_some() { p.box(scope, t.selection, 4.0, t.focus) }
     p.button(scope, "list-selection", .InSelection)
-    p.button(rect(right - 26.0, field.y + 2.0, 22.0, 22.0), "close", .Cancel)
+    p.button(rect(right - 26.0, field.y + 2.0, 22.0, 22.0), "close", .CloseFind)
     if replace {
-        let other = field_box(l, s.mode, 1)
-        draw_field(mut p, other, s.replacement, "Replace", "", s.input == 1, false, 1, field_padding(s.mode, 1, other.w))
-        draw_preserve(mut p, other, s.options.preserve)
+        let other = field_box(l, mode, 1)
+        let side = field_padding(mode, 1, other.w)
+        if focused { draw_field(mut p, other, s.replacement, "Replace", "", s.input == 1, false, 1, side) }
+        else { idle_field(mut p, other, s.finder.replacement, "Replace", false, 1, side) }
+        draw_preserve(mut p, other, s.options.preserve, .FindOption(3))
         p.button(rect(other.x + other.w + 5.0, other.y + 2.0, 22.0, 22.0), "replace", .ReplaceOne)
         p.button(rect(other.x + other.w + 29.0, other.y + 2.0, 22.0, 22.0), "replace-all", .ReplaceAll)
     }
@@ -263,8 +272,9 @@ fn key_caps(mut p: Surface, at: ui.Rect, shortcut: str, focused: bool, right_ali
                 if pass == 1 && x + w <= at.x + at.w {
                     let r = rect(x, at.y + std.f32.round((at.h - 18.0) / 2.0), w, 18.0)
                     let cap = if !t.light && t.tokens.plain == UNSET_RGB { 0x303132u32 } else { t.hover }
-                    p.box(r, if focused { t.focus } else { cap }, 3.0, if focused { t.focus } else { t.key })
-                    p.text(r, key, if focused { 0xffffff } else { t.text }, 11.0, ui.FACE_REGULAR, .Center)
+                    if focused { p.box(r, t.marks.pick_row, 3.0, mix_rgb(t.marks.pick_text, t.marks.pick_row, 77)) }
+                    else { p.box(r, cap, 3.0, t.key) }
+                    p.text(r, key, if focused { t.marks.pick_text } else { t.text }, 11.0, ui.FACE_REGULAR, .Center)
                 }
                 x += w
             }
@@ -330,8 +340,9 @@ fn draw_choices(s: Workbench, l: Layout, mut p: Surface) {
         let c = s.choices[i]
         let row = rect(at.x + 7.0, top + j.to_f32() * ROW, at.w - 14.0, ROW)
         let active = s.selected == i && (s.mode != .Symbols || s.preview_jump.target.is_some())
-        let ink = if active { 0xffffffu32 } else { t.text }
-        if active { p.box(row, t.accent, 4.0) }
+        let ink = if active { t.marks.pick_text } else { t.text }
+        if active { p.box(row, t.marks.pick_row, 4.0, t.marks.pick_edge) }
+        p.t.secondary = if active { ink } else { t.secondary }
         p.target(row, .Command(i))
         let x = row.x + 9.0
         let right = row.x + row.w - 5.0
@@ -370,9 +381,12 @@ fn draw_choices(s: Workbench, l: Layout, mut p: Surface) {
                     p.target(close, .CloseTab(index))
                     right -= 23.0
                 } else {
-                    p.button(rect(right - 43.0, row.y, 21.0, ROW), "split-horizontal", .OpenAside(i))
-                    p.button(rect(right - 19.0, row.y, 21.0, ROW), "close", .ForgetRecent(i))
-                    right -= 49.0
+                    if s.in_history(c) {
+                        p.button(rect(right - 19.0, row.y, 21.0, ROW), "close", .ForgetRecent(i))
+                        right -= 24.0
+                    }
+                    p.button(rect(right - 19.0, row.y, 21.0, ROW), "split-horizontal", .OpenAside(i))
+                    right -= 25.0
                 }
             }
         }
@@ -384,12 +398,15 @@ fn draw_choices(s: Workbench, l: Layout, mut p: Surface) {
             let group_w = std.f32.min(143.0, 6.0 * c.group.len().to_f32() + 10.0)
             p.text(rect(right - group_w, row.y, group_w, ROW), c.group, if active { ink } else { t.secondary }, 11.0, ui.FACE_REGULAR, .Right)
             right -= group_w
+            if i > 0 && (s.mode == .QuickOpen || s.mode == .Commands) { p.box(rect(row.x + 2.0, row.y, row.w - 4.0, 1.0), t.border) }
+        }
+        if s.mode == .Commands && (active || p.hover == .ForgetRecent(i)) && s.used_command(c.action).is_some() {
+            p.button(rect(right - 19.0, row.y, 20.0, ROW), "close", .ForgetRecent(i))
+            right -= 22.0
         }
         if s.mode == .Commands && active && !command_id(c.action).is_empty() {
             let gear = rect(right - 19.0, row.y, 20.0, ROW)
-            if p.hover == .KeybindingsFor(i) { p.box(gear, t.focus, 4.0) }
-            p.icon(gear, "settings-gear", ink, 15.0)
-            p.target(gear, .KeybindingsFor(i))
+            p.button(gear, "settings-gear", .KeybindingsFor(i), 15.0)
             right -= 22.0
         }
         let symbol = s.mode == .Symbols || s.mode == .AllSymbols
@@ -413,24 +430,19 @@ fn draw_choices(s: Workbench, l: Layout, mut p: Surface) {
             right -= 103.0
         }
         let width = if detail.is_empty() { right - x }
-            else if (symbol || switcher || language_picker(s.mode) || s.mode == .QuickOpen || s.mode == .OpenRecent || s.mode == .HistoryFiles || s.mode == .HistoryEntries) && c.title_width > 0.0 {
+            else if c.title_width > 0.0 {
                 std.f32.min(right - x, c.title_width + 2.0)
             } else if symbol || switcher || s.mode == .QuickOpen || s.mode == .OpenRecent || s.mode == .HistoryFiles || s.mode == .HistoryEntries {
                 std.f32.min(right - x, 2.0 + editor.display_width(c.title, 4).to_f32() * 6.0)
             } else { std.f32.min(right - x, 12.0 + editor.display_width(c.title, 4).to_f32() * 7.2) }
-        let title = c.title.clone()
-        if s.mode == .AllSymbols && (c.detail == "function" || c.detail == "method") && !title.ends_with(")") {
-            title.push("()")
-            width = std.f32.min(right - x, width + 10.0)
-        }
-        let exact = s.mode == .AllSymbols && std.text.lower(c.title) == std.text.lower(s.prompt.buffer.text())
-        if exact { width = std.f32.min(right - x, width + 3.0) }
-        p.text(rect(x, row.y, width, ROW), title, ink, 13.0, if exact { ui.FACE_BOLD } else { ui.FACE_REGULAR })
+        let found = if active { t.marks.list_match_active } else { t.marks.list_match }
+        p.marked_text(rect(x, row.y, width, ROW), shown_title(s.mode, c), c.marks.title, ink, found, 13.0)
         if !detail.is_empty() {
-            p.text(rect(x + width + 4.0, row.y, right - x - width - 4.0, ROW), detail,
-                if active { 0xcbe4f3 } else { t.secondary }, 12.0)
+            p.marked_text(rect(x + width + 4.0, row.y, right - x - width - 4.0, ROW), detail, c.marks.detail,
+                if active { mix_rgb(ink, t.marks.pick_row, 204) } else { t.secondary }, found, 12.0)
         }
     }
+    p.t = t
     if n > visible {
         let h = visible.to_f32() * ROW
         let thumb = std.f32.max(18.0, h * visible.to_f32() / n.to_f32())
@@ -511,6 +523,7 @@ fn draw_dialog(s: Workbench, l: Layout, mut p: Surface) {
 }
 
 fn draw_overlays(s: Workbench, l: Layout, mut p: Surface) {
+    if s.find_visible() { draw_find(s, l, mut p) }
     if s.mode == .Notifications { return }
     if s.mode == .Normal { draw_suggest(s, l, mut p) }
     else if s.mode is .Menu(index) { draw_menu(s, l, mut p, index) }
@@ -521,7 +534,7 @@ fn draw_overlays(s: Workbench, l: Layout, mut p: Surface) {
     else if s.mode == .TerminalFind { draw_terminal_find(s, l, mut p) }
     else if is_name(s.mode) { draw_name_field(s, l, mut p) }
     else if s.mode == .RenameSymbol { draw_rename(s, l, mut p) }
-    else if s.docked && preference_mode(s.mode) {}
+    else if s.docked && preference_mode(s.mode) || s.mode == .TreeFind {}
     else if s.mode == .Keybindings { draw_keys(s, l, mut p) }
     else if s.mode == .Settings { draw_settings(s, l, mut p) }
     else if s.crumb_open() { draw_crumb_menu(s, l, mut p) }
@@ -534,7 +547,7 @@ fn draw_overlays(s: Workbench, l: Layout, mut p: Surface) {
     else if s.mode == .ConfirmUndo { draw_undo(s, l, mut p) }
     else if s.mode == .ConfirmExtension { draw_vsix(s, l, mut p) }
     else if is_dialog(s.mode) { draw_dialog(s, l, mut p) }
-    else if is_find(s.mode) { draw_find(s, l, mut p) }
+    else if is_find(s.mode) {}
     else if !problem_focus(s.mode) && s.mode != .Normal && !debug_focus(s.mode) && s.mode != .CommitInput && s.mode != .ExtensionFilter && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .SearchResults && s.mode != .SearchDocument { draw_choices(s, l, mut p) }
     if s.chord {
         p.next()

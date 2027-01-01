@@ -12,6 +12,10 @@ struct DocumentationHover {
     measured: f32 = 0.0
     offset: f32 = 0.0
     font: f32 = 14.0
+    other: bool = false
+    // The definition preview follows this many blocks and this text.
+    base: u64 = 0
+    text: str = ""
 }
 
 fn DocumentationHover.collect(mut doc: DocumentationHover, value: std.json.Value, language_hint: str) {
@@ -33,13 +37,17 @@ fn DocumentationHover.collect(mut doc: DocumentationHover, value: std.json.Value
 }
 
 fn Workbench.document_hover(mut s: Workbench, contents: std.json.Value, keyboard: bool) {
-    if !s.has_file() { return }
-    let tab = s.tabs[s.active]
-    let word = tab.model.buffer.identifier_at(s.ls.at)
+    let at = s.ls.at
+    if s.has_file() { s.document_hover_at(contents, keyboard, false, at) }
+}
+
+fn Workbench.document_hover_at(mut s: Workbench, contents: std.json.Value, keyboard: bool, other: bool, at: u64) {
+    let tab = s.tabs[s.group_tab(other) ?? return]
+    let word = tab.model.buffer.identifier_at(at)
     let text = wire_text(contents)
     if text.is_empty() { return }
     let doc = DocumentationHover { plain: text.clone(), file: tab.path.clone(), version: tab.model.version,
-        start: word.lo(), end: word.hi(), keyboard }
+        start: word.lo(), end: word.hi(), keyboard, other, font: s.documentation.font }
     let lang = language_id(tab.language_file())
     if contents.is_array() {
         for i in 0..std.num.min(7u64, contents.len()) {
@@ -48,12 +56,15 @@ fn Workbench.document_hover(mut s: Workbench, contents: std.json.Value, keyboard
     } else { doc.collect(contents, lang) }
     if keyboard { s.assist = Assist { anchor: word.lo(), tip: move text } }
     else { s.tooltip = move text }
+    doc.base = doc.blocks.len()
+    doc.text = doc.plain.clone()
     s.documentation = move doc
+    if !keyboard { s.show_preview() }
 }
 
 fn Workbench.showing_documentation(s: Workbench) -> bool {
     if s.documentation.plain.is_empty() || !s.has_file() || s.mode != .Normal || s.drag != .None { return false }
-    let tab = s.tabs[s.active]
+    let tab = s.tabs[s.group_tab(s.documentation.other) ?? return false]
     if tab.path != s.documentation.file || tab.model.version != s.documentation.version { return false }
     if s.documentation.keyboard { return s.assist.tip == s.documentation.plain && s.assist.anchor == s.documentation.start }
     s.tooltip == s.documentation.plain && !s.assist.visible() && !s.issue_hover.visible
@@ -61,7 +72,7 @@ fn Workbench.showing_documentation(s: Workbench) -> bool {
 
 fn Workbench.measure_documentation(mut s: Workbench) -> bool needs { ui.WindowHost } {
     if s.documentation.plain.is_empty() { return false }
-    if !s.showing_documentation() { s.documentation = DocumentationHover {}; return true }
+    if !s.showing_documentation() { s.documentation = DocumentationHover { font: s.documentation.font }; return true }
     let width = std.f32.clamp(s.width - 80.0, 96.0, 614.0)
     if s.documentation.measured == width { return false }
     s.documentation.page = hover_layout(s.documentation.blocks, width, s.host, s.documentation.font)
@@ -73,16 +84,16 @@ fn Workbench.measure_documentation(mut s: Workbench) -> bool needs { ui.WindowHo
 fn Workbench.documentation_box(s: Workbench, l: Layout) -> ui.Rect {
     let page = s.documentation.page
     let h = std.f32.min(page.height, std.f32.clamp(l.content.h * 0.45, 80.0, 340.0))
-    let r = cursor_popup(s, l, s.documentation.start, page.width + 54.0, h + 10.0, true)
+    let r = cursor_popup(s, l, s.documentation.start, page.width + 54.0, h + 10.0, true, s.documentation.other)
     r.x += 2.0
     r
 }
 
 fn Workbench.stay_in_documentation(s: Workbench, a: Action, x: f32, y: f32) -> bool {
     if !s.showing_documentation() { return false }
-    if a == .DocumentationBody || a == .CopyDocumentation || a is .DocumentationZoom(_) { return true }
-    if a != .Edit || s.documentation.keyboard { return false }
-    let at = s.hit_editor(x, y)
+    if a == .DocumentationBody || a == .CopyDocumentation || a is .DocumentationZoom(_) || a is .DocumentationLink(_) { return true }
+    if a != (if s.documentation.other { Action.OtherEdit } else { Action.Edit }) || s.documentation.keyboard { return false }
+    let at = s.hit_group(s.documentation.other, x, y)
     at >= s.documentation.start && at < s.documentation.end
 }
 
@@ -101,12 +112,13 @@ fn draw_documentation(s: Workbench, l: Layout, mut p: Surface) {
     let top = r.y + 5.0
     let bottom = r.y + r.h - 5.0
     let edge = r.x + r.w - 20.0
-    let file = s.tabs[s.active].language_file()
+    let file = s.tabs[s.group_tab(doc.other) ?? return].language_file()
     p.box(rect(r.x + 23.0, r.y + 1.0, 1.0, r.h - 2.0), t.border)
     let by = r.y + r.h - 28.0
     p.button(rect(r.x + 2.0, by, 18.0, 14.0), "add", .DocumentationZoom(true), 13.0)
     p.button(rect(r.x + 2.0, by + 13.0, 18.0, 14.0), "remove", .DocumentationZoom(false), 13.0)
-    for item in doc.page.items {
+    for index in 0..doc.page.items.len() {
+        let item = doc.page.items[index]
         let box = item.at
         let y = top + box.y - doc.offset
         if y >= bottom || y + box.h <= top { continue }
@@ -126,9 +138,13 @@ fn draw_documentation(s: Workbench, l: Layout, mut p: Surface) {
         } else if y + 1.0 >= top && y + box.h <= bottom + 1.0 {
             p.text(rect(x, y, w, box.h), item.text, color, item.size, item.face)
             if item.strike { p.box(rect(x, y + box.h * 0.55, w, 1.0), color) }
+            if openable(item.link) {
+                if s.hover is .DocumentationLink(n) && doc.page.items[std.num.min(n, doc.page.items.len() - 1)].link == item.link { p.box(rect(x, y + box.h - 2.0, w, 1.0), color) }
+                p.target(rect(x, y, w, box.h), .DocumentationLink(index))
+            }
         }
     }
-    if s.hover == .DocumentationBody || s.hover == .CopyDocumentation {
+    if s.hover == .DocumentationBody || s.hover == .CopyDocumentation || s.hover is .DocumentationLink(_) {
         p.button(rect(r.x + r.w - 27.0, r.y + 4.0, 21.0, 22.0), "copy", .CopyDocumentation, 14.0)
     }
     let h = bottom - top

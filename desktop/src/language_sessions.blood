@@ -5,7 +5,7 @@ namespace bloodedit
 // the matching pipes, in the same order, and closes all of them on exit.
 const PARKED_SERVERS: u64 = 3
 
-fn close_language_pipes(move pipes: Vec<Option<std.sys.PipeChild>>) needs { std.sys.Process } {
+fn close_language_pipes(move pipes: Vec<Option<std.sys.IoChild>>) needs { std.sys.Process } {
     Vec.drain_with(move pipes) { move pipe => end_child(move pipe) }
 }
 
@@ -19,11 +19,14 @@ fn LanguageClient.matches(c: LanguageClient, id: str, root: str) -> bool {
 }
 
 fn Workbench.discard_server_data(mut s: Workbench, c: LanguageClient) {
+    s.forget_problems(c)
+    s.discard_trees(c)
     for doc in c.documents {
         for i in 0..s.tabs.len() {
             if s.tabs[i].path != doc.path { continue }
             s.tabs[i].lenses = LensPage {}
             s.tabs[i].inlays = InlayPage {}
+            s.tabs[i].links = LinkPage {}
             if s.tabs[i].folding.supplied { s.tabs[i].folding = Folding {} }
             if s.tabs[i].server_version != 0 {
                 s.tabs[i].server_version = 0
@@ -33,14 +36,14 @@ fn Workbench.discard_server_data(mut s: Workbench, c: LanguageClient) {
     }
 }
 
-fn Workbench.drop_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.PipeChild>>, i: u64) needs { std.sys.Process } {
+fn Workbench.drop_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.IoChild>>, i: u64) needs { std.sys.Process } {
     if i >= s.services.parked.len() { return }
     end_child(pipes.remove(i) ?? .None)
     let removed = s.services.parked.remove(i) ?? return
     s.discard_server_data(removed)
 }
 
-fn Workbench.park_language(mut s: Workbench, mut active: Option<std.sys.PipeChild>, mut pipes: Vec<Option<std.sys.PipeChild>>)
+fn Workbench.park_language(mut s: Workbench, mut active: Option<std.sys.IoChild>, mut pipes: Vec<Option<std.sys.IoChild>>)
     needs { std.sys.Process, std.sys.Fs } {
     if !s.ls.running { return }
     let _ = s.expire_formats(true)
@@ -58,7 +61,7 @@ fn Workbench.park_language(mut s: Workbench, mut active: Option<std.sys.PipeChil
     pipes.push_linear(std.mem.replace(mut active, .None))
 }
 
-fn Workbench.pump_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.PipeChild>>, tick: bool)
+fn Workbench.pump_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.IoChild>>, tick: bool)
     -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let changed = false
     let i = s.services.parked.len()
@@ -81,8 +84,8 @@ fn Workbench.pump_parked(mut s: Workbench, mut pipes: Vec<Option<std.sys.PipeChi
     changed
 }
 
-fn Workbench.select_language_session(mut s: Workbench, mut active: Option<std.sys.PipeChild>,
-    mut pipes: Vec<Option<std.sys.PipeChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn Workbench.select_language_session(mut s: Workbench, mut active: Option<std.sys.IoChild>,
+    mut pipes: Vec<Option<std.sys.IoChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if s.render { return false }
     if s.ls.stop {
         let _ = s.services.stopped.insert(language_key(s.ls.language, s.ls.root))
@@ -108,8 +111,9 @@ fn Workbench.select_language_session(mut s: Workbench, mut active: Option<std.sy
     let root = s.language_root()
     if root.is_empty() { return changed }
     let key = language_key(id, root)
-    if explicit { let _ = s.services.stopped.remove(key) }
+    if explicit { let _ = s.services.stopped.remove(key); let _ = s.services.crashes.times.remove(key) }
     if !explicit && s.services.previous == key { return changed }
+    let started = s.services.crashes.revive.remove(key) || explicit
     s.services.previous = key.clone()
     let same = s.ls.matches(id, root)
     if same && !explicit { return changed }
@@ -125,24 +129,24 @@ fn Workbench.select_language_session(mut s: Workbench, mut active: Option<std.sy
             return true
         }
     }
-    if !explicit && (!s.language_allowed(root) || s.services.stopped.contains(key) || !s.services.configured.contains(id)) { return changed }
+    if !started && (!s.language_allowed(root) || s.services.stopped.contains(key) || !s.services.configured.contains(id)) { return changed }
     let .Some((job, options)) = s.language_job() else {
         if explicit { s.notice("No language server configured for this file. See language-servers.json.") }
         return explicit || changed
     }
-    if !explicit && !std.path.is_abs_in(std.path.host_flavor(), job.exe) { return changed }
+    if !started && !std.path.is_abs_in(std.path.host_flavor(), job.exe) { return changed }
     if !same { s.park_language(mut active, mut pipes) }
     else { let _ = s.expire_formats(true) }
     s.start_language(move job, options, mut active)
     if s.ls.running {
-        s.ls.automatic = !explicit
+        s.ls.automatic = !started
         let _ = s.pump_language(mut active)
     }
     true
 }
 
-fn Workbench.language_frame(mut s: Workbench, mut active: Option<std.sys.PipeChild>,
-    mut pipes: Vec<Option<std.sys.PipeChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn Workbench.language_frame(mut s: Workbench, mut active: Option<std.sys.IoChild>,
+    mut pipes: Vec<Option<std.sys.IoChild>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if s.render { return false }
     if !s.services.loaded { let _ = s.load_services() }
     let tick = s.ls.tick

@@ -14,6 +14,10 @@ fn Workbench.hint(s: Workbench) -> str {
         .ClearReferences => "Clear Results"
         .RefreshReferences => "Refresh"
         .CollapseReferences => "Collapse All"
+        .DismissReference(_) | .DismissCall(_) => "Dismiss"
+        .RerunReference(_) => "Rerun"
+        .ClearReferenceHistory => "Clear History"
+        .CallDirection(outgoing) => if outgoing { "Show Outgoing Calls" } else { "Show Incoming Calls" }
         .Notifications => if s.notifications.unread { "New Notifications" } else { "Notifications" }
         .ClearNotifications => "Clear All Notifications"
         .CopyNotification(_) => "Copy Notification"
@@ -50,7 +54,7 @@ fn Workbench.hint(s: Workbench) -> str {
         .Menu(21) => if s.profiles.name == "Default" { "Manage" } else { "Manage (Profile: ${s.profiles.name})" }
         .Settings => "Settings"
         .OpenAside(_) => "Open to the Side (Ctrl+Enter)"
-        .ForgetRecent(_) => "Close or Remove from Recently Opened"
+        .ForgetRecent(_) => if s.mode == .Commands { "Remove from Recently Used" } else { "Close or Remove from Recently Opened" }
         .QuickOpen => "Go to File (Ctrl+P)"
         .Back => "Go Back (Alt+Left)"
         .Forward => "Go Forward (Alt+Right)"
@@ -103,11 +107,19 @@ fn Workbench.hint(s: Workbench) -> str {
         .CollapseProblems => "Collapse or Expand All"
         .ProblemTable => if s.problems.table { "View as Tree" } else { "View as Table" }
         .ShowProblems => "Show Problems (Ctrl+Shift+M)"
+        .OutputChannels => "Switch Output"
+        .ToggleTreeFilter => "Filter", .ToggleTreeFuzzy => "Fuzzy Match", .CloseTreeFind => "Close"
         .InSelection => "Find in Selection (Alt+L)"
         .PreserveCase => "Preserve Case (Alt+P)"
         .MatchCase => "Match Case (Alt+C)"
         .WholeWord => "Match Whole Word (Alt+W)"
         .Regexp => "Use Regular Expression (Alt+R)"
+        .FindOption(0) => "Match Case (Alt+C)"
+        .FindOption(1) => "Match Whole Word (Alt+W)"
+        .FindOption(2) => "Use Regular Expression (Alt+R)"
+        .FindOption(3) => "Preserve Case (Alt+P)"
+        .FindToggle => "Toggle Replace"
+        .CloseFind => "Close (Escape)"
         .Next => "Next Match (F3)"
         .Previous => "Previous Match (Shift+F3)"
         .ReplaceOne => "Replace (Enter)"
@@ -144,6 +156,7 @@ fn Workbench.hint(s: Workbench) -> str {
         .SplitTerminal => "Split Terminal (Ctrl+\\)"
         .MaxPanel => "Toggle Maximized Panel"
         .Branches => "Checkout Branch or Tag..."
+        .BlameCommit => s.blame_hint()
         .GraphBranch => "Select a Branch or Tag..."
         .SourceFold => "Changes"
         .GraphFold => "Graph"
@@ -157,9 +170,9 @@ fn Workbench.hint(s: Workbench) -> str {
         .StageGroup(staged) => if staged { "Unstage All Changes" } else { "Stage All Changes" }
         .PrepareCommit => "Review Staged Changes (Ctrl+Enter)"
         .Stage(i) => if i < s.repo.changes.len() && s.repo.changes[i].staged { "Unstage Changes" } else { "Stage Changes" }
-        .Node(i) => if i < s.tree.rows.len() { s.tree.rows[i].path.clone() } else { "" }
+        .Node(i) => if i < s.tree.rows.len() { s.path_hint(s.tree.rows[i].path, s.tree.rows[i].dir) } else { "" }
         .Unpin(_) => "Unpin (Ctrl+K Shift+Enter)"
-        .OtherTab(i) | .Tab(i) => if i < s.tabs.len() { s.tabs[i].path.clone() } else { "" }
+        .OtherTab(i) | .Tab(i) => if i < s.tabs.len() { s.path_hint(s.tabs[i].path, false) } else { "" }
         .Menu(14) => "Customize Layout"
         .Menu(15) => "Views and More Actions…"
         .Menu(16) | .Menu(17) => "More Actions…"
@@ -177,24 +190,29 @@ fn Workbench.show_tip(mut s: Workbench) needs { std.sys.Fs } {
     if s.hover is .Inlay(i) { let text = s.inlay_tip(i); s.tooltip = move text; return }
     if s.hover is .Swatch(n) && !s.color.keyboard { s.open_color(.Some(n)); return }
     if s.has_picker() { return }
+    if s.hover == .OtherEdit { if s.mode == .Normal { s.other_tip() }; return }
     if s.hover != .Edit { s.tooltip = s.hint(); return }
     if !s.has_file() || s.mode != .Normal { return }
     let at = s.hit_editor(s.mouse_x, s.mouse_y)
     let tab = s.tabs[s.active]
     let pos = tab.model.buffer.position(at)
-    for i in 0..tab.issues.len() {
-        if tab.issues[i].includes(pos) {
+    for i in 0..tab.diagnostic_count() {
+        if tab.diagnostic(i).includes(pos) {
             let version = tab.model.version
-            let message = tab.issues[i].text.clone()
+            let message = tab.diagnostic(i).text.clone()
             s.issue_hover = IssueHover { visible: true, tab: s.active, local: i, version }
             s.tooltip = move message
             if s.request_language(.Inspect) { s.ls.at = at }
             return
         }
     }
+    if s.link_tip() { return }
+    s.show_preview()
     let word = tab.word(at)
     if word.is_empty() { return }
     if s.request_language(.Inspect) { s.ls.at = at; return }
+    // The definition preview already explains the symbol.
+    if s.showing_documentation() { return }
     let hint = script_tip(s.tabs[s.active], at)
     if !hint.is_empty() { s.tooltip = move hint; return }
     if s.member_definition(at) is .Some(member) { s.tooltip = member.title.clone(); return }

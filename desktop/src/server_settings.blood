@@ -1,0 +1,299 @@
+namespace bloodedit
+
+// Settings that VS Code ignores in a workspace because they name programs or
+// folders on this machine (scope "machine" in the TypeScript extension).
+const MACHINE_SETTINGS: [str; 6] = ["typescript.npm", "typescript.tsserver.pluginPaths", "js/ts.tsserver.npm.path",
+    "js/ts.tsserver.pluginPaths", "js/ts.tsserver.diagnosticDir", "js/ts.tsserver.heapProfile"]
+
+fn machine_setting(key: str) -> bool {
+    for name in MACHINE_SETTINGS { if name == key { return true } }
+    false
+}
+
+// Code OSS configurationModels.ts, ConfigurationModel.merge (MIT). Objects
+// merge key by key. Any other value, including a list, replaces the old one.
+fn merged_settings(base: std.json.Value, next: std.json.Value) -> std.json.Value {
+    if !base.is_object() || !next.is_object() { return next.clone() }
+    let out = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if next.get_view(keys.get(i)) is .Some(value) { out.push(keys.get(i), merged_settings(values.get(i), value)) }
+            else { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if next is .Object { keys, values } {
+        for i in 0..keys.len() { if base.get_view(keys.get(i)).is_none() { out.push(keys.get(i), values.get(i)) } }
+    }
+    out.finish()
+}
+
+fn nested_setting(path: str, value: std.json.Value) -> std.json.Value {
+    let parts = path.split(".")
+    if parts.len() > 32 { return .Null }
+    let result = value.clone()
+    for i in 0..parts.len() {
+        let out = std.json.object()
+        out.push(parts[parts.len() - 1 - i], result)
+        result = out.finish()
+    }
+    move result
+}
+
+// Read `a.b` from any spelling: `"a.b": {}`, `"a.b.c": 1` or `"a": {"b": {}}`.
+fn settings_section(source: std.json.Value, section: str, workspace: bool) -> std.json.Value {
+    let result: std.json.Value = .Null
+    if source is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if workspace && machine_setting(key) { continue }
+            if key == section { result = merged_settings(result, values.get(i)) }
+            else if key.starts_with("$section.") {
+                let value = nested_setting(key[section.len() + 1..], values.get(i))
+                if !value.is_null() { result = merged_settings(result, value) }
+            } else if section.starts_with("$key.") {
+                let value = settings_section(values.get(i), section[key.len() + 1..], false)
+                if !value.is_null() { result = merged_settings(result, value) }
+            }
+        }
+    }
+    move result
+}
+
+// A restricted workspace contributes nothing. No server runs there either.
+fn Workbench.each_layer(s: Workbench, root: str, visit: |SettingsLayer, bool| -> ()) {
+    visit(s.resources.user, false)
+    if s.restricted() { return }
+    visit(s.resources.workspace, true)
+    for folder in s.resources.folders { if same_path(folder.root, root) { visit(folder, true) } }
+}
+
+fn Workbench.section_settings(s: Workbench, root: str, section: str) -> std.json.Value {
+    let result: std.json.Value = .Null
+    s.each_layer(root) { layer, workspace =>
+        let value = settings_section(layer.source, section, workspace)
+        if !value.is_null() { result = merged_settings(result, value) }
+    }
+    move result
+}
+
+fn add_script_settings(mut result: std.json.Value, source: std.json.Value, language: str, name: str, workspace: bool) {
+    for section in ["$language.$name", "js/ts.$name"] {
+        let value = settings_section(source, section, workspace)
+        if !value.is_null() { result = merged_settings(result, value) }
+    }
+}
+
+// Code OSS typescript-language-features, readUnifiedConfig (MIT). The most
+// local scope wins, `js/ts` wins a tie, and language blocks apply last.
+fn Workbench.script_settings(s: Workbench, root: str, language: str, name: str) -> std.json.Value {
+    let result: std.json.Value = .Null
+    s.each_layer(root) { layer, workspace => add_script_settings(mut result, layer.source, language, name, workspace) }
+    s.each_layer(root) { layer, workspace =>
+        for section in layer.sections {
+            if section.ids.contains(language) { add_script_settings(mut result, section.values, language, name, workspace) }
+        }
+    }
+    move result
+}
+
+// Code OSS fileConfigurationManager.ts, getPreferences (MIT): the setting, the
+// tsserver preference and the default.
+const SCRIPT_PREFERENCES: [(str, str, str); 27] = [
+    ("inlayHints.parameterNames.enabled", "includeInlayParameterNameHints", "\"none\""),
+    ("inlayHints.parameterTypes.enabled", "includeInlayFunctionParameterTypeHints", "false"),
+    ("inlayHints.variableTypes.enabled", "includeInlayVariableTypeHints", "false"),
+    ("inlayHints.propertyDeclarationTypes.enabled", "includeInlayPropertyDeclarationTypeHints", "false"),
+    ("inlayHints.functionLikeReturnTypes.enabled", "includeInlayFunctionLikeReturnTypeHints", "false"),
+    ("inlayHints.enumMemberValues.enabled", "includeInlayEnumMemberValueHints", "false"),
+    ("hover.maximumLength", "maximumHoverLength", "500"),
+    ("preferences.quoteStyle", "quotePreference", "\"auto\""),
+    ("preferences.importModuleSpecifier", "importModuleSpecifierPreference", "\"shortest\""),
+    ("preferences.importModuleSpecifierEnding", "importModuleSpecifierEnding", "\"auto\""),
+    ("preferences.includePackageJsonAutoImports", "includePackageJsonAutoImports", "\"auto\""),
+    ("preferences.jsxAttributeCompletionStyle", "jsxAttributeCompletionStyle", "\"auto\""),
+    ("preferences.useAliasesForRenames", "providePrefixAndSuffixTextForRename", "true"),
+    ("preferences.autoImportSpecifierExcludeRegexes", "autoImportSpecifierExcludeRegexes", "null"),
+    ("preferences.preferTypeOnlyAutoImports", "preferTypeOnlyAutoImports", "false"),
+    ("preferences.organizeImports.typeOrder", "organizeImportsTypeOrder", "null"),
+    ("preferences.organizeImports.unicodeCollation", "organizeImportsCollation", "null"),
+    ("preferences.organizeImports.caseFirst", "organizeImportsCaseFirst", "null"),
+    ("preferences.organizeImports.accentCollation", "organizeImportsAccentCollation", "null"),
+    ("preferences.organizeImports.locale", "organizeImportsLocale", "null"),
+    ("preferences.organizeImports.numericCollation", "organizeImportsNumericCollation", "null"),
+    ("suggest.autoImports", "includeCompletionsForModuleExports", "true"),
+    ("suggest.includeAutomaticOptionalChainCompletions", "includeAutomaticOptionalChainCompletions", "true"),
+    ("suggest.includeCompletionsForImportStatements", "includeCompletionsForImportStatements", "true"),
+    ("suggest.classMemberSnippets.enabled", "includeCompletionsWithClassMemberSnippets", "true"),
+    ("suggest.objectLiteralMethodSnippets.enabled", "includeCompletionsWithObjectLiteralMethodSnippets", "true"),
+    ("suggest.jsdoc.generateReturns", "generateReturnInDocTemplate", "true")
+]
+
+// tsserver merges what it is sent into the earlier values. Once a preference
+// was in `sent`, removing the setting must send its default.
+fn Workbench.script_preferences(s: Workbench, root: str, language: str, sent: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for (name, preference, default) in SCRIPT_PREFERENCES {
+        let value = s.script_settings(root, language, name)
+        if !value.is_null() && !value.is_object() { out.push(preference, value) }
+        else if sent.get_view(preference).is_some() { out.push(preference, std.json.Value.parse(default) ?? .Null) }
+    }
+    for (name, preference) in [
+        ("inlayHints.parameterNames.suppressWhenArgumentMatchesName", "includeInlayParameterNameHintsWhenArgumentMatchesName"),
+        ("inlayHints.variableTypes.suppressWhenTypeMatchesName", "includeInlayVariableTypeHintsWhenTypeMatchesName")
+    ] {
+        if s.script_settings(root, language, name).as_bool() is .Some(value) { out.push(preference, .Bool { value: !value }) }
+        else if sent.get_view(preference).is_some() { out.push(preference, .Bool { value: false }) }
+    }
+    let casing = s.script_settings(root, language, "preferences.organizeImports.caseSensitivity").as_str() ?? ""
+    if casing == "caseInsensitive" || casing == "caseSensitive" {
+        out.push("organizeImportsIgnoreCase", .Bool { value: casing == "caseInsensitive" })
+    } else if sent.get_view("organizeImportsIgnoreCase").is_some() { out.push("organizeImportsIgnoreCase", .Str { value: "auto" }) }
+    out.finish()
+}
+
+// typescript-language-server takes settings by notification. It copies every
+// key of `inlayHints` into the tsserver preferences of that language's files,
+// which is its only route for changing the others without a restart.
+fn Workbench.script_configuration(s: Workbench, root: str) -> std.json.Value {
+    let result = std.json.Value.parse(s.ls.lenses.script.preferences()) ?? .Null
+    let previous = std.json.Value.parse(s.ls.settings) ?? .Null
+    let settings = std.json.object()
+    for language in ["javascript", "typescript"] {
+        let own = std.json.object()
+        let format = s.script_settings(root, language, "format")
+        if format.is_object() { own.push("format", format) }
+        own.push("inlayHints", s.script_preferences(root, language, field(field(previous, language), "inlayHints")))
+        settings.push(language, merged_settings(result, own.finish()))
+    }
+    let project = s.script_settings(root, "javascript", "implicitProjectConfig")
+    if project.is_object() { settings.push("implicitProjectConfiguration", project) }
+    let calls = s.script_settings(root, "typescript", "suggest.completeFunctionCalls")
+    if calls.is_bool() { settings.push("completions", nested_setting("completeFunctionCalls", calls)) }
+    settings.finish()
+}
+
+// The variables rust-analyzer's VS Code extension expands before the server
+// sees them. The text is encoded JSON, so insert escaped fragments.
+fn expand_settings(value: std.json.Value, root: str) -> std.json.Value needs { std.sys.Env } {
+    let text = value.encode()
+    if !text.contains("\x24{") { return value.clone() }
+    let home = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    for (name, replacement) in [("workspaceFolder", root.clone()), ("workspaceRoot", root.clone()),
+        ("workspaceFolderBasename", base(root)), ("userHome", move home)] {
+        text = text.replace("\x24{$name}", json_fragment(replacement))
+    }
+    let at = 0u64
+    for _ in 0..64u64 {
+        let start = text.find_from("\x24{env:", at) ?? break
+        let end = text.find_from("}", start) ?? break
+        let name = text[start + 6..end].clone()
+        let next = "${text[0..start]}${json_fragment(std.sys.Env.var(name) ?? "")}"
+        at = next.len()
+        next.push(text[end + 1..])
+        text = move next
+    }
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn json_fragment(text: str) -> str {
+    let encoded = std.json.encode(text)
+    encoded[1..encoded.len() - 1].clone()
+}
+
+// The answer for one top-level section, including what this client adds.
+fn Workbench.server_section(s: Workbench, root: str, name: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let settings = s.section_settings(root, name)
+    if name == "rust-analyzer" {
+        // rust-analyzer replaces its initialization options with this answer.
+        let options = std.json.Value.parse(s.ls.options) ?? .Null
+        let own = expand_settings(settings, root)
+        return if own.is_null() { move options } else { merged_settings(options, own) }
+    }
+    if name == "python" {
+        let interpreter = s.python_interpreter(root)
+        if !interpreter.is_empty() { return merged_settings(settings, nested_setting("pythonPath", .Str { value: move interpreter })) }
+    }
+    move settings
+}
+
+fn Workbench.configuration_item(s: Workbench, item: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let section = string_field(item, "section")
+    if section.is_empty() || section.len() > 256 { return .Null }
+    let path = uri_file(string_field(item, "scopeUri")) ?? ""
+    let root = s.tree.root_for(path)
+    if root.is_empty() { root = s.ls.root.clone() }
+    if section == "formattingOptions" && s.ls.tsserver_request() {
+        for tab in s.tabs {
+            if !same_path(tab.path, path) { continue }
+            let out = std.json.object()
+            out.push("tabSize", std.json.Value.from_u64(tab.model.tab_size))
+            out.push("insertSpaces", .Bool { value: tab.model.spaces })
+            return out.finish()
+        }
+        return .Null
+    }
+    let dot = section.find(".") ?? return s.server_section(root, section)
+    let top = section[0..dot].clone()
+    if top != "python" && top != "rust-analyzer" { return s.section_settings(root, section) }
+    let out = std.json.object()
+    out.push(top, s.server_section(root, top))
+    settings_section(out.finish(), section, false)
+}
+
+fn Workbench.configuration_reply(s: Workbench, params: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    let items = field(params, "items")
+    let list = "["
+    for i in 0..std.num.min(1000u64, items.len()) {
+        if i > 0 { list.push(",") }
+        list.push(s.configuration_item(items.at(i) ?? .Null).encode())
+    }
+    list.push("]")
+    move list
+}
+
+fn Workbench.server_configuration(s: Workbench) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = s.ls.root
+    if s.ls.lenses.typescript { return s.script_configuration(root).encode() }
+    let sections: Vec<str> = match s.ls.language {
+        "python" => ["python", "pyright"]
+        "rust" => ["rust-analyzer"]
+        _ => s.ls.sections.clone()
+    }
+    let out = std.json.object()
+    for name in sections { out.push(name, s.server_section(root, name)) }
+    out.finish().encode()
+}
+
+fn Workbench.publish_configuration(mut s: Workbench) needs { std.sys.Fs, std.sys.Env } {
+    let next = s.server_configuration()
+    if next == s.ls.settings { return }
+    let first = s.ls.settings.is_empty()
+    s.ls.settings = move next
+    // Other servers have just asked, or will ask, for the initial values.
+    if first && !s.ls.lenses.typescript { return }
+    s.ls.notify("workspace/didChangeConfiguration", "{\"settings\":${s.ls.settings}}")
+    s.clear_inlays()
+}
+
+// Settings files are watched elsewhere. A virtual environment has no such
+// notification, so look for one every few seconds while Python is running.
+fn Workbench.configuration_step(mut s: Workbench) needs { std.sys.Fs, std.sys.Env } {
+    if !s.ls.ready { return }
+    s.ls.settings_age += 1
+    let due = s.ls.language == "python" && s.ls.settings_age >= 90
+    if !due && !s.ls.settings.is_empty() && s.ls.settings_revision == s.resources.revision { return }
+    s.ls.settings_age = 0
+    s.ls.settings_revision = s.resources.revision
+    s.publish_configuration()
+}
+
+// Remember what an unlisted server reads, so that a later change reaches it.
+fn LanguageClient.remember_sections(mut c: LanguageClient, params: std.json.Value) {
+    let items = field(params, "items")
+    for i in 0..std.num.min(64u64, items.len()) {
+        let .Some(item) = items.at_view(i) else { continue }
+        let name = string_field(item, "section")
+        if name.is_empty() || name.len() > 256 || name.contains(".") || c.sections.len() >= 64 || c.sections.contains(name) { continue }
+        c.sections.push(move name)
+    }
+}

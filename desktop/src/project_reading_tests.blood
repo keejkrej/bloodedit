@@ -27,9 +27,9 @@ fn read_dependency(id: str, file_name: str, main: str, provider: str, source: st
     let offset = before.find("answer") ?? 0
     let at = editor.Position { line, column: editor.utf16_len(before[0..offset]) + 3 }
     s.tabs[0].model.goto(at)
-    let active: Option<std.sys.PipeChild> = .None
+    let active: Option<std.sys.IoChild> = .None
     defer end_child(move active)
-    let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+    let parked: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
     defer close_language_pipes(move parked)
     assert s.language_frame(mut active, mut parked)
     assert s.ls.automatic && s.ls.language == id

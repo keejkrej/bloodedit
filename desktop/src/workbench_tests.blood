@@ -652,6 +652,9 @@ test "find in selection retains its boundaries after a length-changing replaceme
         s.on_text("one ONE One one")
         s.tabs[0].model.select(editor.Selection { anchor: 11, caret: 4 })
         s.command(.Replace)
+        // As in Code OSS a selection seeds the query and moves to the replacement.
+        assert s.input == 1 && s.last_find == "ONE One"
+        s.on_key(.Tab, ui.Mods {})
         s.on_text("one")
         s.on_key(.Char { ch: 108 }, ui.Mods { opt: true })
         s.on_key(.Char { ch: 112 }, ui.Mods { opt: true })
@@ -668,7 +671,7 @@ test "find in selection retains its boundaries after a length-changing replaceme
         assert s.find_scope == .Some(editor.Selection { anchor: 4, caret: 15 })
         s.command(.InSelection)
         assert s.hits.len() == 2
-        s.cancel()
+        s.on_key(.Escape, ui.Mods {})
         assert s.find_scope.is_none()
     }
 }

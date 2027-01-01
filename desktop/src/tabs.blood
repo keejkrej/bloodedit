@@ -24,9 +24,9 @@ fn Repository.tab_status(r: Repository, tab: Tab) -> str {
 
 fn Workbench.tab_size_for(s: Workbench, i: u64) -> f32 {
     let tab = s.tabs[i]
-    let extra = if s.repo.tab_status(tab).is_empty() { 0.0f32 }
-        else if tab.comparison.is_some() || tab.merge.is_some() || (tab.merge_open && tab.issues.is_empty()) { 10.0f32 } else { 21.0f32 }
-    tab_width(tab) + extra
+    let badge = badge_width(s.decorate_tab(tab, Theme {}, 0).badge)
+    let folder = if tab.folder.is_empty() { 0.0f32 } else { std.f32.round(tab.folder_width) + FOLDER_GAP }
+    tab_width(tab) + folder + if badge == 0.0 { 0.0f32 } else if tab.comparison.is_some() || tab.merge.is_some() { 10.0f32 } else { badge + 10.0 }
 }
 
 // Use one layout for painting, hit testing and the insertion marker. A manual
@@ -39,6 +39,7 @@ fn Workbench.tab_slots(s: Workbench, l: Layout, other: bool = false) -> Vec<TabS
     let active = if other { s.split ?? return move list } else { s.active }
     let limit = r.x + r.w - if (s.tabs[active].comparison.is_some() || s.tabs[active].merge.is_some() || s.tabs[active].has_conflicts()) && !other { 116.0f32 }
         else if !other && (s.tabs[active].preferences.is_some() || s.tabs[active].search_page.is_some() || s.tabs[active].is_markdown() || s.tabs[active].is_svg() || s.tabs[active].markdown.is_some()) { 86.0f32 } else { 60.0f32 }
+    if !other && s.changed_file(s.tabs[active]) { limit -= 26.0 }
     let group = s.group_members(s.right != other)
     if group.is_empty() { return move list }
     let first = for i in 0..group.len() { if group[i] == active { break i } } else { 0u64 }
@@ -174,12 +175,12 @@ fn draw_tab_drag(s: Workbench, l: Layout, mut p: Surface) {
         p.box(rect(x + half - 2.0, y, 2.0, h), t.focus)
     }
     let tab = s.tabs[from]
-    let w = tab_width(tab)
+    let w = s.tab_size_for(from)
     let x = std.f32.min(l.w - w, s.mouse_x + 8.0)
     let y = std.f32.min(l.h - TABS, s.mouse_y + 12.0)
     p.box(rect(x, y, w, TABS), t.popup, 5.0, t.key)
     p.file(x + 7.0, y, TABS, tab.name)
-    p.text(rect(x + 28.0, y, w - 33.0, TABS), tab.name, t.active)
+    draw_tab_label(s, tab, rect(x + 28.0, y, w - 33.0, TABS), t.active, t.popup, mut p)
 }
 
 test "pinned and dragged tabs preserve focus, independent split editors and dirty buffers" {
@@ -255,13 +256,12 @@ fn draw_group_tabs(s: Workbench, l: Layout, other: bool, mut p: Surface) {
         else if tab.markdown.is_some() { p.icon(rect(x + 6.0, r.y, 18.0, TABS), "preview", t.text) }
         else if tab.comparison is .Some(d) { p.file(x + 7.0, r.y, TABS, d.lang) }
         else { p.file(x + 7.0, r.y, TABS, tab.name, language_id(tab.language_file())) }
-        let status = s.repo.tab_status(tab)
-        let ink = if tab.external { t.error } else if !status.is_empty() { git_label(t, status) }
+        let state = s.decorate_tab(tab, t, if active { t.editor } else { t.tabstrip })
+        let ink = if tab.external { t.error } else if state.ink != UNSET_RGB { state.ink }
             else if active { if other { t.text } else { t.active } } else { t.secondary }
-        let extra = if status.is_empty() { 0.0f32 } else if status == "!" && (tab.merge.is_some() || tab.issues.is_empty()) { 8.0f32 } else { 18.0f32 }
-        p.text(rect(x + 28.0, r.y, w - 50.0 - extra, TABS), tab.name, ink)
-        if status == "!" { p.text(rect(x + w - 50.0, r.y, 27.0, TABS), s.conflict_label(tab.path), ink, 11.0, ui.FACE_SEMIBOLD, .Right) }
-        else if !status.is_empty() { p.text(rect(x + w - 43.0, r.y, 19.0, TABS), status, source_color(t, status), 11.0, ui.FACE_SEMIBOLD, .Center) }
+        let badge = badge_width(state.badge)
+        draw_tab_label(s, tab, rect(x + 28.0, r.y, w - 50.0 - if badge == 0.0 { 0.0f32 } else { badge + 6.0 }, TABS), ink, if active { t.editor } else { t.tabstrip }, mut p)
+        if !state.badge.is_empty() { p.text(rect(x + w - 27.0 - badge, r.y, badge, TABS), state.badge, state.mark, 11.0, ui.FACE_SEMIBOLD, .Right) }
         let dirty = tab.model.dirty() || (active && !other && tab.comparison.is_some() && s.live_index() is .Some(j) && s.tabs[j].model.dirty())
         let button = rect(x + w - 24.0, r.y + 6.0, 20.0, 21.0)
         if tab.pinned {

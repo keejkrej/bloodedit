@@ -1,0 +1,41 @@
+namespace bloodedit
+
+// The character under the pointer, in either editor group.
+@derive(Copy)
+struct TextHit { tab: u64, other: bool, at: u64 }
+
+fn Workbench.group_tab(s: Workbench, other: bool) -> Option<u64> {
+    let i = if other { s.split ?? return .None } else { s.active }
+    if i < s.tabs.len() && (other || s.has_file()) { .Some(i) } else { .None }
+}
+
+fn Workbench.group_layout(s: Workbench, l: Layout, other: bool) -> Layout { if other { s.inactive_layout(l) } else { l } }
+fn Workbench.group_view(s: Workbench, i: u64, other: bool) -> ViewState { if other { s.other } else { s.tabs[i].view() } }
+
+// The caret position nearest to the pointer.
+fn Workbench.hit_group(s: Workbench, other: bool, x: f32, y: f32) -> u64 {
+    let i = s.group_tab(other) ?? return 0
+    hit_view(s.tabs[i], s.group_view(i, other), s.group_layout(s.dimensions(), other), s.wrapped(s.tabs[i]), x, y)
+}
+
+// Unlike a caret hit this is empty beside, above and below the text.
+fn Workbench.text_under(s: Workbench, a: Action, x: f32, y: f32) -> Option<TextHit> {
+    if (a != .Edit && a != .OtherEdit) || s.welcome { return .None }
+    let other = a == .OtherEdit
+    let i = s.group_tab(other) ?? return .None
+    let tab = s.tabs[i]
+    if tab.picture.is_some() || tab.markdown.is_some() || tab.extension.is_some() || tab.preferences.is_some() { return .None }
+    let l = s.group_layout(s.dimensions(), other)
+    if x < l.content.x || x >= l.content.x + l.content.w { return .None }
+    let rows = viewport(tab, s.group_view(i, other), l, s.wrapped(tab))
+    for slot in 0..rows.len() {
+        let top = l.content.y + slot.to_f32() * l.line_h + rows[slot].extra
+        if y < top { return .None }
+        if y >= top + l.line_h { continue }
+        let row = rows[slot]
+        let col = tab.column_at_x(l, row, x - l.cell * 0.5)
+        if col >= tab.model.visual(tab.model.buffer.end(row.line)) || (!row.band.final_row && col >= row.band.right) { return .None }
+        return .Some(TextHit { tab: i, other, at: tab.model.hit(row.line, col) })
+    }
+    .None
+}

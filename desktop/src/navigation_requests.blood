@@ -4,17 +4,17 @@ namespace bloodedit
 // pointer hover never queues work during startup. The origin is checked
 // again before sending and after receiving a response.
 fn reading_action(a: Action) -> bool {
-    match a {
-        .GoDefinition | .PeekDefinition | .References | .PeekReferences | .GoType | .GoDeclaration | .GoImplementation | .ShowHover | .Symbols => true
+    match base_lookup(a) {
+        .GoDefinition | .References | .GoType | .GoDeclaration | .GoImplementation | .ShowHover | .Symbols => true
         _ => false
     }
 }
 
 fn Workbench.local_read(mut s: Workbench, a: Action) needs { std.sys.Fs } {
-    match a {
+    match base_lookup(a) {
         .Symbols => if s.has_file() { s.pick(.Symbols) }
-        .GoDefinition | .PeekDefinition | .ShowHover => s.local_definition(a == .ShowHover, a == .PeekDefinition)
-        .References | .PeekReferences => s.word_references()
+        .GoDefinition | .ShowHover => s.local_definition(a == .ShowHover, a == .PeekDefinition, a == .RevealAside)
+        .References => s.word_references()
         .GoType | .GoImplementation | .GoDeclaration => s.notice("Start a language server that supports this navigation command.")
         _ => {}
     }

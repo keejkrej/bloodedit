@@ -1,0 +1,39 @@
+namespace bloodedit
+
+// The default error handler of vscode-languageclient: a server that exits is
+// started again, unless it did so five times within three minutes.
+const SERVER_CRASHES: u64 = 5
+const CRASH_WINDOW: u64 = 180000000000
+
+struct ServerCrashes {
+    times: Map<str, Vec<u64>> = Map.new()
+    // Sessions the user started, which no automatic rule would start again.
+    revive: Set<str> = Set.new()
+}
+
+fn ServerCrashes.restarts(mut c: ServerCrashes, key: str, now: u64) -> bool {
+    let times = c.times.lookup(key) ?? []
+    times.push(now)
+    if times.len() >= SERVER_CRASHES {
+        if now - times[0] <= CRASH_WINDOW { let _ = c.times.remove(key); return false }
+        times.drop_front(1)
+    }
+    c.times.insert(key.clone(), move times)
+    true
+}
+
+// Decide before the client is discarded. A server that never became ready
+// would only fail in the same way again.
+fn Workbench.server_failed(mut s: Workbench) {
+    if !s.ls.ready { s.notice("Language server stopped responding."); return }
+    let key = language_key(s.ls.language, s.ls.root)
+    let name = server_name(s.ls.language)
+    if !s.services.crashes.restarts(key, s.now_ns) {
+        let _ = s.services.stopped.insert(key.clone())
+        s.notice("The $name language server crashed $SERVER_CRASHES times in the last 3 minutes. The server will not be restarted.")
+        return
+    }
+    if !s.ls.automatic { let _ = s.services.crashes.revive.insert(key.clone()) }
+    if s.services.previous == key { s.services.previous = "" }
+    s.notice("The connection to the $name language server was closed. The server will restart.")
+}

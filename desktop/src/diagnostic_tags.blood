@@ -1,0 +1,54 @@
+namespace bloodedit
+
+// Hints stay out of Problems, its counts and F8, as in VS Code. They still
+// fade or strike their code, show in the hover and offer quick fixes.
+const MAX_DIAGNOSTICS: u64 = 500
+
+fn Issue.load_tags(mut item: Issue, wire: std.json.Value, severity: u64) {
+    item.hint = severity == 4
+    let tags = field(wire, "tags")
+    if !tags.is_array() { return }
+    for i in 0..std.num.min(8u64, tags.len()) {
+        let tag = (tags.at(i) ?? continue).as_u64() ?? continue
+        if tag == 1 { item.unused = true }
+        if tag == 2 { item.deprecated = true }
+    }
+}
+
+fn Tab.diagnostic_count(tab: Tab) -> u64 { tab.issues.len() + tab.hints.len() }
+
+// Hover and quick fix address problems first and hints after them.
+fn Tab.diagnostic(tab: Tab, i: u64) -> view Issue from { tab } { if i < tab.issues.len() { tab.issues[i] } else { tab.hints[i - tab.issues.len()] } }
+
+// The marked bytes. An empty range covers the word it points into.
+fn Tab.issue_range(tab: Tab, item: Issue) -> editor.Selection {
+    let b = tab.model.buffer
+    let lo = b.offset(item.pos)
+    let hi = if item.pos.before(item.end) { b.offset(item.end) } else { lo }
+    if hi > lo { editor.Selection { anchor: lo, caret: hi } } else { b.identifier_at(lo) }
+}
+
+fn Tab.tag_styles(tab: Tab, o: Options, t: Theme, first: u64, last: u64, mut styles: Vec<TextStyle>) {
+    for i in 0..tab.diagnostic_count() {
+        let item = tab.diagnostic(i)
+        if item.pos.line > last || (item.end.line < first && item.pos.line < first) { continue }
+        let strike = item.deprecated && o.show_deprecated
+        let fade = item.unused && !item.deprecated && o.show_unused
+        if !strike && !fade { continue }
+        let range = tab.issue_range(item)
+        if range.empty() { continue }
+        styles.push(TextStyle { lo: range.lo(), hi: range.hi(), strike, fade: if fade { t.reading.unused } else { 255u32 } })
+    }
+}
+
+// Three dots under the first two characters, only for a hint without a tag.
+fn draw_hint_marks(tab: Tab, row: ViewRow, l: Layout, y: f32, mut p: Surface) {
+    for item in tab.hints {
+        if item.pos.line != row.line || item.unused || item.deprecated { continue }
+        let col = tab.model.visual(tab.model.buffer.offset(item.pos))
+        if !col_in_band(row.band, col, l.columns) { continue }
+        let x = tab.column_x(l, row, col)
+        if x + 10.0 > l.content.x + l.content.w { continue }
+        for i in 0..3u64 { p.box(rect(x + i.to_f32() * 4.0, y + l.line_h - 3.0, 2.0, 2.0), blend(p.t.reading.hint, p.t.editor), 1.0) }
+    }
+}

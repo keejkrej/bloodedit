@@ -7,6 +7,7 @@ extern service Caption {
     @target(os = "windows") fn accept_drop(hwnd: u64) -> i32 = "bloodedit_win_accept_drop"
     @target(os = "windows") fn drop_pending(hwnd: u64) -> u64 = "bloodedit_win_drop_pending"
     @target(os = "windows") fn drop_path(hwnd: u64, mut data: [u8]) -> u64 = "bloodedit_win_drop_path"
+    @target(os = "windows") fn side_button(hwnd: u64) -> u32 = "bloodedit_win_side_button"
     @target(os = "windows") fn recycle(hwnd: u64, path: [u8]) -> i32 = "bloodedit_win_recycle"
     @target(os = "windows") fn hwnd(host: u64) -> u64 = "blood_win_hwnd_for_host"
     @target(os = "windows") fn regions(hwnd: u64, h: f32, flags: u32, @ptr rects: [f32], count: u32) -> u32 = "blood_win_set_titlebar"
@@ -21,7 +22,7 @@ fn caption(s: Workbench) needs { Caption } {
         let end = menu_x(count) + if count < 8 { 38.0f32 } else { 0.0f32 }
         let right = title_right(s.width)
         let (x, w) = title_search(s.width)
-        let active = s.mode != .Normal && !is_find(s.mode) && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .TerminalFind
+        let active = s.mode != .Normal && !is_find(s.mode) && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .TerminalFind && s.mode != .TreeFind
         let areas = [
             31.0f32, 3.0, end - 31.0, TITLE - 3.0,
             x - 60.0, 4.0, w + 62.0, TITLE - 6.0,
@@ -65,11 +66,12 @@ fn menu_count(width: f32) -> u64 {
 // Keep the cursor stable while dragging across another surface.
 fn Workbench.pointer_cursor(s: Workbench) -> ui.PointerCursor {
     let a = if s.drag == .None { s.hover } else { s.drag }
+    if s.reading.link.active && (a == .Edit || a == .OtherEdit) { return .Pointer }
     match a {
-        .DiffText(_) | .Edit | .OtherEdit | .Input(_) | .CommitMessage | .TerminalBody => .Text
+        .DiffText(_) | .Edit | .OtherEdit | .Input(_) | .FindField(_) | .CommitMessage | .TerminalBody => .Text
         .PeekDivider | .Resize | .ResizeGroup | .ResizeAuxiliary => .ResizeEW
         .ResizeSection(_) | .GraphResize | .PeekHeight | .MergeResize | .ResizePanel => .ResizeNS
-        .InlineAccept | .InlineWord | .MergeChoose(_, _) | .MergeJump(_) | .MergePending | .MergeAll(_) | .OpenCodeLens(_, _) | .ConflictLens(_, _, _) | .InlinePrev | .InlineNext | .ColorControl(_) | .Swatch(_) | .SymbolTrail(_, _) | .ImageBody(_) | .ImagePan(_) | .MdLink(_, _) | .OpenDocs | .Recent(_) | .New | .Open | .Folder | .Sticky(_) | .OtherSticky(_) | .Fold(_) | .RunFile => .Pointer
+        .InlineAccept | .InlineWord | .MergeChoose(_, _) | .MergeJump(_) | .MergePending | .MergeAll(_) | .OpenCodeLens(_, _) | .ConflictLens(_, _, _) | .InlinePrev | .InlineNext | .ColorControl(_) | .Swatch(_) | .SymbolTrail(_, _) | .ImageBody(_) | .ImagePan(_) | .MdLink(_, _) | .DocumentationLink(_) | .OpenDocs | .Recent(_) | .New | .Open | .Folder | .Sticky(_) | .OtherSticky(_) | .Fold(_) | .RunFile => .Pointer
         _ => .Default
     }
 }

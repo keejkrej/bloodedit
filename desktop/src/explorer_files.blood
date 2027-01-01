@@ -177,14 +177,15 @@ test "inline nested file creation, Unicode clipboard, duplicate names and dirty 
         s.on_key(.Char { ch: 118 }, ui.Mods { cmd: true })
         let duplicate = join(lib, "日本 copy.ts")
         assert std.sys.Fs.read(duplicate)? == std.bytes.of_str("abc")
-        s.tree.selected = src.clone()
+        // Both folders share a row, and commands follow the selected one.
+        s.tree.select_one(src)
         s.command(.Copy)
         s.command(.Paste)
         assert !std.sys.Fs.exists(join(src, "src"))?
         s.command(.FocusRoot)
         s.command(.Paste)
         assert std.sys.Fs.read(join(join(join(root, "src copy"), "lib"), "日本.ts"))? == std.bytes.of_str("abc")
-        s.tree.selected = lib.clone()
+        s.tree.select_one(lib)
         s.command(.Cut)
         s.command(.FocusRoot)
         s.command(.Paste)

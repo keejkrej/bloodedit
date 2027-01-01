@@ -139,7 +139,8 @@ fn Workbench.click_code_lens(mut s: Workbench, index: u64, other: bool) needs { 
     for k in 0..list.len() {
         let .Some(item) = list.at_view(k) else { continue }
         let .Some(choice) = location_choice(item) else { continue }
-        if in_folder(absolute(choice.path), s.ls.root) || s.peek_tab(choice.path).is_some() { entries.push(move choice) }
+        s.adopt_library(choice.path)
+        entries.push(move choice)
     }
     if entries.is_empty() { s.notice("No local locations to show."); return }
     s.tabs[i].model.select(editor.Selection.at(location))

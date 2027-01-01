@@ -41,6 +41,7 @@ fn Workbench.begin_rename(mut s: Workbench) {
     let i = s.active
     let at = s.tabs[i].model.caret()
     let name = s.tabs[i].word(at)
+    if !s.tabs[i].library.is_empty() { s.notice("You cannot rename elements that are defined outside the workspace."); return }
     if s.can_request(.RenameSymbol) && !name.is_empty() {
         s.reveal()
         s.pick(.RenameSymbol, name)
@@ -125,7 +126,7 @@ fn Workbench.references_in_file(mut s: Workbench) needs { std.sys.Fs } {
     s.begin_peek(move entries, "References")
 }
 
-fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false) needs { std.sys.Fs } {
+fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false, aside: bool = false) needs { std.sys.Fs } {
     if !s.has_file() { return }
     let i = s.active
     let at = s.tabs[i].model.caret()
@@ -143,8 +144,9 @@ fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false) n
         if tip {
             let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
             s.assist = Assist { anchor, tip: member.title.clone() }
-        } else if peek { s.begin_peek([member.clone()], "Definitions") }
-        else { let entry = member.clone(); entry.length = 0; s.jump(entry) }
+        } else if s.at_declaration(member) { s.local_read(.References) }
+        else if peek { s.begin_peek([member.clone()], "Definitions") }
+        else { let entry = member.clone(); entry.length = 0; if aside { s.show_beside(entry) } else { s.jump(entry) } }
         return
     }
     s.sync_symbols()
@@ -156,7 +158,8 @@ fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false) n
                 s.assist = Assist { anchor, tip: signature.trim().clone() }
             } else {
                 let pick = entry.clone()
-                if peek { s.begin_peek([move pick], "Definitions") } else { s.jump(pick) }
+                if s.at_declaration(pick) { s.local_read(.References); return }
+                if peek { s.begin_peek([move pick], "Definitions") } else if aside { s.show_beside(pick) } else { s.jump(pick) }
             }
             return
         }
@@ -166,7 +169,7 @@ fn Workbench.local_definition(mut s: Workbench, tip: bool, peek: bool = false) n
             let anchor = s.tabs[i].model.buffer.identifier_at(at).lo()
             s.assist = Assist { anchor, tip: found.title.clone() }
         } else if peek { s.begin_peek([found.clone()], "Definitions") }
-        else { let entry = found.clone(); entry.length = 0; s.jump(entry) }
+        else { let entry = found.clone(); entry.length = 0; if aside { s.show_beside(entry) } else { s.jump(entry) } }
         return
     }
     s.notice("No definition found in this file or its relative imports.")

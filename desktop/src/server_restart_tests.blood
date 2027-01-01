@@ -1,0 +1,52 @@
+namespace bloodedit
+
+test "a server is restarted until it crashes five times in three minutes" {
+    let minute = 60000000000u64
+    let c = ServerCrashes {}
+    for i in 1..5u64 { assert c.restarts("a", i * minute / 2) }
+    assert c.restarts("b", 3 * minute)
+    // The fifth crash comes after the window of the first one.
+    assert c.restarts("a", minute / 2 + 3 * minute + 1)
+    assert !c.restarts("a", 4 * minute - 1)
+    assert c.restarts("a", 4 * minute)
+}
+
+@timeout(ms: 90000)
+test "a server process that exits comes back with the open files until the limit" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-restart")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "example.blood")
+        std.sys.Fs.write(file, b"namespace example\n\npub fn answer() -> u64 { 42 }\n")?
+        std.sys.Fs.write(join(root, "package.blood"), b"Package { name: \"example\", src: \".\" }\n")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        let active: Option<std.sys.IoChild> = .None
+        defer end_child(move active)
+        let parked: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
+        defer close_language_pipes(move parked)
+        s.command(.LanguageStart)
+        for crash in 1..=5u64 {
+            s.ls.tick = true
+            assert s.language_frame(mut active, mut parked)
+            drive_client(mut s, mut active)
+            assert s.ls.ready && !s.ls.automatic
+            let _ = s.pump_language(mut active, 10000000)
+            assert s.ls.documents.len() == 1
+            s.now_ns += 1000000000
+            s.ls.notify("exit", "null")
+            for _ in 0..200u64 {
+                let _ = s.pump_language(mut active, 50000000)
+                if !s.ls.running { break }
+            }
+            assert !s.ls.running
+            assert s.output[s.output.len() - 1].contains(if crash < 5 { "will restart" } else { "crashed 5 times" })
+        }
+        let _ = s.language_frame(mut active, mut parked)
+        assert !s.ls.running
+        // Starting it by hand gives it another chance.
+        s.command(.LanguageStart)
+        assert s.language_frame(mut active, mut parked) && s.ls.running
+    }
+}

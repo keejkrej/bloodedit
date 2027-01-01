@@ -9,12 +9,14 @@ struct DiffSelection {
 // A working-tree diff is a second view of a regular document. The patch and
 // aligned rows are snapshots for painting. All edits, undo and saves belong
 // to the document, which is also the only copy written to crash recovery.
-fn Workbench.live_index(s: Workbench) -> Option<u64> {
-    if !s.has_file() { return .None }
-    let .Some(d) = s.tabs[s.active].comparison else { return .None }
+fn Workbench.live_index(s: Workbench) -> Option<u64> { s.live_source(s.active) }
+
+fn Workbench.live_source(s: Workbench, i: u64) -> Option<u64> {
+    if i >= s.tabs.len() { return .None }
+    let .Some(d) = s.tabs[i].comparison else { return .None }
     if !d.live || d.path.is_empty() { return .None }
     let j = s.doc_index(d.target, d.path) ?? return .None
-    if j == s.active || s.tabs[j].readonly || !same_path(s.tabs[j].path, d.path) { return .None }
+    if j == i || s.tabs[j].readonly || !same_path(s.tabs[j].path, d.path) { return .None }
     .Some(j)
 }
 
@@ -87,8 +89,7 @@ fn Workbench.diff_focus(mut s: Workbench, j: u64) {
     s.tabs[i].comparison = .Some(move d)
 }
 
-fn Workbench.rebuild_comparison(mut s: Workbench, j: u64, base: Option<str> = .None) -> bool {
-    let i = s.active
+fn Workbench.rebuild_comparison(mut s: Workbench, i: u64, j: u64, base: Option<str> = .None) -> bool {
     let .Some(previous) = s.tabs[i].comparison else { return false }
     if !previous.live || i == j || j >= s.tabs.len() { return false }
     let before = base ?? previous.old.text()
@@ -122,9 +123,17 @@ fn Workbench.rebuild_comparison(mut s: Workbench, j: u64, base: Option<str> = .N
     true
 }
 
+// Both visible groups follow the edited file.
 fn Workbench.refresh_comparison(mut s: Workbench) -> bool needs { std.sys.Fs } {
-    let j = s.live_index() ?? return false
-    let .Some(d) = s.tabs[s.active].comparison else { return false }
+    let i = s.active
+    let changed = s.refresh_diff(i)
+    if s.split is .Some(other) && other != i && s.refresh_diff(other) { changed = true }
+    changed
+}
+
+fn Workbench.refresh_diff(mut s: Workbench, i: u64) -> bool needs { std.sys.Fs } {
+    let j = s.live_source(i) ?? return false
+    let .Some(d) = s.tabs[i].comparison else { return false }
     let current = d.target == s.tabs[j].document_id && d.version == s.tabs[j].model.version && d.disk == s.tabs[j].stamp
     let stale = !d.fixed_base && s.repo.index_stamp != d.index
     let base: Option<str> = .None
@@ -133,7 +142,14 @@ fn Workbench.refresh_comparison(mut s: Workbench) -> bool needs { std.sys.Fs } {
         base = s.tabs[j].lines.baseline.clone()
     }
     if base.is_none() && current { return false }
-    if !s.rebuild_comparison(j, base) {
+    if !s.rebuild_comparison(i, j, base) {
+        if i != s.active {
+            let .Some(old) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return false }
+            old.live = false
+            s.tabs[i].comparison = .Some(move old)
+            s.notice("The edited file no longer fits in a comparison.")
+            return true
+        }
         s.activate(j)
         s.notice("The edited file no longer fits in a comparison. Opened its text editor.")
     }
@@ -154,7 +170,7 @@ fn Workbench.ensure_live(mut s: Workbench) -> Option<u64> needs { std.sys.Fs } {
     let .Some(current) = s.tabs[i].comparison else { return .None }
     if current.target != s.tabs[j].document_id || current.target == 0 || current.version != s.tabs[j].model.version || current.disk != s.tabs[j].stamp {
         let changed = current.new.text() != s.tabs[j].model.buffer.text()
-        if !s.rebuild_comparison(j) { s.activate(j); return .None }
+        if !s.rebuild_comparison(i, j) { s.activate(j); return .None }
         if changed { s.notice("The file changed. Review the refreshed comparison."); return .None }
     }
     // The aligned view owns its selection until the first edit. Switching
@@ -173,10 +189,12 @@ fn Workbench.live_changed(mut s: Workbench, j: u64, version: u64) {
         s.edit_search(j)
         s.tabs[j].preview = false
         s.tabs[j].diagnose()
+        if s.tabs[j].pair_scan.is_some() { s.lines_due = s.now_ns + 300000000 }
         s.tabs[j].refresh_changes()
         s.problem_top = 0
         s.mark = ""
-        if !s.rebuild_comparison(j) {
+        let i = s.active
+        if !s.rebuild_comparison(i, j) {
             s.notice("Large edit preserved in the source file. Open the source tab to continue.")
             return
         }
@@ -230,7 +248,7 @@ fn Workbench.diff_command(mut s: Workbench, a: Action) -> bool needs { std.sys.F
         }
         .Undo | .Redo | .ChooseUndo | .Cut | .Copy | .Paste | .SelectAll | .SelectLine | .Comment | .BlockComment | .AddComment | .RemoveComment |
         .AddNext | .AddPrevious | .SkipNext | .SkipPrevious | .CursorsTop | .CursorsBottom | .CursorsAtEnds |
-        .ExpandSelection | .ShrinkSelection | .SelectMatches | .CursorUp | .CursorDown | .LineUp | .LineDown |
+        .ExpandSelection | .ShrinkSelection | .SelectMatches | .ChangeAll | .CursorUp | .CursorDown | .LineUp | .LineDown |
         .CopyUp | .CopyDown | .AddLineAfter | .AddLineBefore | .Duplicate | .DeleteLine | .Trim | .SortLines => {
             let j = s.ensure_live() ?? return true
             s.edit_action(a, .Some(j))

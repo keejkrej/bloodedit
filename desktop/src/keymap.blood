@@ -141,7 +141,7 @@ fn Keymap.register(mut km: Keymap, commands: [Choice], command: str, key: str, c
 }
 
 fn Workbench.load_keys(mut s: Workbench) needs { std.sys.Fs } {
-    let known = commands(false)
+    let known = known_commands()
     let km = Keymap {}
     if !s.home.is_empty() && read_config(join(s.home, "keybindings.json")) is .Some(entries) && entries.is_array() {
         for i in 0..std.num.min(entries.len(), 1000u64) {
@@ -192,19 +192,42 @@ fn Workbench.binding(s: Workbench, sequence: str, fallback: Action) -> Option<Ac
 }
 
 fn Workbench.first_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
-    if s.keymap.rules.is_empty() || s.mode != .Normal { return false }
+    if s.keymap.rules.is_empty() || s.mode != .Normal && !text_field(s.mode) { return false }
     let pressed = pressed_key(key, mods)
     if pressed.is_empty() { return false }
-    match s.resolve_binding(pressed, shortcut(key, mods), true) {
+    match s.resolve_binding(pressed, s.shortcut_for(key, mods), true) {
         .Prefix => {
             s.chord = true
             s.keymap.prefix = pressed.clone()
             s.status = "(${display_keys(pressed)}) was pressed. Waiting for second key of chord..."
         }
-        .Run(action) => s.command(action)
+        .Run(action) => if s.mode == .Normal { s.command(action) } else { return s.leave_field(action) }
         .Pass => return false
     }
     true
+}
+
+// A user rule also decides what a key does in a field or picker, where
+// first_key leaves it alone. A removed default must not come back there.
+fn Workbench.user_action(s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> Option<Action> {
+    let pressed = pressed_key(key, mods)
+    if s.keymap.rules.is_empty() || pressed.is_empty() { return .None }
+    s.binding(pressed, s.shortcut_for(key, mods))
+}
+
+// Default shortcuts that VS Code only runs while an editor has the focus.
+fn needs_editor(action: Action) -> bool {
+    match action {
+        .Copy | .Cut | .Paste | .SelectAll | .Replace | .ToggleWrap | .ShowContextMenu => false
+        _ => {
+            let clause = default_when(action, command_id(action))
+            clause.contains("editorTextFocus") || clause.contains("editorFocus") || clause.contains("textInputFocus")
+        }
+    }
+}
+
+fn Workbench.editor_focus(s: Workbench) -> bool {
+    !s.focus_tree && !s.in_terminal() && (s.mode == .Normal || s.mode == .Marker || s.mode == .Change)
 }
 
 fn Workbench.second_key(mut s: Workbench, pressed: str) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
@@ -213,7 +236,10 @@ fn Workbench.second_key(mut s: Workbench, pressed: str) needs { std.sys.Fs, ui.W
     s.status = ""
     let fallback: Action = if first == "ctrl+k" && pressed == "ctrl+shift+s" { .SaveWithoutFormatting }
         else if first == "ctrl+k" || first.is_empty() { chord_action(pressed.replace("ctrl+", ""), pressed.starts_with("ctrl+")) } else { .None }
-    let action = s.binding("$first $pressed", fallback) ?? fallback
+    let custom = s.binding("$first $pressed", fallback)
+    let action = custom ?? fallback
+    if custom.is_none() && !s.editor_focus() && needs_editor(action) { return }
+    if s.in_terminal() && command_id(action).starts_with("editor.") { return }
     s.command(action)
 }
 
@@ -234,9 +260,13 @@ fn default_when(action: Action, id: str) -> str {
         .InlineAccept | .InlineHide | .InlineNext | .InlinePrev => "inlineSuggestionVisible && editorTextFocus"
         .InlineWord => "cursorBeforeGhostText && inlineSuggestionVisible"
         .StepIn | .StepOut | .StepOver | .DebugStop => "inDebugMode"
+        .FindInFolder => "filesExplorerFocus && explorerResourceIsFolder"
+        .FindInTree | .CloseTreeFind => "explorerViewletFocus"
         .NextHighlight | .PreviousHighlight => "editorTextFocus && hasWordHighlights"
         .NextChange | .PreviousChange => "isInDiffEditor"
+        .NextReference | .PreviousReference => "reference-list.hasResult"
         .AddNext | .AddPrevious | .SkipNext | .SkipPrevious => "editorFocus"
+        .SelectLine | .CursorUndo | .CursorRedo => "textInputFocus"
         .Comment | .AddComment | .RemoveComment | .BlockComment | .LineUp | .LineDown | .CopyUp | .CopyDown |
             .DeleteLine | .Duplicate | .AddLineAfter | .AddLineBefore | .Paste | .Cut =>
             "editorTextFocus && !editorReadonly"
@@ -245,7 +275,7 @@ fn default_when(action: Action, id: str) -> str {
 }
 
 fn Workbench.command_list(s: Workbench, editing: bool) -> Vec<Choice> {
-    let choices = commands(false)
+    let choices = if editing { known_commands() } else { commands(false) }
     if !editing { s.customize(mut choices); return move choices }
     let list: Vec<Choice> = []
     let seen = Set.new<str>()

@@ -1,0 +1,133 @@
+namespace bloodedit
+
+// The vertical reveal types that the navigation commands of Code OSS use, from
+// _computeScrollTopToRevealRange in viewLines.ts. Moving the caret keeps the
+// minimal scroll in Workbench.reveal.
+@derive(Copy, Eq, Show)
+enum Reveal {
+    NearTop // ScrollType NearTopIfOutsideViewport
+    Outside // ScrollType CenterIfOutsideViewport
+    Center
+}
+
+@derive(Copy)
+struct RevealBox { span: f32, above: f32, below: f32, page: f32 }
+
+fn RevealBox.rows_above(b: RevealBox, policy: Reveal) -> u64 {
+    if b.above + b.span + b.below > b.page { return b.above.to_u64() }
+    let rows = if policy == .NearTop {
+        let gap = std.f32.max(5.0, b.page * 0.2)
+        std.f32.min(b.above + gap, b.page - b.span - b.below)
+    } else { (b.page + b.above - b.below - b.span) * 0.5 }
+    std.f32.max(0.0, rows).to_u64()
+}
+
+fn view_before(a: ViewState, b: ViewState) -> bool { a.top < b.top || (a.top == b.top && a.sub < b.sub) }
+
+fn Workbench.reveal_with(mut s: Workbench, policy: Reveal) {
+    if !s.has_file() { return }
+    let range = s.tabs[s.active].model.primary()
+    s.reveal_range(range, policy)
+}
+
+fn Workbench.reveal_range(mut s: Workbench, range: editor.Selection, policy: Reveal) {
+    if !s.has_file() { return }
+    let i = s.active
+    let before = s.tabs[i].view()
+    // Unfold the target and bring its columns into view first.
+    s.reveal_at(range.caret)
+    let l = s.dimensions()
+    let tab = s.tabs[i]
+    let wrap = s.wrapped(tab)
+    let b = tab.model.buffer
+    let line = b.line_at(range.lo())
+    let sub = if wrap { row_for(tab.lines_at(line, l, true, 0), tab.model.visual(range.lo())) } else { 0u64 }
+    let opts = s.document_options(tab).editor
+    let page = l.content.h / l.line_h
+    let above = if opts.sticky { std.f32.min(page * 0.5, opts.sticky_count.to_f32()) } else { 0.0f32 }
+    let span = (std.num.min(b.line_at(range.hi()) - line, 100000u64) + 1).to_f32()
+    let box = RevealBox { span, above, below: std.f32.max(0.0, above - 1.0), page }
+    let target = ViewState { top: line, sub, left: tab.left, sel: before.sel }
+    let last = std.f32.max(0.0, page - box.span - box.below).to_u64()
+    let first = scroll_view(tab, before, l, wrap, std.f32.ceil(above).to_u64(), true)
+    let end = scroll_view(tab, before, l, wrap, last, true)
+    if policy != .Center && above + span + box.below <= page && !view_before(target, first) && !view_before(end, target) {
+        let same = before
+        same.left = tab.left
+        s.tabs[i].set_view(same)
+    } else {
+        let view = scroll_view(tab, target, l, wrap, box.rows_above(policy), false)
+        s.tabs[i].set_view(view)
+    }
+    // Code lenses and sticky lines can still cover the target.
+    if span <= page { s.reveal_at(range.caret) }
+}
+
+test "definitions open near the top, matches in the centre and visible targets do not scroll" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 700.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(400))
+        s.tabs[0].top = 1
+        let rows = s.dimensions().rows
+        assert rows > 20
+        s.tabs[0].model.goto(editor.Position { line: 200 })
+        s.reveal_with(.NearTop)
+        let near = 200 - s.tabs[0].top
+        assert near >= 9 && near < rows / 2
+        let top = s.tabs[0].top
+        s.tabs[0].model.goto(editor.Position { line: 202 })
+        s.reveal_with(.NearTop)
+        assert s.tabs[0].top == top
+        s.reveal_with(.Center)
+        let middle = 202 - s.tabs[0].top
+        assert middle + 1 >= rows / 2 && middle <= rows / 2 + 1
+        // Five rows below the top are reserved for sticky scroll.
+        let view = s.tabs[0].top
+        s.tabs[0].model.goto(editor.Position { line: view + 5 })
+        s.reveal_with(.Outside)
+        assert s.tabs[0].top == view
+        s.tabs[0].model.goto(editor.Position { line: view + 4 })
+        s.reveal_with(.Outside)
+        assert s.tabs[0].top < view - 5
+        s.tabs[0].model.goto(editor.Position { line: 2 })
+        s.reveal_with(.Outside)
+        assert s.tabs[0].top == 1
+    }
+}
+
+test "a reveal opens folds and keeps the start of a range taller than the page" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(200))
+        s.tabs[0].top = 1
+        s.tabs[0].model.folds.push(editor.Fold { first: 90, last: 120 })
+        s.tabs[0].model.goto(editor.Position { line: 100 })
+        s.reveal_with(.Outside)
+        assert s.tabs[0].model.folds.is_empty()
+        assert s.tabs[0].top < 97 && s.tabs[0].top > 88
+        let b = s.tabs[0].model.buffer
+        let tall = editor.Selection { anchor: b.start(150), caret: b.start(190) }
+        s.tabs[0].model.select(tall)
+        s.reveal_with(.Center)
+        assert s.tabs[0].top <= 150 && s.tabs[0].top >= 145
+    }
+}
+
+test "symbols open near the top and search results in the centre" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 700.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(400))
+        s.tabs[0].top = 1
+        let rows = s.dimensions().rows
+        s.symbols = [Choice { title: "row", pos: editor.Position { line: 200 } }]
+        s.command(.Section(0))
+        assert 200 - s.tabs[0].top < rows / 2 - 1
+        s.work.results = [Choice { title: "row", pos: editor.Position { line: 300 }, length: 3 }]
+        s.command(.Result(0))
+        let middle = 300 - s.tabs[0].top
+        assert middle + 1 >= rows / 2 && middle <= rows / 2 + 1
+    }
+}

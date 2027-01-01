@@ -1,0 +1,138 @@
+namespace bloodedit
+
+// explorer.compactFolders: an open folder that holds nothing but one folder
+// shares its row with it. Exactly one folder of such a row is the current
+// one. It is the row's path, so commands need not know about shared rows.
+const MAX_JOINED: u64 = 32
+const PART_GAP: f32 = 2.0
+
+struct RowPart {
+    path: str
+    name: str
+    x: f32 = 0.0
+    width: f32 = 0.0
+}
+
+// A nested repository has its own ignore rules. The first scope it replaces
+// goes to `outer`, for the entries that follow the row.
+priv fn Explorer.enter(mut tree: Explorer, row: Entry, depth: u64, mut filter: TreeFilter, mut outer: Option<IgnoreScope>) -> Vec<Entry> needs { std.sys.Fs } {
+    if !row.open { return [] }
+    let nested = IgnoreScope.open(row.path)
+    if !nested.active() { return tree.read(row.path, depth, mut filter, row.matched) }
+    let old = std.mem.replace(mut filter.scope, move nested)
+    if outer.is_none() { outer = .Some(move old) }
+    tree.read(row.path, depth, mut filter)
+}
+
+fn Explorer.place(mut tree: Explorer, entries: Vec<Entry>, depth: u64, mut filter: TreeFilter) needs { std.sys.Fs } {
+    let compact = filter.rules.compact && !tree.find.active()
+    for entry in entries {
+        let row = entry.clone()
+        let opening = entry.open && same_path(entry.path, tree.opening)
+        let outer: Option<IgnoreScope> = .None
+        let inner = tree.enter(row, depth + 1, mut filter, mut outer)
+        while compact && row.parts.len() < MAX_JOINED && inner.len() == 1 && inner[0].dir {
+            let next = inner[0].clone()
+            // Opening the outer folder opens the whole row.
+            if opening && tree.expanded.insert(next.path.clone()) { next.open = true }
+            if row.parts.is_empty() { row.parts.push(RowPart { path: row.path.clone(), name: row.name.clone() }) }
+            row.parts.push(RowPart { path: next.path.clone(), name: next.name.clone() })
+            row.name.push("${path_mark()}${next.name}")
+            row.path = next.path.clone()
+            row.open = next.open
+            opening = opening || same_path(row.path, tree.opening)
+            row.matched = next.matched
+            row.ignored = next.ignored
+            inner = tree.enter(row, depth + 1, mut filter, mut outer)
+        }
+        for part in row.parts { if tree.is_chosen(part.path) { row.path = part.path.clone(); break } }
+        tree.rows.push(move row)
+        tree.place(inner, depth + 1, mut filter)
+        if move outer is .Some(scope) { filter.scope = move scope }
+    }
+}
+
+fn path_mark() -> str { if std.os.target() is .Windows { "\\" } else { "/" } }
+
+fn Entry.part(row: Entry, path: str) -> Option<u64> {
+    for i in 0..row.parts.len() { if same_path(row.parts[i].path, path) { break .Some(i) } } else { .None }
+}
+
+fn Entry.covers(row: Entry, path: str) -> bool { same_path(row.path, path) || row.part(path).is_some() }
+
+// Opening and closing always concern the innermost folder of a row.
+fn Explorer.innermost(tree: Explorer, path: str) -> str {
+    for row in tree.rows { if row.part(path).is_some() { break row.parts[row.parts.len() - 1].path.clone() } } else { path.clone() }
+}
+
+fn Explorer.focus_part(mut tree: Explorer, path: str) {
+    for i in 0..tree.rows.len() {
+        if tree.rows[i].part(path) is .Some(n) { tree.rows[i].path = tree.rows[i].parts[n].path.clone(); return }
+    }
+}
+
+// Arrow and end keys walk the folders of a row before they leave it.
+fn Explorer.part_key(mut tree: Explorer, index: u64, key: ui.KeyIn) -> bool {
+    let row = tree.rows[index]
+    let at = row.part(row.path) ?? return false
+    let last = row.parts.len() - 1
+    let next = match key {
+        .Left => at.saturating_sub(1), .Right => std.num.min(at + 1, last)
+        .Home => 0u64, .End => last
+        _ => return false
+    }
+    if next == at { return false }
+    let path = row.parts[next].path.clone()
+    tree.select_one(path)
+    true
+}
+
+fn row_label_x(l: Layout, row: Entry) -> f32 { l.sidebar.x + ACTIVITY + 35.0 + row.depth.to_f32() * 8.0 }
+
+// The folder of a shared row under the pointer becomes its current one.
+fn Workbench.point_part(mut s: Workbench, index: u64, x: f32) {
+    let row = s.tree.rows[index]
+    let left = row_label_x(s.dimensions(), row)
+    for part in row.parts {
+        if x < left + part.x || x > left + part.x + part.width { continue }
+        s.tree.rows[index].path = part.path.clone()
+        return
+    }
+}
+
+fn Explorer.measure_parts(mut tree: Explorer, mut meter: TextMeter) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for i in tree.top..std.num.min(tree.rows.len(), tree.top + tree.page + 1) {
+        if tree.rows[i].parts.is_empty() || tree.rows[i].parts[0].width > 0.0 { continue }
+        let gap = meter.measure(path_mark(), 13.0, ui.FACE_REGULAR) + 2.0 * PART_GAP
+        let x: f32 = 0.0
+        for n in 0..tree.rows[i].parts.len() {
+            let name = tree.rows[i].parts[n].name.clone()
+            let width = std.f32.max(1.0, meter.measure(name, 13.0, ui.FACE_REGULAR))
+            tree.rows[i].parts[n].x = x
+            tree.rows[i].parts[n].width = width
+            x += width + gap
+        }
+        changed = true
+    }
+    changed
+}
+
+fn draw_parts(s: Workbench, index: u64, at: ui.Rect, ink: u32, mut p: Surface) -> bool {
+    let row = s.tree.rows[index]
+    if row.parts.is_empty() || row.parts[0].width <= 0.0 { return false }
+
+    for n in 0..row.parts.len() {
+        let part = row.parts[n]
+        if part.x >= at.w { break }
+        let room = at.w - part.x
+        p.text(rect(at.x + part.x, at.y, room, at.h), part.name, ink)
+        if s.focus_tree && s.tree.selected == part.path {
+            p.box(rect(at.x + part.x, at.y + at.h - 4.0, std.f32.min(room, part.width), 1.0), ink)
+        }
+        if n + 1 < row.parts.len() && room > part.width {
+            p.text(rect(at.x + part.x + part.width + PART_GAP, at.y, room - part.width, at.h), path_mark(), mix_rgb(ink, p.t.chrome, 128))
+        }
+    }
+    true
+}

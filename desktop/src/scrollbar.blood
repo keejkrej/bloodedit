@@ -50,7 +50,11 @@ fn horizontal_bar(tab: Tab, view: ViewState, l: Layout, rows: [ViewRow]) -> Scro
 fn vertical_bar(tab: Tab, view: ViewState, l: Layout, map: RowProjection) -> Scrollbar {
     let track = rect(l.area.x + l.area.w - 15.0, l.content.y, 14.0, l.content.h)
     // With scrollBeyondLastLine the last line can be at the top.
-    let limit = map.total(tab.model.buffer.lines()) - 1
+    let limit = map.total(tab.model.buffer.lines()).saturating_sub(if l.beyond { 1u64 } else { l.rows })
+    if !l.beyond && tab.has_lenses(l) {
+        let last = page_limit(tab, view, l, map.columns > 0)
+        limit = map.row(last.top, last.sub) - 1
+    }
     let row = std.num.min(limit, map.row(view.top, view.sub) - 1)
     let page = std.f32.max(1.0, track.h / l.line_h)
     let size = std.f32.min(track.h, std.f32.max(22.0, track.h * page / (page + limit.to_f32())))
@@ -82,14 +86,10 @@ fn draw_scrollbars(s: Workbench, tab: Tab, view: ViewState, l: Layout, rows: [Vi
     let map = s.projections[if focused { 0u64 } else { 1u64 }]
     let vertical = vertical_bar(tab, view, l, map)
     let target: Action = if focused { .Scroll } else { .OtherScroll }
-    let count = vertical.limit + 1
-    let current = map.row(tab.model.buffer.line_at(view.sel.caret))
+    let count = map.total(tab.model.buffer.lines())
     let t = p.t
     let track = vertical.track
-    p.box(rect(track.x, track.y, 1.0, track.h), t.edge)
     p.target(track, target)
-    let y = track.y + (current - 1).to_f32() * track.h / (count + l.rows - 1).to_f32()
-    p.box(rect(track.x + 2.0, y, 12.0, 1.5), t.line_number)
     let active = s.hover == target || s.drag == target
     if vertical.limit > 0 && (active || tab.merge.is_none() && (count > l.rows || l.other.w > 0.0 || s.mode == .WorkspaceSearch || s.mode == .References)) {
         p.box(vertical.thumb, t.secondary, 1.0, 0, if active { 0.66 } else { 0.45 })

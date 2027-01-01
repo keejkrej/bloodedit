@@ -57,6 +57,8 @@ test "Find and Replace reserve space without covering the first line or displaci
         assert next.content.y == start.content.y + 66.0
         s.pointer(.Edit, next.content.x + 3.0 * next.cell, next.content.y + next.line_h + 5.0, 1, ui.Mods {}, .Left)
         assert s.mode == .Normal && s.tabs[0].model.position() == editor.Position { line: 2, column: 4 }
+        assert s.dimensions().content.y == next.content.y && s.find_marks.len() == 2
+        s.close_find()
         assert s.dimensions().content.y == start.content.y && s.find_marks.is_empty()
         s.command(.Split)
         s.pick(.Find, "needle")

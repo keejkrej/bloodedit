@@ -36,10 +36,11 @@ fn Workbench.diagnostics(mut s: Workbench, params: std.json.Value) -> bool {
         for i in 0..s.tabs.len() {
             if s.tabs[i].path != doc.path || doc.version != s.tabs[i].model.version { continue }
             let items: Vec<Issue> = []
-            for j in 0..std.num.min(500u64, list.len()) {
+            let hints: Vec<Issue> = []
+            for j in 0..std.num.min(MAX_DIAGNOSTICS * 4, list.len()) {
                 let .Some(item) = list.at_view(j) else { continue }
                 let severity = number_field(item, "severity") ?? 1
-                if severity > 3 { continue }
+                if severity > 4 || (if severity == 4 { hints.len() } else { items.len() }) >= MAX_DIAGNOSTICS { continue }
                 let range = field(item, "range")
                 let pos = parse_wire_position(field(range, "start")) ?? continue
                 let end = parse_wire_position(field(range, "end")) ?? pos
@@ -48,19 +49,22 @@ fn Workbench.diagnostics(mut s: Workbench, params: std.json.Value) -> bool {
                 if end.before(pos) || b.position(b.offset(pos)) != pos || b.position(b.offset(end)) != end { continue }
                 let issue = Issue { text: move message, pos, end, warning: severity == 2, info: severity == 3, diagnostic: limited_diagnostic(item) }
                 issue.load_details(item)
-                items.push(move issue)
+                issue.load_tags(item, severity)
+                if severity == 4 { hints.push(move issue) } else { items.push(move issue) }
             }
             s.tabs[i].issues = move items
+            s.tabs[i].hints = move hints
             s.tabs[i].server_version = doc.version
             if s.active == i {
                 s.issue_hover = IssueHover {}
                 if s.mode == .Marker { s.update_marker() }
             }
             s.problem_top = 0
+            let _ = s.store_problems(path, list)
             return true
         }
     }
-    false
+    s.store_unopened(path, list)
 }
 
 fn location_choice(item: std.json.Value) -> Option<Choice> {
@@ -74,13 +78,14 @@ fn location_choice(item: std.json.Value) -> Option<Choice> {
 }
 
 fn Workbench.locations(mut s: Workbench, value: std.json.Value, action: Action) needs { std.sys.Fs } {
-    let definition = action != .References && action != .PeekReferences
     let entries: Vec<Choice> = []
     if value.is_array() {
         for i in 0..std.num.min(5000u64, value.len()) {
             if value.at_view(i) is .Some(item) && location_choice(item) is .Some(choice) { entries.push(move choice) }
         }
     } else if location_choice(value) is .Some(choice) { entries.push(move choice) }
+    for entry in entries { s.adopt_library(entry.path) }
+    if entries.len() == 1 && s.alternative_navigation(action, value) { return }
     if action == .References {
         if !s.ls.original_references.is_empty() {
             let original = std.mem.replace(mut s.ls.original_references, [])
@@ -98,10 +103,19 @@ fn Workbench.locations(mut s: Workbench, value: std.json.Value, action: Action) 
             return
         }
     }
-    if entries.is_empty() { s.notice(if definition { "No definition found." } else { "No references found." }); return }
-    if action != .PeekDefinition && action != .PeekReferences && entries.len() == 1 { s.jump(entries[0]); return }
-    let heading = match action {
-        .References | .PeekReferences => "References", .GoImplementation => "Implementations", .GoDeclaration => "Declarations"
+    if entries.is_empty() {
+        s.notice(match base_lookup(action) {
+            .References => "No references found.", .GoImplementation => "No implementation found."
+            .GoType => "No type definition found.", .GoDeclaration => "No declaration found.", _ => "No definition found."
+        })
+        return
+    }
+    if !stays_in_peek(action) && entries.len() == 1 {
+        if action == .RevealAside { s.show_beside(entries[0]) } else { s.jump(entries[0]) }
+        return
+    }
+    let heading = match base_lookup(action) {
+        .References => "References", .GoImplementation => "Implementations", .GoDeclaration => "Declarations"
         .GoType => "Type Definitions", _ => "Definitions"
     }
     s.begin_peek(move entries, heading)
@@ -207,7 +221,7 @@ fn Workbench.formatted(mut s: Workbench, list: std.json.Value) {
     }
 }
 
-fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool needs { std.sys.Fs } {
+fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Env } {
     let method = string_field(message, "method")
     if !method.is_empty() {
         let params = field(message, "params")
@@ -225,13 +239,25 @@ fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool
                 s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}")
                 return true
             }
+            if method == "window/showMessageRequest" {
+                s.log_message(params)
+                s.notice(limited(string_field(params, "message"), 220))
+                s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}")
+                return true
+            }
             if method == "workspace/applyEdit" {
                 s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":{\"applied\":false}}")
                 return false
             }
             let reply = if method == "workspace/configuration" {
-                let count = std.num.min(1000u64, field(params, "items").len())
-                if count == 0 { "\"result\":[]" } else { "\"result\":[null${",null".repeat(count - 1)}]" }
+                s.ls.remember_sections(params)
+                "\"result\":${s.configuration_reply(params)}"
+            } else if method == "client/registerCapability" && s.ls.register(params) {
+                s.services.files.due = 0
+                "\"result\":null"
+            } else if method == "client/unregisterCapability" {
+                s.ls.unregister(params)
+                "\"result\":null"
             } else if method == "workspace/workspaceFolders" {
                 "\"result\":[{\"uri\":${std.json.encode(file_uri(s.ls.root))},\"name\":${std.json.encode(base(s.ls.root))}}]"
             } else { "\"error\":{\"code\":-32601,\"message\":\"Unsupported client method\"}" }
@@ -240,14 +266,17 @@ fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool
         }
         if method == "\x24/progress" { return s.ls.progress(params) }
         if method == "textDocument/publishDiagnostics" { return s.diagnostics(params) }
+        if method == "window/logMessage" || method == "window/showMessage" { s.log_message(params) }
         if method == "window/showMessage" {
             s.notice(limited(string_field(params, "message"), 220))
             return true
         }
-        return false
+        return method == "window/logMessage" && s.panel_visible && s.panel == .Output
     }
     let id = number_field(message, "id") ?? return false
     if id >= FIRST_SAVE_REQUEST { return s.finish_format(id, field(message, "result"), message.get_view("error").is_some()) }
+    if id >= FIRST_TREE_REQUEST { return s.receive_tree(id, message) }
+    if id >= FIRST_LINK_REQUEST { return s.receive_read(id, message) }
     if id >= FIRST_HIGHLIGHT_REQUEST { return s.receive_highlights(id, message) }
     if id >= FIRST_SEMANTIC_REQUEST { return s.receive_semantic(id, message) }
     if id >= FIRST_HINT_REQUEST { return s.receive_hints(id, message) }
@@ -306,8 +335,8 @@ fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool
         if action != .Suggest && action != .Inspect && action != .InlineAuto { s.notice(limited(string_field(err, "message"), 250)) }
         return true
     }
-    match action {
-        .PeekDefinition | .GoDefinition | .GoType | .GoImplementation | .GoDeclaration | .References | .PeekReferences => s.locations(result, action)
+    match base_lookup(action) {
+        .GoDefinition | .GoType | .GoImplementation | .GoDeclaration | .References => s.locations(result, action)
         .Inspect => if s.issue_hover.visible { s.issue_hover.extra = wire_text(field(result, "contents")) }
         else if s.hover == .Edit { s.document_hover(field(result, "contents"), false) }
         .ShowHover => s.document_hover(field(result, "contents"), true)
@@ -332,7 +361,7 @@ fn Workbench.receive_language(mut s: Workbench, message: std.json.Value) -> bool
             else if result.get_view("items") is .Some(items) { s.language_suggestions(items) }
         .Format => s.formatted(result)
         .RenameSymbol => s.rename_result(result)
-        .QuickFix | .OrganizeImports => s.action_results(result, action)
+        .QuickFix | .OrganizeImports | .Refactor | .SourceAction => s.action_results(result, action)
         .ResolveFix => s.resolved_fix(result)
         .RunRefactor => s.refactor_result(result)
         _ => {}

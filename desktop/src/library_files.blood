@@ -1,0 +1,55 @@
+namespace bloodedit
+
+// Files outside the workspace that a running server sent the reader to: std,
+// lib.d.ts, typeshed, crate and node_modules sources. They keep using the
+// server of the workspace they were reached from. The file's own folder never
+// becomes a root, so opening one cannot start a program or grant trust.
+const LIBRARY_FILES: u64 = 8192
+
+fn Tab.reached_from(tab: Tab, root: str) -> bool {
+    !tab.library.is_empty() && same_path(tab.library, root)
+}
+
+fn Workbench.adopt_library(mut s: Workbench, path: str) {
+    if path.is_empty() || s.ls.root.is_empty() || in_folder(path, s.ls.root) || s.tree.in_workspace(path) { return }
+    let root = s.ls.root.clone()
+    for i in 0..s.tabs.len() {
+        if same_path(s.tabs[i].path, path) { s.tabs[i].library = root.clone() }
+    }
+    // Open editors keep their owner, so dropping old entries is harmless.
+    if s.services.libraries.len() >= LIBRARY_FILES { s.services.libraries.clear() }
+    s.services.libraries.insert(git_key(path), move root)
+}
+
+// `path` is the server's spelling and `file` is the resolved one. A package
+// manager can link one to the other, and history only remembers the latter.
+fn Workbench.library_root(mut s: Workbench, path: str, file: str) -> str {
+    if s.tree.in_workspace(file) { return "" }
+    let root = s.services.libraries.lookup(git_key(clean(path))) ?? s.services.libraries.lookup(git_key(file)) ?? return ""
+    s.services.libraries.insert(git_key(file), root.clone())
+    move root
+}
+
+// The root whose server answers a search from this file. Empty for a file in
+// the workspace, where the client is found by folder.
+fn Workbench.search_root(s: Workbench, path: str) -> str {
+    if s.tree.in_workspace(path) { return "" }
+    let root = if s.peek_tab(path) is .Some(i) { s.tabs[i].library.clone() } else { s.services.libraries.lookup(git_key(path)) ?? "" }
+    if s.library_served(root) { root } else { "" }
+}
+
+fn Workbench.library_served(s: Workbench, root: str) -> bool {
+    if root.is_empty() { return false }
+    if s.tree.is_root(root) || s.ls.running && same_path(s.ls.root, root) { return true }
+    for client in s.services.parked { if client.running && same_path(client.root, root) { return true } }
+    false
+}
+
+// Reading features work as in the workspace. Edits proposed by a server would
+// change a shared dependency, so they are not offered there.
+fn library_edit(a: Action) -> bool {
+    match a {
+        .Format | .RenameSymbol | .QuickFix | .OrganizeImports => true
+        _ => false
+    }
+}

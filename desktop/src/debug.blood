@@ -196,7 +196,7 @@ fn Workbench.debug_frame(mut s: Workbench, index: u64) needs { std.sys.Fs } {
     if frame.file.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), frame.file) { return }
     if !is_dialog(s.mode) && s.open_file(frame.file, true) {
         s.tabs[s.active].model.goto(editor.Position { line: frame.line, column: frame.column })
-        s.reveal()
+        s.reveal_with(.Outside)
     }
 }
 

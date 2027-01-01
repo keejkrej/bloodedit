@@ -84,3 +84,46 @@ test "toggle removes a second cursor and duplicate selects the inserted copy" {
     assert m.duplicate() && m.selected() == "🌍" && m.primary().lo() == 16
     assert m.undo() && m.primary().lo() == 12 && m.redo() && m.primary().lo() == 16
 }
+
+test "occurrences started from a caret are whole words until the selection changes" {
+    let m = Model.new("foo foobar foo Foo foo")
+    m.select(Selection.at(1))
+    assert m.next_occurrence() && m.next_occurrence() && m.selections[1].lo() == 11
+    m.select(Selection.at(1))
+    for _ in 0..3u64 { assert m.previous_occurrence() }
+    assert m.selections[1].lo() == 19 && m.selections[2].lo() == 11 && !m.previous_occurrence()
+    m.select(Selection.at(1))
+    assert m.skip_occurrence(false) && m.skip_occurrence(false) && m.selections == [Selection { anchor: 11, caret: 14 }]
+    assert m.next_occurrence() && m.selections[1].lo() == 19
+    m.select(Selection { anchor: 0, caret: 3 })
+    for _ in 0..4u64 { assert m.next_occurrence(FindOptions {}) }
+    assert m.selections[1].lo() == 4 && m.selections[3].lo() == 15
+    let sums = Model.new("+ a +b")
+    assert sums.next_occurrence() && sums.next_occurrence() && sums.selections[1].lo() == 4
+}
+
+test "all matches start with the current one and respect options and scope" {
+    let m = Model.new("foo Foo foobar foo")
+    m.select(Selection.at(16))
+    assert m.all_matches() && m.selections.len() == 2 && m.primary().lo() == 15
+    m.select(Selection { anchor: 4, caret: 7 })
+    assert m.all_matches(FindOptions {}) && m.selections.len() == 4 && m.primary().lo() == 4
+    m.select(Selection { anchor: 4, caret: 7 })
+    assert m.all_matches(FindOptions {}, .Some(Selection { anchor: 4, caret: 14 })) && m.selections.len() == 2
+}
+
+test "adding a previous match walks over many selected ones" {
+    let row = "value = 1\n"
+    let m = Model.new("$row${std.text.repeat(row, 9000)}")
+    // All but the first match are selected, over more than one search step.
+    let next: Vec<Selection> = []
+    for i in 1..9001u64 { next.push(Selection { anchor: i * 10, caret: i * 10 + 5 }) }
+    m.selections = move next
+    assert m.previous_occurrence() && m.selections[9000] == Selection { anchor: 0, caret: 5 }
+    assert !m.previous_occurrence() && !m.next_occurrence()
+    m.select(Selection { anchor: 0, caret: 5 })
+    let full: Vec<Selection> = []
+    for i in 0..CURSOR_LIMIT { full.push(Selection { anchor: i * 2, caret: i * 2 + 1 }) }
+    m.selections = move full
+    assert !m.previous_occurrence() && !m.next_occurrence() && m.selections.len() == CURSOR_LIMIT
+}

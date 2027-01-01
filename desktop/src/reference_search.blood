@@ -1,0 +1,299 @@
+namespace bloodedit
+
+// Find All References and Find All Implementations fill the same tree as
+// Find File References, and every search is remembered so it can run again.
+@derive(Copy, Eq)
+enum RefKind { Files, References, Implementations, Calls }
+
+// The place a search started from. The word finds it again after edits.
+struct SymbolAnchor {
+    word: str = ""
+    path: str = ""
+    pos: editor.Position = editor.Position {}
+}
+
+struct PastSearch {
+    kind: RefKind = .References
+    anchor: SymbolAnchor = SymbolAnchor {}
+}
+
+const PAST_SEARCHES: u64 = 50
+const REFERENCE_BYTES: u64 = 67108864
+
+fn word_column(line: str, word: str, near: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        if !editor.word_byte(line.byte(i)) { i += 1; continue }
+        let start = i
+        while i < line.len() && editor.word_byte(line.byte(i)) { i += 1 }
+        if line[start..i] != word { continue }
+        let gap = std.num.max(start, near) - std.num.min(start, near)
+        if best is .Some(old) && std.num.max(old, near) - std.num.min(old, near) <= gap { continue }
+        best = .Some(start)
+    }
+    best
+}
+
+fn SymbolAnchor.locate(a: SymbolAnchor, b: editor.Buffer) -> Option<u64> {
+    let at = b.offset(a.pos)
+    if a.word.is_empty() { return if b.position(at) == a.pos { .Some(at) } else { .None } }
+    let here = b.identifier_at(at)
+    if b.position(at) == a.pos && b.slice(here.lo(), here.hi()) == a.word { return .Some(at) }
+    for gap in 0..=100u64 {
+        for below in [false, true] {
+            if gap == 0 && below || !below && a.pos.line <= gap { continue }
+            let line = if below { a.pos.line + gap } else { a.pos.line - gap }
+            if line > b.lines() || b.end(line) - b.start(line) > 32768 { continue }
+            if word_column(b.line(line), a.word, a.pos.column - 1) is .Some(column) { return .Some(b.start(line) + column) }
+        }
+    }
+    .None
+}
+
+fn RefKind.name(kind: RefKind) -> str {
+    match kind {
+        .Files => "file references", .References => "references", .Implementations => "implementations", .Calls => "calls"
+    }
+}
+
+fn ReferenceList.remember(mut refs: ReferenceList, search: PastSearch) {
+    for i in 0..refs.past.len() {
+        let old = refs.past[i]
+        if old.kind == search.kind && old.anchor.pos == search.anchor.pos && same_path(old.anchor.path, search.anchor.path) {
+            let _ = refs.past.try_remove(i)
+            break
+        }
+    }
+    let list: Vec<PastSearch> = [search.clone()]
+    for old in refs.past { if list.len() < PAST_SEARCHES { list.push(old.clone()) } }
+    refs.past = move list
+}
+
+fn Workbench.cursor_anchor(s: Workbench) -> Option<SymbolAnchor> {
+    if !s.has_file() { return .None }
+    let tab = s.tabs[s.active]
+    if tab.path.is_empty() || tab.readonly { return .None }
+    let at = tab.model.caret()
+    .Some(SymbolAnchor { word: tab.word(at), path: tab.path.clone(), pos: tab.model.buffer.position(at) })
+}
+
+// Forget the current results and anything still asked for them.
+fn Workbench.reset_references(mut s: Workbench) -> Vec<PastSearch> {
+    s.drop_trees(false)
+    if s.word_refs.panel { s.word_refs = WordReferences {} }
+    std.mem.replace(mut s.refs.past, [])
+}
+
+fn Workbench.find_symbol(mut s: Workbench, kind: RefKind) needs { std.sys.Fs } {
+    let anchor = s.cursor_anchor() ?? {
+        if kind == .References { s.references_in_file() } else { s.notice("Open a saved source file first.") }
+        return
+    }
+    s.show_search(PastSearch { kind, anchor: move anchor })
+}
+
+fn Workbench.show_search(mut s: Workbench, search: PastSearch) needs { std.sys.Fs } {
+    let task: TreeTask = match search.kind { .Implementations => .Implementations, .Calls => .Prepare, _ => .References }
+    let path = search.anchor.path.clone()
+    let service = s.tree_service(path, task.action())
+    if search.kind != .References && service != .Some(true) {
+        s.notice(if search.kind == .Calls { "Start a language server that supports call hierarchies." }
+            else { "Start a language server that supports this navigation command." })
+        return
+    }
+    s.cancel()
+    let past = s.reset_references()
+    let ticket = s.next_ticket()
+    let language = s.path_language(path)
+    let outgoing = s.refs.calls.outgoing
+    s.refs = ReferenceList { kind: search.kind, target: path.clone(), project: s.tree.identity(), waiting: true, ticket, past: move past, search: search.clone() }
+    s.refs.calls.outgoing = outgoing
+    s.refs.calls.ticket = ticket
+    s.refs.remember(search)
+    s.focus_tree = false
+    s.zen = false
+    s.side = .References
+    s.side_visible = true
+    if service != .Some(true) { s.local_search(); return }
+    s.trees.push(TreeRequest { task, ticket, root: s.search_root(path), language: move language, anchor: search.anchor.clone() })
+}
+
+// Without a provider, Blood files are searched for the word in the whole
+// workspace and other languages for code tokens in the same file.
+fn Workbench.local_search(mut s: Workbench) needs { std.sys.Fs } {
+    let anchor = s.refs.search.anchor.clone()
+    s.refs.textual = true
+    if anchor.word.is_empty() { s.refs.waiting = false; return }
+    if s.path_language(anchor.path) == "blood" && s.tree.in_workspace(anchor.path) {
+        if s.search_word(anchor.word, anchor.path, true) { return }
+    }
+    let source: Option<str> = if s.peek_tab(anchor.path) is .Some(i) { .Some(s.tabs[i].model.buffer.text()) } else { reference_text(anchor.path, s.tabs) }
+    let .Some(text) = source else { s.refs.waiting = false; s.refs.error = "Cannot read ${base(anchor.path)}."; return }
+    let tab = Tab.fresh(base(anchor.path), anchor.path)
+    tab.model = editor.Model.new(text)
+    if s.peek_tab(anchor.path) is .Some(i) { tab.lang = s.tabs[i].lang.clone() }
+    let entries: Vec<Choice> = []
+    let detail = s.tree.relative(anchor.path)
+    for hit in tab.occurrences(anchor.word) {
+        let pos = tab.model.buffer.position(hit.lo())
+        let (title, before) = excerpt(tab.model.buffer.line(pos.line), hit.lo() - tab.model.buffer.start(pos.line), 200)
+        entries.push(Choice { title: move title, before, length: hit.hi() - hit.lo(), pos, path: anchor.path.clone(), detail: detail.clone() })
+    }
+    s.refs.fill(move entries)
+}
+
+fn Workbench.reference_results(mut s: Workbench, value: std.json.Value) needs { std.sys.Fs } {
+    let entries: Vec<Choice> = []
+    if value.is_array() {
+        for i in 0..std.num.min(RESULT_LIMIT, value.len()) {
+            if value.at_view(i) is .Some(item) && location_choice(item) is .Some(choice) { entries.push(move choice) }
+        }
+    } else if location_choice(value) is .Some(choice) { entries.push(move choice) }
+    for entry in entries { s.adopt_library(entry.path) }
+    entries.sort_by(peek_order)
+    let file = ""
+    let detail = ""
+    let source: Option<editor.Buffer> = .None
+    let budget = REFERENCE_BYTES
+    for i in 0..entries.len() {
+        if i == 0 || entries[i].path != file {
+            file = entries[i].path.clone()
+            detail = s.tree.relative(file)
+            source = .None
+            if budget > 0 && reference_text(file, s.tabs) is .Some(text) {
+                budget = budget.saturating_sub(text.len())
+                source = .Some(editor.Buffer.new(text))
+            }
+        }
+        entries[i].preview_line(source)
+        entries[i].detail = detail.clone()
+    }
+    s.refs.fill(move entries)
+}
+
+// Take the preview from the text itself. A location that no longer fits the
+// file keeps its line and column as the label.
+fn Choice.preview_line(mut c: Choice, source: Option<editor.Buffer>) {
+    c.title = "${c.pos.line}:${c.pos.column}"
+    let .Some(b) = source else { return }
+    let at = b.offset(c.pos)
+    let line = c.pos.line
+    if b.position(at) != c.pos || b.end(line) - b.start(line) > 32768 { return }
+    let end = b.offset(editor.Position { line, column: c.pos.column + c.highlight })
+    let (title, before) = excerpt(b.line(line), at - b.start(line), 200)
+    if title.trim().is_empty() { return }
+    c.title = move title
+    c.before = before
+    c.length = end.saturating_sub(at)
+}
+
+fn shared_start(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+fn ReferenceList.fill(mut refs: ReferenceList, move entries: Vec<Choice>) {
+    entries.sort_by(peek_order)
+    refs.waiting = false
+    refs.active = false
+    refs.list.results.clear()
+    refs.list.hidden = Set.new()
+    refs.list.matched = 0
+    let origin = refs.search.anchor
+    let origin_key = git_key(origin.path)
+    let nearest: u64 = 0
+    let score: (u64, u64) = (0, 0)
+    for entry in entries {
+        let n = refs.list.results.len()
+        if n > 0 && refs.list.results[n - 1].path == entry.path && refs.list.results[n - 1].pos == entry.pos { continue }
+        if refs.list.hidden.insert(entry.path.clone()) { refs.list.matched += 1 }
+        let lines = std.num.max(entry.pos.line, origin.pos.line) - std.num.min(entry.pos.line, origin.pos.line)
+        let columns = std.num.max(entry.pos.column, origin.pos.column) - std.num.min(entry.pos.column, origin.pos.column)
+        // Prefer the file searched from, then the one closest to it.
+        let near = if same_path(entry.path, origin.path) {
+            (18446744073709551615u64, 18446744073709551615u64 - std.num.min(lines, 1000000000u64) * 1000000000 - std.num.min(columns, 999999999u64))
+        } else { (shared_start(git_key(entry.path), origin_key), 0u64) }
+        if n == 0 || near.0 > score.0 || near.0 == score.0 && near.1 > score.1 { nearest = n; score = near }
+        refs.list.results.push(entry.clone())
+    }
+    if nearest < refs.list.results.len() { let _ = refs.list.hidden.remove(refs.list.results[nearest].path) }
+    refs.list.rebuild_rows()
+    refs.list.top = 0
+    refs.list.highlight = false
+    for i in 0..refs.list.rows.len() {
+        if refs.list.rows[i].kind != .Match || refs.list.rows[i].index != nearest { continue }
+        refs.list.cursor = i
+        refs.list.highlight = true
+        refs.list.top = i.saturating_sub(4)
+    }
+}
+
+fn ReferenceList.dismiss(mut refs: ReferenceList, row: u64) {
+    if row >= refs.list.rows.len() { return }
+    let item = refs.list.rows[row]
+    let index = item.index
+    let file = refs.list.results[index].path.clone()
+    let whole = item.kind == .File
+    let keep: Vec<Choice> = []
+    let left = false
+    for i in 0..refs.list.results.len() {
+        let same = refs.list.results[i].path == file
+        if whole && same || i == index { continue }
+        if same { left = true }
+        keep.push(std.mem.replace(mut refs.list.results[i], Choice { title: "" }))
+    }
+    refs.list.results = move keep
+    if !left { refs.list.matched = refs.list.matched.saturating_sub(1) }
+    if refs.list.cursor > row { refs.list.cursor -= 1 }
+    refs.list.rebuild_rows()
+}
+
+fn Workbench.clear_references(mut s: Workbench) {
+    let past = s.reset_references()
+    let outgoing = s.refs.calls.outgoing
+    s.refs = ReferenceList { kind: s.refs.kind, target: s.refs.target.clone(), search: s.refs.search.clone(), past: move past, cleared: true }
+    s.refs.calls.outgoing = outgoing
+}
+
+fn Workbench.refresh_references(mut s: Workbench) needs { std.sys.Fs } {
+    if s.refs.kind == .Files { let file = s.refs.target.clone(); s.find_file_refs(file) }
+    else { let search = s.refs.search.clone(); s.show_search(search) }
+}
+
+fn Workbench.open_past(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    if index >= s.refs.past.len() { return }
+    let anchor = s.refs.past[index].anchor.clone()
+    s.jump(Choice { title: "", path: anchor.path.clone(), pos: anchor.pos })
+    if !s.has_file() || !same_path(s.tabs[s.active].path, anchor.path) { return }
+    if anchor.locate(s.tabs[s.active].model.buffer) is .Some(at) {
+        s.tabs[s.active].model.select(editor.Selection.at(at))
+        s.reveal()
+    }
+}
+
+fn Workbench.past_choices(s: Workbench) -> Vec<Choice> {
+    let list: Vec<Choice> = []
+    for i in 0..s.refs.past.len() {
+        let old = s.refs.past[i]
+        let title = if old.anchor.word.is_empty() { "${base(old.anchor.path)}:${old.anchor.pos.line}" } else { old.anchor.word.clone() }
+        list.push(Choice { title: move title, detail: "${s.tree.relative(old.anchor.path)} • ${old.kind.name()}", action: .RerunReference(i) })
+    }
+    move list
+}
+
+fn Workbench.reference_command(mut s: Workbench, a: Action) needs { std.sys.Fs } {
+    match a {
+        .FindReferences => s.find_symbol(.References)
+        .FindImplementations => s.find_symbol(.Implementations)
+        .CallHierarchy => s.find_symbol(.Calls)
+        .NextReference | .PreviousReference => if !s.step_reference(a == .NextReference) { s.notice("No results to step through.") }
+        .DismissReference(row) => { s.refs.dismiss(row); s.refs.focus = true }
+        .ReferenceHistory => if s.refs.past.is_empty() { s.notice("No previous reference searches.") } else { s.pick(.ReferenceHistory) }
+        .ClearReferenceHistory => s.refs.past.clear()
+        .PastReference(index) => s.open_past(index)
+        .RerunReference(index) => if index < s.refs.past.len() { let search = s.refs.past[index].clone(); s.show_search(search) }
+        _ => {}
+    }
+}

@@ -54,6 +54,11 @@ pub fn Model.newline(mut m: Model) -> bool {
     m.apply(move edits)
 }
 
+priv fn Model.empty_pair(m: Model, at: u64) -> bool {
+    let close = pair(m.buffer.slice(m.buffer.previous(at), at))
+    !close.is_empty() && m.buffer.slice(at, m.buffer.next(at)) == close
+}
+
 pub fn Model.erase(mut m: Model, backward: bool, word: bool = false) -> bool {
     let edits: Vec<Edit> = []
     for s in m.selections {
@@ -61,17 +66,16 @@ pub fn Model.erase(mut m: Model, backward: bool, word: bool = false) -> bool {
         let hi = s.hi()
         if s.empty() {
             if backward {
-                lo = if word { m.buffer.word_left(lo) } else { m.buffer.previous(lo) }
+                lo = if word && !m.empty_pair(hi) { m.buffer.word_delete_left(lo) } else { m.buffer.previous(lo) }
                 if !word && m.spaces && lo < hi {
                     let start = m.buffer.start(m.buffer.line_at(hi))
                     if hi > start && indentation(m.buffer.slice(start, hi)) == hi - start {
                         lo = hi - 1 - (hi - start - 1) % m.tab_size
                     }
                 }
-                let close = pair(m.buffer.slice(lo, hi))
-                if !word && !close.is_empty() && m.buffer.slice(hi, m.buffer.next(hi)) == close { hi += 1 }
+                if m.empty_pair(hi) { hi += 1 }
             } else {
-                hi = if word { m.buffer.word_right(hi) } else { m.buffer.next(hi) }
+                hi = if word { m.buffer.word_delete_right(hi) } else { m.buffer.next(hi) }
             }
         }
         edits.push(Edit { lo, hi, text: "" })

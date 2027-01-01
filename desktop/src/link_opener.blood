@@ -1,0 +1,82 @@
+namespace bloodedit
+
+// The only way a link from a document, a server or rendered Markdown opens.
+// It is data: a web page goes to the browser, a file must belong to the
+// workspace or the document's folder, and nothing else runs.
+const FILE_LINK_NOTICE: str = "This link does not point to a local workspace file."
+
+fn web_link(link: str) -> bool {
+    let head = std.text.lower(limited(link, 8))
+    head.starts_with("https://") || head.starts_with("http://")
+}
+
+priv fn file_link(link: str) -> bool { link.len() >= 7 && link.is_char_boundary(7) && std.text.lower(link[0..7]) == "file://" }
+
+fn openable(link: str) -> bool { web_link(link) || file_link(link) }
+
+fn Workbench.open_web(mut s: Workbench, link: str) needs { ui.desktop.Host } {
+    if !s.render { ui.desktop.open_url(link) ?? s.notice("Cannot open this link in the browser.") }
+}
+
+// VS Code reads file://./x and file:///./x relative to the document.
+fn linked_file(file: str, link: str, tree: Explorer) -> Option<str> needs { std.sys.Fs } {
+    if !file_link(link) { return markdown_path(file, link, tree) }
+    let rest = link[7..].clone()
+    if rest.starts_with("/./") { rest = rest[1..].clone() }
+    if rest.starts_with("./") { return markdown_path(file, rest, tree) }
+    let path = absolute(uri_file("file://$rest") ?? return .None)
+    if tree.in_workspace(path) || (!file.is_empty() && in_folder(path, absolute(parent(file)))) { .Some(path) } else { .None }
+}
+
+// #L10, #L10,3 and #10,3 select a position in the opened file.
+fn link_position(fragment: str) -> Option<editor.Position> {
+    let text = if fragment.starts_with("L") { fragment[1..].clone() } else { fragment.clone() }
+    let numbers: Vec<u64> = []
+    for part in text.split("-")[0].split(",") { numbers.push(std.num.parse_u64(part) ?? return .None) }
+    if numbers.len() > 2 || numbers[0] == 0 { return .None }
+    .Some(editor.Position { line: numbers[0], column: if numbers.len() == 2 { std.num.max(1u64, numbers[1]) } else { 1u64 } })
+}
+
+fn Workbench.follow_link(mut s: Workbench, link: str, file: str) needs { std.sys.Fs, ui.desktop.Host } {
+    if web_link(link) { s.open_web(link); return }
+    let cut = (try link.find("#")).ok() ?? link.len()
+    let path = linked_file(file, link[0..cut], s.tree) ?? { s.notice(FILE_LINK_NOTICE); return }
+    s.cancel()
+    s.remember()
+    if !s.open_file(path) || cut == link.len() { return }
+    let pos = link_position(link[cut + 1..]) ?? return
+    s.tabs[s.active].model.goto(pos)
+    s.reveal()
+}
+
+test "links open web pages and workspace files, and nothing else" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-link")?)
+        let outside = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-secret")?)
+        defer { std.sys.Fs.remove_tree(root) ?? (); std.sys.Fs.remove_tree(outside) ?? () }
+        let file = join(root, "main.ts")
+        let other = join(root, "other file.ts")
+        let secret = join(outside, "secret.txt")
+        std.sys.Fs.write(file, b"main")?
+        std.sys.Fs.write(other, b"one\ntwo\nthree\n")?
+        std.sys.Fs.write(secret, b"no")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(file)
+        for link in ["command:workbench.action.quit", "javascript:alert(1)", "vscode://file/x", file_uri(secret), "ftp://a.b/c",
+            "file://server/share/x", "../${base(outside)}/secret.txt", "", "ms-settings:display"] {
+            s.message = ""
+            s.follow_link(link, file)
+            assert s.tabs.len() == 1 && s.message == FILE_LINK_NOTICE
+        }
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().is_empty()
+        s.follow_link("HTTPS://example.invalid/a", file)
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 1
+        s.follow_link("${file_uri(other)}#L2,3", file)
+        assert s.tabs[s.active].path == other && s.tabs[s.active].model.position() == editor.Position { line: 2, column: 3 }
+        s.follow_link("file://./main.ts", other)
+        assert s.tabs[s.active].path == file
+        s.follow_link("file:///./other%20file.ts#3", file)
+        assert s.tabs[s.active].path == other && s.tabs[s.active].model.position().line == 3
+    }
+}

@@ -57,29 +57,35 @@ fn draw_activity(s: Workbench, l: Layout, mut p: Surface) {
     let t = p.t
     let side = l.sidebar
     p.box(side, t.chrome, 8.0, t.edge)
+    if t.bars.activity != t.chrome { paint_activity_ground(side, s.side_visible, t.bars.activity, mut p) }
     if s.side_visible { p.box(rect(side.x + ACTIVITY - 1.0, side.y, 1.0, side.h), t.edge) }
     let panels = if s.refs.target.is_empty() && s.side != .References { 5u64 } else { 6u64 }
     for i in 0..panels {
         let at = rect(side.x + 6.0, side.y + 7.0 + i.to_f32() * 44.0, 32.0, 32.0)
         let active = ACTIVITIES[i] == s.side && s.side_visible
         let action = Action.Activity(ACTIVITIES[i])
-        if active || s.hover == action { p.box(at, if active { t.selected } else { t.hover }, 4.0) }
-        p.icon(at, ACTIVITY_ICONS[i], if active { t.active } else { t.secondary }, 24.0)
+        let hot = s.hover == action
+        if active { p.box(at, t.bars.activity_active, 4.0, t.bars.activity_edge) } else if hot { p.box(at, t.bars.activity_hover, 4.0) }
+        p.icon(at, ACTIVITY_ICONS[i], if active { t.bars.activity_text } else if hot { t.bars.activity_hot } else { t.bars.activity_dim }, 24.0)
         if (ACTIVITIES[i] == .Source && !s.repo.changes.is_empty()) || (ACTIVITIES[i] == .Run && s.debug.active) {
             let count = if ACTIVITIES[i] == .Run { 1u64 } else { s.repo.changes.len() }
             let badge = rect(at.x + 17.0, at.y + 17.0, if count < 10 { 16.0 } else { 21.0 }, 16.0)
-            p.box(badge, t.accent, 8.0)
-            p.text(badge, if count > 99 { "99+" } else { "$count" }, 0xffffff, 10.0, ui.FACE_SEMIBOLD, .Center)
+            p.box(badge, t.bars.activity_badge, 8.0, t.bars.badge_edge)
+            p.text(badge, if count > 99 { "99+" } else { "$count" }, t.bars.activity_badge_text, 10.0, ui.FACE_SEMIBOLD, .Center)
         }
         p.target(rect(side.x, at.y - 5.0, ACTIVITY, 42.0), action)
     }
+    p.t.secondary = t.bars.activity_dim
+    p.t.active = t.bars.activity_hot
+    p.t.hover = t.bars.activity_hover
     p.button(rect(side.x + 6.0, side.y + side.h - 82.0, 32.0, 32.0), "account", .Menu(20), 24.0)
     p.button(rect(side.x + 6.0, side.y + side.h - 38.0, 32.0, 32.0), "settings-gear", .Menu(21), 24.0)
+    p.t = t
     if s.profiles.name != "Default" {
         let badge = rect(side.x + 23.0, side.y + side.h - 20.0, 16.0, 16.0)
         let initial = std.text.decode_char(s.profiles.name, 0)
-        p.box(badge, t.accent, 8.0)
-        p.owned_text(badge, s.profiles.name[0..initial.len].clone(), 0xffffff, 10.0, ui.FACE_SEMIBOLD, .Center)
+        p.box(badge, t.bars.activity_badge, 8.0, t.bars.badge_edge)
+        p.owned_text(badge, s.profiles.name[0..initial.len].clone(), t.bars.activity_badge_text, 10.0, ui.FACE_SEMIBOLD, .Center)
     }
     if s.side_visible {
         let split = rect(side.x + side.w - 1.0, side.y + 2.0, 6.0, side.h - 4.0)
@@ -120,17 +126,18 @@ fn draw_explorer(s: Workbench, l: Layout, mut p: Surface) {
     let stop = s.explorer_bottom(l)
     p.target(rect(left + 5.0, top + 60.0, w - 10.0, stop - top - 60.0), .FocusRoot)
     let pending = s.name_row()
+    let marks = s.issue_marks()
     for i in s.tree.top..s.tree.rows.len() {
         if s.mode == .Rename && i == pending.index { continue }
         let space = if (s.mode == .NewFile || s.mode == .NewFolder) && i >= pending.index { ROW } else { 0.0f32 }
-        let y = top + 61.0 + (i - s.tree.top).to_f32() * ROW + space
+        let y = top + 61.0 + s.tree.find.space() + (i - s.tree.top).to_f32() * ROW + space
         if y + ROW > stop { break }
         let e = s.tree.rows[i]
         let current = s.tree.is_chosen(e.path)
         let at = rect(left + 5.0, y, w - 11.0, ROW)
         if current || s.hover == .Node(i) {
             let focus = current && s.focus_tree && s.tree.selected == e.path
-            let ink = if current && s.focus_tree && s.mode != .Menu(10) { t.selected } else if current { t.hover } else { t.edge }
+            let ink = if current && s.focus_tree && s.mode != .Menu(10) { t.selected } else if current { t.row } else { t.edge }
             p.box(at, ink, 4.0, if focus && s.tree.has_many() { t.focus } else { 0 })
         }
         let x = left + 15.0 + e.depth.to_f32() * 8.0
@@ -142,16 +149,18 @@ fn draw_explorer(s: Workbench, l: Layout, mut p: Surface) {
             } else { "" }
             p.file(x, y, ROW, e.name, language)
         }
-        let state = s.repo.decoration(e.path)
-        let ink = if s.cut.contains(e.path) { t.secondary } else if !state.is_empty() { git_label(t, state) }
+        let state = s.decorate(marks, e, t)
+        let ink = if s.cut.contains(e.path) { t.secondary } else if state.ink != UNSET_RGB { state.ink }
             else if current { t.active } else { t.text }
-        let pad = if state.is_empty() { 29.0f32 } else { 50.0f32 }
-        p.text(rect(x + 20.0, y, right - x - pad, ROW), e.name, ink)
-        if state == "!" { p.text(rect(right - 45.0, y, 32.0, ROW), s.conflict_label(e.path), ink, 12.0, ui.FACE_SEMIBOLD, .Right) }
-        else if !state.is_empty() { p.text(rect(right - 31.0, y, 18.0, ROW), state, ink, 12.0, ui.FACE_SEMIBOLD, .Center) }
+        let badge = if state.dot { 14.0f32 } else { badge_width(state.badge) }
+        let label = rect(x + 20.0, y, right - x - 39.0 - badge, ROW)
+        if !draw_tree_match(s, e, label, ink, mut p) && !draw_parts(s, i, label, ink, mut p) { p.text(label, e.name, ink) }
+        if state.dot { p.icon(rect(right - 28.0, y, 18.0, ROW), "circle-filled", state.mark, 14.0) }
+        else if !state.badge.is_empty() { p.text(rect(right - 14.0 - badge, y, badge, ROW), state.badge, state.mark, 12.0, ui.FACE_SEMIBOLD, .Right) }
         p.target(at, .Node(i))
     }
     draw_sections(s, l, stop, mut p)
+    draw_tree_find(s, l, mut p)
 }
 
 fn draw_tabs(s: Workbench, l: Layout, mut p: Surface) {
@@ -183,6 +192,9 @@ fn draw_tabs(s: Workbench, l: Layout, mut p: Surface) {
             else { p.button(last, "go-to-file", .DiffPosition) }
             if s.in_diff() { return }
         }
+        let changed = s.changed_file(tab)
+        let slot = limit - if changed { 46.0f32 } else { 20.0f32 }
+        if changed { p.button(rect(limit - 20.0, r.y + 5.0, 23.0, 24.0), "git-compare", .OpenIndexDiff) }
         if tab.merge.is_some() {
             p.button(rect(limit - 71.0, r.y + 5.0, 23.0, 24.0), "go-to-file", .MergeBase)
             p.button(rect(limit - 45.0, r.y + 5.0, 23.0, 24.0), "arrow-up", .MergeNavigate(false))
@@ -194,11 +206,11 @@ fn draw_tabs(s: Workbench, l: Layout, mut p: Surface) {
         } else if tab.snapshot.is_some() {
             p.button(rect(limit - 20.0, r.y + 5.0, 23.0, 24.0), "history", .HistoryAction(.FromEditor))
         } else if tab.is_svg() {
-            let at = rect(limit - 20.0, r.y + 5.0, 23.0, 24.0)
+            let at = rect(slot, r.y + 5.0, 23.0, 24.0)
             if tab.picture.is_some() { p.button(at, "go-to-file", .SvgSource) }
             else { p.button(at, "preview", .SvgPreview) }
         } else if markdown {
-            let at = rect(limit - 20.0, r.y + 5.0, 23.0, 24.0)
+            let at = rect(slot, r.y + 5.0, 23.0, 24.0)
             if tab.markdown.is_some() { p.button(at, "file-code", .MarkdownSource) }
             else { p.button(at, "open-preview", .MarkdownSide) }
         }
@@ -221,7 +233,7 @@ fn draw_status(s: Workbench, l: Layout, mut p: Surface) {
         p.t.secondary = saved.debug_text
         p.t.active = saved.debug_text
         p.t.hover = mix_rgb(saved.debug_text, saved.debug_status, 36)
-    }
+    } else { status_ground(s, l, mut p) }
     status_items(s, l, mut p)
     p.t = saved
 }
@@ -245,14 +257,12 @@ fn status_items(s: Workbench, l: Layout, mut p: Surface) {
         x += w + 6.0
     }
     if !s.repo.branch.is_empty() {
-        let w = std.f32.min(175.0, editor.display_width(s.repo.branch, 4).to_f32() * 6.3 + 32.0)
+        let label = s.repo.label()
+        let w = std.f32.min(240.0, editor.display_width(label, 4).to_f32() * 7.0 + 27.0)
         let at = rect(x - 3.0, y, w, 24.0)
         if s.hover == .Branches { p.box(at, t.hover, 4.0) }
-        p.icon(rect(x, y, 17.0, 24.0), "git-branch", t.secondary)
-        let staged = s.repo.staged()
-        let dirty = if s.repo.unmerged > 0 { "!" } else if staged == 0 && s.repo.changes.is_empty() { "" } else if staged == 0 { "*" }
-            else if staged == s.repo.changes.len() { "+" } else { "*+" }
-        p.text(rect(x + 18.0, y, w - 20.0, 24.0), "${s.repo.branch}$dirty", t.secondary, 12.0)
+        p.icon(rect(x, y, 17.0, 24.0), s.repo.icon(), t.secondary)
+        p.text(rect(x + 18.0, y, w - 20.0, 24.0), label, t.secondary, 12.0)
         p.target(at, .Branches)
         x += w + 3.0
     }
@@ -321,4 +331,12 @@ fn status_items(s: Workbench, l: Layout, mut p: Surface) {
             p.button(server, "brackets", .LanguageStatus, 14.0)
         }
     }
+    let blame = s.blame_text()
+    let width = 29.0 + editor.display_width(blame, 4).to_f32() * 6.1
+    if blame.is_empty() || right < width + x + 73.0 { return }
+    let at = rect(right - width, y, width, 24.0)
+    if s.hover == .BlameCommit { p.box(at, t.hover, 3.0) }
+    p.icon(rect(at.x + 3.0, y, 17.0, 24.0), "git-commit", t.secondary)
+    p.text(rect(at.x + 22.0, y, width - 22.0, 24.0), blame, t.secondary, 12.0)
+    p.target(at, .BlameCommit)
 }

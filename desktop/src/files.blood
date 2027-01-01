@@ -76,7 +76,12 @@ struct Tab {
     merge: Option<MergeSession> = .None
     lines: LineChanges = LineChanges {}
     server_version: u64 = 0
+    hints: Vec<Issue> = []
+    links: LinkPage = LinkPage {}
     pairs: Vec<Pair> = []
+    // The text, language and tab size of the pairs in a large document.
+    pairs_key: str = ""
+    pair_scan: Option<PairScan> = .None
     colors: ColorMarks = ColorMarks {}
     inlays: InlayPage = InlayPage {}
     lenses: LensPage = LensPage {}
@@ -86,9 +91,15 @@ struct Tab {
     pinned: bool = false
     measured_label: str = ""
     label_width: f32 = 0.0
+    measured_face: u8 = ui.FACE_REGULAR
+    folder: str = ""
+    folder_width: f32 = 0.0
     detected: Association = Association {}
     lang: str = ""
     readonly: bool = false
+    ignored: bool = false
+    cursors: CursorHistory = CursorHistory {}
+    library: str = ""
 }
 
 @derive(Copy)
@@ -147,6 +158,10 @@ struct Entry {
     dir: bool
     depth: u64
     open: bool = false
+    parts: Vec<RowPart> = []
+    // Git ignores this path. A tracked file under such a rule is not ignored.
+    matched: bool = false
+    ignored: bool = false
 }
 
 struct Explorer {
@@ -163,38 +178,55 @@ struct Explorer {
     selected: str = ""
     anchor: str = ""
     selection: Set<str> = Set.new()
+    rules: Vec<Excludes> = []
+    // The file of the active editor stays visible even if a rule hides it.
+    shown: str = ""
+    forced: bool = false
+    page: u64 = 20
+    opening: str = ""
+    find: TreeFind = TreeFind {}
     error: str = ""
+    tracked: TrackedFiles = TrackedFiles {}
 }
 
 fn file_order(a: Entry, b: Entry) -> Ordering {
     if a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
-    let left = std.text.lower(a.name)
-    let right = std.text.lower(b.name)
-    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+    compare_names(a.name, b.name)
 }
 
-fn Explorer.list(mut tree: Explorer, path: str, depth: u64) needs { std.sys.Fs } {
-    if depth > 64 { return }
+fn Explorer.read(mut tree: Explorer, path: str, depth: u64, mut filter: TreeFilter, hidden: bool = false) -> Vec<Entry> needs { std.sys.Fs } {
+    if depth > 64 { return [] }
     tree.marks.push(DirectoryMark { path: path.clone(), stamp: file_stamp(path) })
-    let entries = std.sys.Fs.list(path) ?? { tree.error = "Unable to read $path"; return }
+    let entries = std.sys.Fs.list(path) ?? { tree.error = "Unable to read $path"; return [] }
     let sorted: Vec<Entry> = []
+    if filter.enter(path, entries) is .Some(file) { tree.marks.push(DirectoryMark { stamp: file_stamp(file), path: move file }) }
     for e in entries {
-        if e.name == ".git" || e.name == ".hg" || e.name == ".svn" || e.name == ".DS_Store" || e.name == "Thumbs.db" { continue }
         let file = join(path, e.name)
         let dir = e.kind == .Dir
+        if filter.hides(file, dir, entries) {
+            if !same_path(file, tree.shown) && !in_folder(tree.shown, file) { continue }
+            tree.forced = true
+        }
+        if tree.find.active() && tree.find.filter && !tree.find.shows(file) { continue }
         if dir && tree.grouped() && tree.is_root(file) { continue }
         let opened = dir && tree.expanded.contains(file)
         sorted.push(Entry { path: move file, name: e.name.clone(), dir, depth, open: opened })
     }
     sorted.sort_by(file_order)
-    for entry in sorted {
-        tree.rows.push(entry.clone())
-        if entry.open { tree.list(entry.path, depth + 1) }
+    for i in 0..sorted.len() {
+        if !filter.scope.active() { break }
+        let rel = filter.scope.relative(sorted[i].path)
+        let dir = sorted[i].dir
+        let matched = hidden || filter.scope.rules.ignored(rel, if dir { .Dir } else { .File })
+        sorted[i].matched = matched
+        sorted[i].ignored = matched && !tree.tracked.has(filter.scope.repo, rel, dir)
     }
+    move sorted
 }
 
 fn Explorer.refresh(mut tree: Explorer) needs { std.sys.Fs } {
     tree.error = ""
+    tree.forced = false
     tree.rows.clear()
     tree.marks.clear()
     if tree.root.is_empty() || tree.collapsed { tree.top = 0; return }
@@ -203,20 +235,30 @@ fn Explorer.refresh(mut tree: Explorer) needs { std.sys.Fs } {
             let item = tree.projects[i].clone()
             let open = tree.expanded.contains(item.path)
             tree.rows.push(Entry { path: item.path.clone(), name: item.label(), dir: true, depth: 0, open })
-            if open { tree.list(item.path, 1) }
+            if open {
+                let filter = tree.filter_for(item.path)
+                let entries = tree.read(item.path, 1, mut filter)
+                tree.place(entries, 1, mut filter)
+            }
         }
     } else {
         let path = tree.root.clone()
-        tree.list(path, 0)
+        let filter = tree.filter_for(path)
+        let entries = tree.read(path, 0, mut filter)
+        tree.place(entries, 0, mut filter)
     }
     tree.prune_selection()
     if tree.top >= tree.rows.len() { tree.top = 0 }
 }
 
-fn Explorer.toggle(mut tree: Explorer, path: str) needs { std.sys.Fs } {
+fn Explorer.toggle(mut tree: Explorer, name: str) needs { std.sys.Fs } {
+    let path = tree.innermost(name)
     if tree.expanded.contains(path) { let _ = tree.expanded.remove(path) }
-    else { let _ = tree.expanded.insert(path.clone()) }
+    else { let _ = tree.expanded.insert(path.clone()); tree.opening = path.clone() }
     tree.refresh()
+    tree.opening = ""
+    // A row that has just grown starts at its innermost folder.
+    if same_path(name, path) && tree.selected == name { let last = tree.innermost(name); tree.select_one(last) }
 }
 
 fn Explorer.reveal(mut tree: Explorer, path: str) needs { std.sys.Fs } {
@@ -233,16 +275,38 @@ fn Explorer.reveal(mut tree: Explorer, path: str) needs { std.sys.Fs } {
         pending.push(dir.clone())
         dir = move p
     }
-    let changed = tree.collapsed
+    let changed = tree.collapsed || (tree.forced && !same_path(tree.shown, path))
+    tree.shown = path.clone()
     tree.collapsed = false
     for folder in pending {
         if tree.expanded.insert(folder.clone()) { changed = true }
     }
     if changed { tree.refresh() }
-    for i in 0..tree.rows.len() {
-        if same_path(tree.rows[i].path, path) && (i < tree.top || i >= tree.top + 20) {
-            tree.top = i - std.num.min(i, 8u64)
-            break
-        }
+    let at = tree.row_of(path)
+    if at.is_none() && !changed { tree.refresh(); at = tree.row_of(path) }
+    if at.is_none() { tree.expand_to(path, pending.len() + 1); at = tree.row_of(path) }
+    let found = at ?? return
+    // The path can come from a language server. Select the row's spelling.
+    tree.focus_part(path)
+    let shown = tree.rows[found].path.clone()
+    tree.select_one(shown)
+    tree.center(found)
+}
+
+fn Explorer.row_of(tree: Explorer, path: str) -> Option<u64> {
+    for i in 0..tree.rows.len() { if tree.rows[i].covers(path) { break .Some(i) } } else { .None }
+}
+
+// Open the folders that contain a path by the names in the tree. A drive
+// letter or a folder name may be in another case than on disk.
+fn Explorer.expand_to(mut tree: Explorer, path: str, depth: u64) needs { std.sys.Fs } {
+    for _ in 0..depth {
+        let next = for row in tree.rows {
+            if !row.dir || row.open { continue }
+            let last = tree.innermost(row.path)
+            if in_folder(path, last) { break last }
+        } else { return }
+        if !tree.expanded.insert(next) { return }
+        tree.refresh()
     }
 }

@@ -1,0 +1,289 @@
+namespace bloodedit
+
+// File changes for language servers, workspace/didChangeWatchedFiles, and for
+// the file index. The explorer only polls what it shows, but both must also hear
+// about a git checkout or a new package in folders that are closed.
+extern service FileEvents {
+    @target(os = "windows") fn open(path: [u8]) -> u64 = "bloodedit_win_watch_open"
+    @target(os = "windows") fn ready(handle: u64) -> i32 = "bloodedit_win_watch_ready"
+    @target(os = "windows") fn next(handle: u64, mut out: [u8]) -> i64 = "bloodedit_win_watch_next"
+    @target(os = "windows") fn close(handle: u64) = "bloodedit_win_watch_close"
+}
+
+const WATCHERS: u64 = 1024
+const WATCH_FOLDERS: u64 = 16
+const WATCH_CHANGES: u64 = 20000
+const WATCH_BYTES: u64 = 524288
+
+struct FileWatcher {
+    id: str
+    base: str
+    // The folder as watch_key spells it, with a slash at the end.
+    key: str
+    glob: walk.Glob
+    // The protocol's bits: 1 created, 2 changed, 4 deleted.
+    kinds: u64
+}
+
+struct WatchFolder {
+    path: str
+    handle: u64
+}
+
+struct FileWatch {
+    available: bool = false
+    folders: Vec<WatchFolder> = []
+    changes: Map<str, u64> = Map.new()
+    age: u64 = 0
+    due: u64 = 0
+    excluded: Vec<walk.Glob> = []
+}
+
+fn path_glob(pattern: str) -> walk.Glob {
+    let glob = if std.os.target() is .Windows { walk.Glob.parse_case_insensitive(pattern) } else { walk.Glob.parse(pattern) }
+    glob.anchored = true
+    move glob
+}
+
+// Separate an absolute pattern into its folder and the rest.
+fn split_pattern(text: str, root: str) -> (str, str) {
+    if !std.path.is_abs_in(std.path.host_flavor(), text) { return (root.clone(), text.clone()) }
+    let cut = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 42 || c == 63 || c == 91 || c == 123 { break }
+        if c == 47 { cut = i }
+    }
+    (text[0..cut].clone(), text[cut + 1..].clone())
+}
+
+fn watch_key(path: str) -> str { git_key(clean(path)).replace("\\", "/") }
+
+fn read_watcher(item: std.json.Value, id: str, root: str) -> Option<FileWatcher> {
+    let value = field(item, "globPattern")
+    let (folder, pattern) = if value.as_str() is .Some(text) { split_pattern(text.replace("\\", "/"), root) } else {
+        let target = field(value, "baseUri")
+        let uri = target.as_str() ?? string_field(target, "uri")
+        (uri_file(uri) ?? return .None, string_field(value, "pattern"))
+    }
+    if pattern.is_empty() || pattern.len() > 1024 || !std.path.is_abs_in(std.path.host_flavor(), folder) { return .None }
+    let kinds = number_field(item, "kind") ?? 7
+    let key = watch_key(folder)
+    if !key.ends_with("/") { key.push("/") }
+    .Some(FileWatcher { id: id.clone(), base: clean(folder), key: move key, glob: path_glob(pattern), kinds })
+}
+
+fn known_capability(method: str) -> bool {
+    method == "workspace/didChangeWatchedFiles" || method == "workspace/didChangeConfiguration"
+}
+
+fn LanguageClient.register(mut c: LanguageClient, params: std.json.Value) -> bool {
+    let list = field(params, "registrations")
+    let count = std.num.min(256u64, list.len())
+    for i in 0..count {
+        if !known_capability(string_field(list.at(i) ?? .Null, "method")) { return false }
+    }
+    for i in 0..count {
+        let .Some(entry) = list.at_view(i) else { continue }
+        // Every server is told about its settings, registered or not.
+        if string_field(entry, "method") != "workspace/didChangeWatchedFiles" { continue }
+        let watchers = field(field(entry, "registerOptions"), "watchers")
+        let id = string_field(entry, "id")
+        for j in 0..std.num.min(WATCHERS, watchers.len()) {
+            if c.watchers.len() >= WATCHERS { break }
+            if watchers.at_view(j) is .Some(item) && read_watcher(item, id, c.root) is .Some(watcher) { c.watchers.push(move watcher) }
+        }
+    }
+    true
+}
+
+fn LanguageClient.unregister(mut c: LanguageClient, params: std.json.Value) {
+    // The misspelled name is the one in the protocol.
+    let list = field(params, "unregisterations")
+    for i in 0..std.num.min(256u64, list.len()) {
+        let .Some(entry) = list.at_view(i) else { continue }
+        let id = string_field(entry, "id")
+        let n = c.watchers.len()
+        while n > 0 {
+            n -= 1
+            if c.watchers[n].id == id { let _ = c.watchers.remove(n) ?? continue }
+        }
+    }
+}
+
+// `key` is the path as watch_key spells it, so that a batch of changes is only
+// normalized once for all watchers.
+fn FileWatcher.wants(w: FileWatcher, key: str, kind: u64) -> bool {
+    let bit = if kind == 1 { 1u64 } else if kind == 2 { 2u64 } else { 4u64 }
+    w.kinds & bit != 0 && key.starts_with(w.key) && w.glob.matches(key[w.key.len()..], .File)
+}
+
+fn LanguageClient.deliver_changes(mut c: LanguageClient, changes: Map<str, u64>) {
+    if !c.ready || c.watchers.is_empty() { return }
+    let list = ""
+    for path in changes.keys_view() {
+        let kind = changes.lookup(path) ?? continue
+        let key = watch_key(path)
+        if !(for w in c.watchers { if w.wants(key, kind) { break true } } else { false }) { continue }
+        if !list.is_empty() { list.push(",") }
+        list.push("{\"uri\":${std.json.encode(file_uri(path))},\"type\":$kind}")
+    }
+    if !list.is_empty() { c.notify("workspace/didChangeWatchedFiles", "{\"changes\":[$list]}") }
+}
+
+// Code OSS watcher.ts, EventCoalescer (MIT). Temporary files disappear, and a
+// file that was replaced has changed.
+fn FileWatch.add(mut w: FileWatch, path: str, kind: u64) {
+    if w.changes.lookup(path) is .Some(before) {
+        if before == 1 && kind == 3 { let _ = w.changes.remove(path); return }
+        let next = if before == 3 && kind == 1 { 2u64 } else if before == 1 && kind == 2 { 1u64 } else { kind }
+        w.changes.insert(path.clone(), next)
+    } else if w.changes.len() < WATCH_CHANGES { w.changes.insert(path.clone(), kind) }
+}
+
+fn FileWatch.ignores(w: FileWatch, path: str, folder: str) -> bool {
+    let full = path.replace("\\", "/")
+    let start = std.num.min(folder.len() + 1, full.len())
+    for glob in w.excluded { if glob.matches(full, .File) || glob.matches(full[start..], .File) { return true } }
+    false
+}
+
+// The defaults of files.watcherExclude, then the user's own entries.
+fn Workbench.watch_excludes(s: Workbench) -> Vec<walk.Glob> {
+    let defaults = "{\"**/.git/objects/**\":true,\"**/.git/subtree-cache/**\":true,\"**/.hg/store/**\":true}"
+    let value = std.json.Value.parse(defaults) ?? .Null
+    let own = s.section_settings("", "files.watcherExclude")
+    if own.is_object() { value = merged_settings(value, own) }
+    let list: Vec<walk.Glob> = []
+    if value is .Object { keys, values } {
+        for i in 0..std.num.min(256u64, keys.len()) {
+            if (values.get(i).as_bool() ?? false) && keys.get(i).len() <= 1024 { list.push(path_glob(keys.get(i))) }
+        }
+    }
+    move list
+}
+
+// The smallest set of folders that contains every watched location. A whole
+// drive is never watched.
+fn add_base(mut list: Vec<str>, path: str) {
+    if same_path(parent(path), path) { return }
+    for item in list { if same_path(item, path) || in_folder(path, item) { return } }
+    let i = list.len()
+    while i > 0 { i -= 1; if in_folder(list[i], path) { let _ = list.remove(i) ?? continue } }
+    if list.len() < WATCH_FOLDERS { list.push(path.clone()) }
+}
+
+fn LanguageClient.add_bases(c: LanguageClient, mut list: Vec<str>) {
+    if c.running { for w in c.watchers { add_base(mut list, w.base) } }
+}
+
+fn Workbench.watch_bases(s: Workbench) -> Vec<str> {
+    let list: Vec<str> = []
+    s.ls.add_bases(mut list)
+    for c in s.services.parked { c.add_bases(mut list) }
+    if s.work.indexed || s.work.walker.is_some() { for root in s.tree.roots() { add_base(mut list, root) } }
+    move list
+}
+
+// Whether a change in any workspace folder would be noticed. Network shares can
+// lose events without reporting it.
+fn Workbench.index_watched(s: Workbench) -> bool {
+    let roots = s.tree.roots()
+    for root in roots {
+        if root.starts_with("\\\\") || root.starts_with("//") { return false }
+        for folder in s.services.files.folders {
+            if same_path(root, folder.path) || in_folder(root, folder.path) { break }
+        } else { return false }
+    }
+    !roots.is_empty()
+}
+
+// Whether an event changes the list of files. A save can replace the file with a
+// temporary one, which leaves the list as it was.
+fn Workbench.alters_index(s: Workbench, path: str, kind: u64, mut made: Set<str>) -> bool needs { std.sys.Fs } {
+    if base(path) == ".gitignore" { return true }
+    if kind == 2 || s.work.use_ignore && !s.tree.searchable(path) { return false }
+    let exists = (try std.sys.Fs.lstat(path)).ok().is_some()
+    if kind == 1 { let _ = made.insert(path.clone()); return exists && !s.is_indexed(path) }
+    !exists && (s.is_indexed(path) || !made.contains(path))
+}
+
+fn Workbench.has_servers(s: Workbench) -> bool { s.ls.running || !s.services.parked.is_empty() }
+
+fn Workbench.sync_watches(mut s: Workbench) needs { FileEvents } {
+    if std.os.target() is .Windows {
+        let wanted = s.watch_bases()
+        let i = s.services.files.folders.len()
+        while i > 0 {
+            i -= 1
+            if wanted.contains(s.services.files.folders[i].path) { continue }
+            let folder = s.services.files.folders.remove(i) ?? continue
+            FileEvents.close(folder.handle)
+            s.work.current = false
+        }
+        for path in wanted {
+            if for folder in s.services.files.folders { if folder.path == path { break true } } else { false } { continue }
+            let handle = FileEvents.open(std.bytes.of_str(path))
+            if handle != 0 { s.services.files.folders.push(WatchFolder { path: path.clone(), handle }) }
+        }
+        s.services.files.excluded = s.watch_excludes()
+    }
+}
+
+fn Workbench.read_watch(mut s: Workbench, index: u64) -> bool needs { std.sys.Fs, FileEvents } {
+    if std.os.target() is .Windows {
+        let folder = s.services.files.folders[index]
+        if FileEvents.ready(folder.handle) == 0 { return true }
+        let raw = std.bytes.Bytes.zeroed(WATCH_BYTES)
+        let out: [u8] = raw.slice_mut(0, WATCH_BYTES)
+        let size = FileEvents.next(folder.handle, mut out)
+        if size == -1 { return false }
+        let served = s.has_servers()
+        if size == -2 {
+            s.work.current = false
+            if !served { return true }
+            // VS Code also drops events here and only logs it.
+            s.output.push("Too many files changed at once in ${folder.path}. Language servers may need a restart. Exclude generated folders with files.watcherExclude.")
+            return true
+        }
+        let text = raw.to_str_range(0, size.to_u64()) ?? { s.work.current = false; return true }
+        let made = Set.new<str>()
+        for record in text.split("\x00") {
+            if record.len() < 2 { continue }
+            let rel = record[1..].clone()
+            let path = clean(join(folder.path, rel))
+            let kind = (record.byte(0) - 48).to_u64()
+            if s.work.current && s.alters_index(path, kind, mut made) { s.work.current = false }
+            if !served { continue }
+            if s.services.files.ignores(path, folder.path) { continue }
+            // A folder changes whenever one of its files does.
+            if kind == 2 && (try std.sys.Fs.lstat(path)).ok() is .Some(st) && st.kind == .Dir { continue }
+            s.services.files.add(path, kind)
+        }
+    }
+    true
+}
+
+// The window owns the watches. Give changes about a quarter of a second to
+// settle, as VS Code does, then tell every server that asked for them.
+fn Workbench.watch_step(mut s: Workbench) needs { std.sys.Fs, FileEvents } {
+    let idle = !s.has_servers()
+    if !s.services.files.available || !s.ls.tick && !idle { return }
+    if s.services.files.due == 0 || idle && !s.services.files.folders.is_empty() && s.watch_bases().is_empty() { s.sync_watches(); s.services.files.due = 18 }
+    s.services.files.due -= 1
+    let i = s.services.files.folders.len()
+    while i > 0 {
+        i -= 1
+        if s.read_watch(i) { continue }
+        let folder = s.services.files.folders.remove(i) ?? continue
+        if std.os.target() is .Windows { FileEvents.close(folder.handle) }
+        s.work.current = false
+    }
+    if s.services.files.changes.is_empty() { return }
+    s.services.files.age += 1
+    if s.services.files.age < 4 { return }
+    s.services.files.age = 0
+    let changes = std.mem.replace(mut s.services.files.changes, Map.new())
+    s.ls.deliver_changes(changes)
+    for n in 0..s.services.parked.len() { s.services.parked[n].deliver_changes(changes) }
+}

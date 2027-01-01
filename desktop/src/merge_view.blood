@@ -301,7 +301,7 @@ fn draw_merge_editor(s: Workbench, tab: Tab, l: Layout, mut p: Surface) {
     for i in 0..tab.model.regions.len() {
         let piece = tab.model.regions[i]
         let line = tab.model.buffer.line_at(piece.start)
-        let h = l.content.h / (tab.model.buffer.lines() + l.rows - 1).to_f32()
+        let h = l.content.h / l.ruler_rows(tab.model.buffer.lines()).to_f32()
         let marker = rect(right - 10.0, l.content.y + (line - 1).to_f32() * h, 5.0, std.f32.max(3.0, h))
         p.box(marker, if piece.answer.pending() { 0xffb400u32 } else { t.secondary })
         p.target(marker, .MergeJump(i))

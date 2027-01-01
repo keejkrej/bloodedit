@@ -241,8 +241,8 @@ fn draw_branches(s: Workbench, l: Layout, mut p: Surface) {
     for i in s.first..stop {
         let c = s.choices[i]
         let active = s.selected == i
-        let ink = if active { 0xffffffu32 } else { t.text }
-        let sub = if active { 0xf3f3f3u32 } else { t.secondary }
+        let ink = if active { t.marks.pick_text } else { t.text }
+        let sub = if active { ink } else { t.secondary }
         let special = c.path.is_empty()
         let first = !special && c.group != group
         if first {
@@ -251,7 +251,7 @@ fn draw_branches(s: Workbench, l: Layout, mut p: Surface) {
             group = c.group.clone()
         }
         let row = rect(field.x, y, field.w, if special { ROW } else { 43.0 })
-        if active { p.box(row, t.accent, 4.0) }
+        if active { p.box(row, t.marks.pick_row, 4.0, t.marks.pick_edge) }
         p.target(row, .Command(i))
         let x = row.x + 8.0
         let icon = if c.action == .DetachBranch { "git-commit" } else if c.action == .GraphHome { "target" }

@@ -252,7 +252,7 @@ fn Workbench.move_highlight(mut s: Workbench, action: Action) {
         destination = list[next % list.len()].lo()
     }
     s.tabs[i].model.select(editor.Selection.at(destination))
-    s.reveal()
+    s.reveal_with(.Outside)
 }
 
 fn HighlightQuery.paint(q: HighlightQuery, mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, active: bool) {

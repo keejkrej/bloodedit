@@ -1,0 +1,122 @@
+namespace bloodedit
+
+fn Workbench.tree_page(s: Workbench) -> u64 {
+    let l = s.dimensions()
+    let room = s.explorer_bottom(l) - l.sidebar.y - 61.0 - s.tree.find.space()
+    std.num.max(1u64, (std.f32.max(1.0, room) / ROW).to_u64())
+}
+
+fn Explorer.show_row(mut tree: Explorer, index: u64) {
+    if index < tree.top { tree.top = index }
+    else if index >= tree.top + tree.page { tree.top = index + 1 - tree.page }
+}
+
+// A row revealed from elsewhere goes to the middle, unless it is in view.
+fn Explorer.center(mut tree: Explorer, index: u64) {
+    if index < tree.top || index >= tree.top + tree.page { tree.top = index.saturating_sub(tree.page / 2) }
+}
+
+fn Explorer.step(tree: Explorer, from: u64, down: bool) -> u64 {
+    let n = tree.rows.len()
+    let at = from
+    while if down { at + 1 < n } else { at > 0 } {
+        at = if down { at + 1 } else { at - 1 }
+        if tree.stops_at(at) { return at }
+    }
+    from
+}
+
+// Page keys go to the edge of the view first, then turn a whole page.
+fn Explorer.turn(tree: Explorer, from: u64, down: bool) -> u64 {
+    let last = tree.rows.len() - 1
+    let edge = if down { std.num.min(last, tree.top + tree.page - 1) } else { tree.top }
+    let to = if from >= tree.top && from < tree.top + tree.page && from != edge { edge }
+        else if down { std.num.min(last, from + tree.page) } else { from.saturating_sub(tree.page) }
+    if tree.stops_at(to) { return to }
+    let next = tree.step(to, down)
+    if next != to { next } else { tree.step(to, !down) }
+}
+
+fn Workbench.explorer_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.side != .Explorer { return false }
+    let letter = if key is .Char { ch } { std.text.lower(glyph(ch)) } else { "" }
+    if mods.cmd && mods.opt && !mods.shift && letter == "f" || key == (ui.KeyIn.F { n: 3 }) && !mods.cmd && !mods.opt && !mods.shift {
+        s.open_tree_find()
+        return true
+    }
+    if mods.shift && mods.opt && !mods.cmd && letter == "f" && s.folder_selected() { s.find_in_folder(); return true }
+    if mods.cmd && !mods.opt && !mods.shift && key == .Left { s.tree.collapse_all(); return true }
+    !mods.cmd && !mods.opt && s.tree_key(key, mods.shift)
+}
+
+// Typing goes to the next row whose name starts with the letters, or that
+// holds all of them together. The letters start over after a pause.
+fn Workbench.tree_type(mut s: Workbench, text: str) {
+    let n = s.tree.rows.len()
+    if s.side != .Explorer || n == 0 || text == " " || text.len() > 64 { return }
+    if s.now_ns >= s.tree.find.typed_at + TYPE_PAUSE { s.tree.find.typed = "" }
+    let delta = if s.tree.find.typed.is_empty() { 1u64 } else { 0u64 }
+    s.tree.find.typed.push(std.text.lower(text))
+    s.tree.find.typed_at = s.now_ns
+    let term = s.tree.find.typed.clone()
+    let start = s.tree.row_of(s.tree.selected) ?? n - 1
+    for i in 0..n {
+        let at = (start + delta + i) % n
+        let name = std.text.lower(s.tree.rows[at].name)
+        if !name.starts_with(term) && (term.len() < 2 || !name.contains(term)) { continue }
+        let path = s.tree.rows[at].path.clone()
+        s.tree.select_one(path)
+        s.tree.center(at)
+        return
+    }
+}
+
+// Collapse what is inside the workspace folders first, then the folders.
+fn Explorer.collapse_all(mut tree: Explorer) needs { std.sys.Fs } {
+    let roots = Set.new<str>()
+    let nested = false
+    if tree.grouped() {
+        for row in tree.rows { if row.open && row.depth == 0 { let _ = roots.insert(row.path.clone()) } else if row.open { nested = true } }
+    }
+    tree.expanded = if nested { move roots } else { Set.new() }
+    tree.refresh()
+    let path = tree.selected.clone()
+    for _ in 0..64u64 {
+        if path.is_empty() { return }
+        if tree.row_of(path) is .Some(i) { tree.select_one(path); tree.show_row(i); return }
+        let up = parent(path)
+        if up == path { return }
+        path = move up
+    }
+}
+
+fn Workbench.folder_selected(s: Workbench) -> bool {
+    if s.tree.selected.is_empty() { return !s.tree.root.is_empty() }
+    for row in s.tree.rows { if row.path == s.tree.selected { break row.dir } } else { false }
+}
+
+fn glob_escape(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        if c == 63 || c == 42 || c == 91 || c == 93 { out.push("["); out.push_char(c); out.push("]") } else { out.push_char(c) }
+    }
+    move out
+}
+
+fn Workbench.find_in_folder(mut s: Workbench) needs { ui.WindowHost } {
+    if s.tree.root.is_empty() { return }
+    let list: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in s.tree.rows {
+        if !s.tree.is_chosen(row.path) { continue }
+        let folder = if row.dir { row.path.clone() } else { parent(row.path) }
+        let rel = s.tree.relative(folder).replace("\\", "/")
+        if !rel.is_empty() && seen.insert(rel.clone()) { list.push("./${glob_escape(rel)}") }
+    }
+    s.filter = std.text.join(list, ", ")
+    s.work.details = true
+    s.work.open_only = false
+    let term = s.work.needle.clone()
+    s.pick(.WorkspaceSearch, term)
+    s.prompt.select_all()
+}

@@ -16,7 +16,7 @@ fn Workbench.context_items(s: Workbench, group: u64) -> Vec<Choice> {
             if a == .CompareSelected && pair { list.push(item("Compare Selected", .ComparePair)); continue }
             if folder && (a == .OpenSide || a == .ReopenWith || a == .SelectCompare ||
                 a == .CompareSelected || a == .SearchName || a == .OpenTimeline) { continue }
-            if !folder && (a == .NewFile || a == .NewFolder || a == .Collapse || a == .Refresh || a == .Paste) { continue }
+            if !folder && (a == .NewFile || a == .NewFolder || a == .Collapse || a == .Refresh || a == .Paste || a == .FindInFolder) { continue }
             if s.tree.selected.is_empty() && (a == .Cut || a == .Copy || a == .Rename || a == .Trash) { continue }
             if a == .CompareSelected && (s.compare_selection.is_empty() || same_path(s.compare_selection, s.tree.selected)) { continue }
         }
@@ -26,8 +26,7 @@ fn Workbench.context_items(s: Workbench, group: u64) -> Vec<Choice> {
                 a == .CopyWindow || a == .RevealExplorer || a == .SearchName || a == .ReopenWith) { continue }
             if a == .Pin && tab.pinned { list.push(item("Unpin", .Pin, choice.shortcut)); continue }
         }
-        if group == 9 && s.has_file() && s.tabs[s.active].readonly &&
-            (a == .Cut || a == .Paste || a == .RenameSymbol || a == .QuickFix || a == .OrganizeImports || a == .Format) { continue }
+        if (group == 9 || group == 35) && !s.editor_entry(a) { continue }
         list.push(choice.clone())
     }
     move list
@@ -42,16 +41,26 @@ fn Workbench.close_saved(mut s: Workbench) needs { std.sys.Fs } {
     }
 }
 
-fn Workbench.open_to_side(mut s: Workbench, path: str) needs { std.sys.Fs } {
+fn Workbench.open_to_side(mut s: Workbench, path: str, tab: Option<u64> = .None) needs { std.sys.Fs } {
     let initial = s.active
     let has_file = s.has_file()
     let split = s.split.is_some()
+    let count = s.tabs.len()
     if split { s.other_group() }
-    if !s.open_file(path) {
+    if tab is .Some(i) { s.activate(i) }
+    else if !s.open_file(path) {
         if split { s.other_group() }
         return
     }
-    if has_file && !split { s.create_group(initial, true) }
+    if has_file && !split {
+        s.create_group(initial, true)
+        let i = s.active
+        if i != initial && s.tabs.len() == count && s.split.is_some() {
+            // It was already open and stays in the first group as well.
+            s.tabs[i].assign_group(false)
+            s.tabs[i].focus_view(true)
+        }
+    }
     s.reveal()
 }
 

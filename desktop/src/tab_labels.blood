@@ -1,0 +1,168 @@
+namespace bloodedit
+
+const UI_ITALIC: u8 = 23
+const FOLDER_SIZE: f32 = 11.7
+const FOLDER_GAP: f32 = 6.5
+
+// Give files of the same name in one group the shortest folder that tells
+// them apart (workbench.editor.labelFormat: default).
+fn Workbench.label_folders(mut s: Workbench) -> Vec<str> {
+    let folders: Vec<str> = []
+    for _ in s.tabs { folders.push("") }
+    for right in [false, true] {
+        let group = s.group_members(right)
+        for i in 0..group.len() {
+            let name = s.tabs[group[i]].name
+            if !named_file(s.tabs[group[i]]) || i > 0 && s.same_named(group[0..i], name) > 0 { continue }
+            let same: Vec<u64> = []
+            for j in i..group.len() { if named_file(s.tabs[group[j]]) && s.tabs[group[j]].name == name { same.push(group[j]) } }
+            if same.len() < 2 { continue }
+            let paths: Vec<str> = []
+            for tab in same { paths.push(native_path(s.quick_folder(s.tabs[tab].path))) }
+            if repeated(paths) {
+                paths.clear()
+                for tab in same { paths.push(native_path(parent(s.tabs[tab].path))) }
+            }
+            let labels = shorten_paths(paths, path_separator())
+            for j in 0..same.len() { folders[same[j]] = labels[j].clone() }
+        }
+    }
+    move folders
+}
+
+fn named_file(tab: Tab) -> bool {
+    !tab.path.is_empty() && tab.comparison.is_none() && tab.merge.is_none() && tab.markdown.is_none()
+}
+
+fn Workbench.same_named(s: Workbench, tabs: [u64], name: str) -> u64 {
+    let count: u64 = 0
+    for i in tabs { if named_file(s.tabs[i]) && s.tabs[i].name == name { count += 1 } }
+    count
+}
+
+fn path_separator() -> str { if std.os.target() is .Windows { "\\" } else { "/" } }
+
+fn native_path(path: str) -> str { if std.os.target() is .Windows { path.replace("/", "\\") } else { path.clone() } }
+
+fn repeated(paths: [str]) -> bool {
+    for i in 1..paths.len() { for j in 0..i { if paths[i] == paths[j] { return true } } }
+    false
+}
+
+// The first shortest run of segments that no other folder contains.
+fn shorten_paths(paths: [str], sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in 0..paths.len() {
+        let path = paths[index]
+        if path.is_empty() { out.push(".$sep"); continue }
+        let prefix = if path.starts_with("\\\\") { "\\\\" } else if path.starts_with(sep) { "$sep" } else { "" }
+        let parts: Vec<str> = []
+        for part in path[prefix.len()..].clone().split(sep) { parts.push(part.clone()) }
+        out.push(unique_part(paths, index, parts, prefix, sep) ?? path.clone())
+    }
+    move out
+}
+
+fn unique_part(paths: [str], index: u64, parts: [str], prefix: str, sep: str) -> Option<str> {
+    for size in 1..parts.len() + 1 {
+        for back in 0..parts.len() - size + 1 {
+            let start = parts.len() - size - back
+            let part = join_parts(parts[start..start + size], sep)
+            if taken(paths, index, part, start, start + size == parts.len(), sep) { continue }
+            let first = start
+            let text = ""
+            if parts[0].ends_with(":") || !prefix.is_empty() {
+                if first == 1 { first = 0; part = "${parts[0]}$sep$part" }
+                text = if first > 0 { "$prefix${parts[0]}$sep" } else { prefix.clone() }
+            }
+            if first > 0 { text.push("…$sep") }
+            text.push(part)
+            if start + size < parts.len() { text.push("$sep…") }
+            return .Some(move text)
+        }
+    }
+    .None
+}
+
+fn taken(paths: [str], index: u64, part: str, start: u64, last: bool, sep: str) -> bool {
+    let nested = "$sep$part"
+    for i in 0..paths.len() {
+        if i == index || !paths[i].contains(part) { continue }
+        if !last || paths[i].ends_with(if start > 0 && paths[i].contains(sep) { nested[0..] } else { part }) { return true }
+    }
+    false
+}
+
+fn join_parts(parts: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { if i > 0 { out.push(sep) }; out.push(parts[i]) }
+    move out
+}
+
+fn Workbench.tab_face(s: Workbench, tab: Tab) -> u8 { if tab.preview && s.italic_font { UI_ITALIC } else { ui.FACE_REGULAR } }
+
+fn Workbench.measure_tabs(mut s: Workbench, mut meter: TextMeter) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let folders = s.label_folders()
+    for i in 0..s.tabs.len() {
+        let face = s.tab_face(s.tabs[i])
+        if s.tabs[i].measured_label == s.tabs[i].name && s.tabs[i].measured_face == face && s.tabs[i].folder == folders[i] { continue }
+        let name = s.tabs[i].name.clone()
+        s.tabs[i].label_width = meter.measure(name, 13.0, face)
+        s.tabs[i].folder_width = meter.measure(folders[i], FOLDER_SIZE, face)
+        s.tabs[i].folder = folders[i].clone()
+        s.tabs[i].measured_label = move name
+        s.tabs[i].measured_face = face
+        changed = true
+    }
+    changed
+}
+
+fn draw_tab_label(s: Workbench, tab: Tab, at: ui.Rect, ink: u32, ground: u32, mut p: Surface) {
+    let face = s.tab_face(tab)
+    if tab.folder.is_empty() || tab.measured_label != tab.name { p.text(at, tab.name, ink, 13.0, face); return }
+    let width = std.f32.min(at.w, tab.label_width + 2.0)
+    p.text(rect(at.x, at.y, width, at.h), tab.name, ink, 13.0, face)
+    let x = tab.label_width + FOLDER_GAP
+    // One pixel lower: the smaller text shares the baseline of the name.
+    p.text(rect(at.x + x, at.y + 1.0, at.w - x, at.h), tab.folder, mix_rgb(ink, ground, if p.t.light { 242 } else { 178 }), FOLDER_SIZE, face)
+}
+
+test "tabs of the same name show the shortest folder that differs" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        assert shorten_paths(["a", "b"], "\\") == ["a", "b"]
+        assert shorten_paths(["a\\b\\c", "d\\b\\e"], "\\") == ["…\\c", "…\\e"]
+        assert shorten_paths(["a\\b\\c", "d\\b\\c"], "\\") == ["a\\…", "d\\…"]
+        assert shorten_paths(["a\\b", "a\\b\\c"], "\\") == ["…\\b", "…\\c"]
+        assert shorten_paths(["", "src"], "/") == ["./", "src"]
+        assert shorten_paths(["C:\\x\\lib\\y", "C:\\x\\test\\y"], "\\") == ["C:\\…\\lib\\…", "C:\\…\\test\\…"]
+        assert shorten_paths(["/a/x", "/b/x"], "/") == ["/a/…", "/b/…"]
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tree.root = "C:/work"
+        for path in ["C:/work/src/a/mod.rs", "C:/work/src/b/mod.rs", "C:/work/lib.rs", "C:/work/mod.rs"] { s.tabs.push(Tab.fresh(base(path), path)) }
+        assert s.measure_labels() && !s.measure_labels()
+        let sep = path_separator()
+        assert s.tabs[0].folder == "…${sep}a" && s.tabs[1].folder == "…${sep}b" && s.tabs[2].folder.is_empty() && s.tabs[3].folder == ".$sep"
+        assert s.tab_size_for(0) > tab_width(s.tabs[0]) + s.tabs[0].folder_width
+        s.italic_font = true
+        s.tabs[2].preview = true
+        assert s.measure_labels()
+        let paint = Surface { t: theme(false), hover: .None }
+        paint.next()
+        draw_group_tabs(s, s.dimensions(), false, mut paint)
+        let folder = false
+        let italic = false
+        for layer in paint.layers {
+            for run in layer.runs {
+                if run.text == "…${sep}a" { folder = true }
+                if run.text == "lib.rs" { italic = run.mark.font.face == UI_ITALIC }
+            }
+        }
+        assert folder && italic
+        // Closing one of the files removes the folder again.
+        let _ = s.tabs.remove(3)?
+        let _ = s.tabs.remove(1)?
+        s.active = 0
+        assert s.measure_labels() && s.tabs[0].folder.is_empty()
+    }
+}

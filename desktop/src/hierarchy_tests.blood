@@ -1,0 +1,368 @@
+namespace bloodedit
+
+fn tree_reply(mut s: Workbench, i: u64, body: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let id = s.trees[i].id
+    let message = std.json.Value.parse("{\"id\":$id,$body}") ?? return false
+    s.receive_language(message)
+}
+
+fn wire_call(path: str, name: str, line: u64, from: u64, data: str = "1") -> str {
+    let uri = std.json.encode(file_uri(path))
+    let to = from + name.len()
+    let range = "{\"start\":{\"line\":$line,\"character\":$from},\"end\":{\"line\":$line,\"character\":$to}}"
+    "{\"name\":\"$name\",\"kind\":12,\"detail\":\"\",\"uri\":$uri,\"range\":$range,\"selectionRange\":$range,\"data\":$data}"
+}
+
+fn wire_site(line: u64, from: u64, to: u64) -> str {
+    "{\"start\":{\"line\":$line,\"character\":$from},\"end\":{\"line\":$line,\"character\":$to}}"
+}
+
+fn last_sent(s: Workbench) -> str { s.ls.transport.out[s.ls.transport.out.len() - 1].clone() }
+
+fn hierarchy_workspace(root: str) -> Workbench needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.write(join(root, "a.ts"), b"export function answer() {}\nexport function twice() { answer(); answer(); }\n")?
+    std.sys.Fs.write(join(root, "b.ts"), b"import { answer } from './a.js';\nfunction caller() { answer(); }\n")?
+    let s = Workbench { width: 1280.0, height: 800.0 }
+    s.folder(root)
+    assert s.open_file(join(root, "a.ts"))
+    s.tabs[0].model.goto(editor.Position { line: 1, column: 19 })
+    s.ls = lookup_client(root, "\"referencesProvider\":true,\"implementationProvider\":true,\"callHierarchyProvider\":true")
+    s.ls.sync(s.tabs.view_of())
+    move s
+}
+
+test "Find All References fills the side view, steps with F4, dismisses rows and keeps a history" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-find-refs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = hierarchy_workspace(root)?
+        let a = join(root, "a.ts")
+        let b = join(root, "b.ts")
+        s.on_key(.F { n: 12 }, ui.Mods { shift: true, opt: true })
+        assert s.side == .References && s.refs.waiting && s.trees.len() == 1
+        let _ = s.tree_step()
+        assert last_sent(s).contains("textDocument/references") && last_sent(s).contains("\"includeDeclaration\":true")
+        // Reading on must not cancel the search.
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 1 })
+        let outside = "{\"uri\":\"http://example.com/x.ts\",\"range\":${wire_site(0, 0, 1)}}"
+        let list = "[${wire_location(b, 1, 20, 26)},${wire_location(b, 0, 9, 15)},${wire_location(a, 1, 26, 32)},${wire_location(a, 0, 16, 22)},${wire_location(a, 0, 16, 22)},${wire_location(b, 90, 0, 3)},$outside]"
+        assert tree_reply(mut s, 0, "\"result\":$list")
+        assert !s.refs.waiting && s.refs.list.results.len() == 5 && s.refs.list.matched == 2
+        assert s.refs.summary() == "5 results in 2 files"
+        // The file searched from is open, with the origin selected.
+        assert s.refs.list.rows.len() == 4 && s.refs.list.cursor == 1 && s.refs.list.highlight
+        assert s.refs.list.results[1].title == "export function twice() { answer(); answer(); }" && s.refs.list.results[1].length == 6
+        assert s.refs.list.results[4].title == "91:1" && s.refs.list.results[4].length == 0
+        s.on_key(.F { n: 4 }, ui.Mods {})
+        assert s.tabs[s.active].model.position() == (editor.Position { line: 2, column: 27 }) && s.tabs[s.active].model.primary().empty()
+        s.on_key(.F { n: 4 }, ui.Mods {})
+        assert s.tabs[s.active].path == b && s.tabs[s.active].model.position().line == 1
+        s.on_key(.F { n: 4 }, ui.Mods { shift: true })
+        assert s.tabs[s.active].path == a
+        let area = s.dimensions().sidebar
+        s.hover = .ReferenceRow(1)
+        let scene = render(s, s.dimensions())
+        assert scene.hit(area.x + area.w - 12.0, area.y + 59.0 + ROW * 1.5) == .DismissReference(1)
+        s.command(.DismissReference(1))
+        assert s.refs.list.results.len() == 4 && s.refs.list.matched == 2
+        s.command(.DismissReference(0))
+        assert s.refs.list.results.len() == 3 && s.refs.list.matched == 1 && s.refs.list.results[0].path == b
+        s.command(.FindImplementations)
+        let _ = s.tree_step()
+        assert last_sent(s).contains("textDocument/implementation") && s.refs.heading() == "Implementations"
+        assert tree_reply(mut s, 0, "\"result\":null")
+        assert s.refs.summary() == "No results." && s.refs.past.len() == 2
+        s.command(.ClearReferences)
+        assert s.refs.past.len() == 2 && s.refs.past[1].anchor.word == "answer"
+        let history = render(s, s.dimensions())
+        assert history.hit(area.x + 60.0, area.y + 81.0 + ROW * 1.5) == .PastReference(1)
+        s.command(.ReferenceHistory)
+        assert s.mode == .ReferenceHistory && s.choices.len() == 2 && s.choices[1].title == "answer" && s.choices[1].detail == "a.ts • references"
+        s.accept(1)
+        // The symbol moved down since the first search.
+        assert s.refs.kind == .References && s.refs.past.len() == 2 && s.refs.past[0].kind == .References
+        let i = s.peek_tab(a) ?? s.tabs.len()
+        s.activate(i)
+        s.tabs[i].model.goto(editor.Position {})
+        s.on_text("// a\n// b\n")
+        let _ = s.tree_step()
+        assert last_sent(s).contains("{\"line\":2,\"character\":16}")
+        s.command(.ClearReferences)
+        s.command(.ClearReferenceHistory)
+        assert s.refs.past.is_empty() && s.trees[0].canceled
+        let _ = s.tree_step()
+        assert s.trees.is_empty() && last_sent(s).contains("cancelRequest")
+    }
+}
+
+test "references without a provider come from the workspace or the file and say that they are text" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-text-refs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "a.blood"), b"namespace a\nfn answer() -> u64 { 42 }\n")?
+        std.sys.Fs.write(join(root, "b.blood"), b"namespace a\nfn other() -> u64 { answer() }\n")?
+        std.sys.Fs.write(join(root, "c.py"), b"x = 1\n# x\ny = x\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.blood"))
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 5 })
+        s.command(.FindReferences)
+        assert s.word_refs.panel && s.refs.waiting
+        s.on_key(.Down, ui.Mods {})
+        s.cancel()
+        for _ in 0..60u64 { if !s.index_busy() { break }; s.advance_index() }
+        assert !s.refs.waiting && s.refs.summary() == "2 text matches in 2 files" && s.mode == .Normal
+        assert s.open_file(join(root, "c.py"))
+        s.command(.FindReferences)
+        assert s.refs.summary() == "2 text matches in 1 file" && s.refs.list.results[1].pos.line == 3
+        s.command(.CallHierarchy)
+        assert s.refs.kind == .References && s.notifications.items[s.notifications.items.len() - 1].contains("call hierarchies")
+    }
+}
+
+test "a references request retries while indexing, follows edits, and fails with its server" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-late-refs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = hierarchy_workspace(root)?
+        s.ls.ready = false
+        s.command(.FindReferences)
+        let _ = s.tree_step()
+        assert s.trees[0].id == 0 && last_sent(s).contains("didOpen")
+        s.ls.ready = true
+        s.ls.work.push(LanguageWork { token: "1", title: "Indexing" })
+        let _ = s.tree_step()
+        let first = s.trees[0].id
+        assert first >= FIRST_TREE_REQUEST && !tree_reply(mut s, 0, "\"result\":[]")
+        assert s.trees[0].id == 0 && s.trees[0].delay == 2 && s.refs.waiting
+        s.ls.work.clear()
+        for _ in 0..3u64 { let _ = s.tree_step() }
+        assert s.trees[0].id > first
+        s.tabs[0].model.goto(editor.Position {})
+        s.on_text("//\n")
+        assert !tree_reply(mut s, 0, "\"result\":[]")
+        let _ = s.tree_step()
+        assert last_sent(s).contains("{\"line\":1,\"character\":16}")
+        // A newer search wins over the answer to an older one.
+        let old = s.trees[0].id
+        s.command(.FindImplementations)
+        assert !s.receive_language(std.json.Value.parse("{\"id\":$old,\"result\":[]}")?)
+        assert s.refs.waiting && s.refs.kind == .Implementations
+        let client = std.mem.replace(mut s.ls, LanguageClient {})
+        s.discard_server_data(client)
+        assert !s.refs.waiting && s.refs.error == "The language server stopped before it answered." && s.trees.is_empty()
+    }
+}
+
+test "the call hierarchy side view expands lazily, follows recursion and changes direction" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-calls")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = hierarchy_workspace(root)?
+        let a = join(root, "a.ts")
+        let b = join(root, "b.ts")
+        s.command(.CallHierarchy)
+        let _ = s.tree_step()
+        assert last_sent(s).contains("textDocument/prepareCallHierarchy")
+        assert tree_reply(mut s, 0, "\"result\":[${wire_call(a, "answer", 0, 16, "{\"key\":7}")}]")
+        assert s.refs.calls.rows.len() == 1 && s.refs.calls.nodes[0].branch == .Loading
+        let _ = s.tree_step()
+        assert last_sent(s).contains("callHierarchy/incomingCalls") && last_sent(s).contains("{\"key\":7}")
+        let twice = "{\"from\":${wire_call(a, "twice", 1, 16)},\"fromRanges\":[${wire_site(1, 36, 42)},${wire_site(1, 26, 32)}]}"
+        let caller = "{\"from\":${wire_call(b, "caller", 1, 9)},\"fromRanges\":[${wire_site(1, 20, 26)}]}"
+        assert tree_reply(mut s, 0, "\"result\":[$caller,$twice,{\"from\":{\"name\":\"bad\"}}]")
+        assert s.refs.calls.rows.len() == 3 && s.refs.calls.nodes[1].name == "twice" && s.refs.heading() == "Callers Of"
+        assert s.trees.is_empty()
+        // Going to a caller stops at its first call.
+        s.command(.CallRow(1))
+        assert s.tabs[s.active].model.position() == (editor.Position { line: 2, column: 27 })
+        s.on_key(.F { n: 4 }, ui.Mods {})
+        assert s.tabs[s.active].path == b && s.tabs[s.active].model.position() == (editor.Position { line: 2, column: 21 })
+        // The caller calls itself. It opens again under itself, and only on demand.
+        s.command(.CallToggle(2))
+        let _ = s.tree_step()
+        let again = "{\"from\":${wire_call(b, "caller", 1, 9)},\"fromRanges\":[${wire_site(1, 20, 26)}]}"
+        assert tree_reply(mut s, 0, "\"result\":[$again]")
+        assert s.refs.calls.rows.len() == 4 && s.refs.calls.nodes[3].depth == 2 && s.refs.calls.nodes[3].branch == .Fresh && s.trees.is_empty()
+        let sent = s.ls.transport.out.len()
+        s.command(.CallToggle(2))
+        s.command(.CallToggle(2))
+        let _ = s.tree_step()
+        assert s.refs.calls.rows.len() == 4 && s.ls.transport.out.len() == sent
+        s.on_key(.Right, ui.Mods {})
+        s.on_key(.Right, ui.Mods {})
+        let _ = s.tree_step()
+        assert s.trees.len() == 1 && s.refs.calls.nodes[3].branch == .Loading
+        s.command(.CallDirection(true))
+        assert s.refs.heading() == "Calls From" && s.refs.calls.rows.len() == 1
+        let _ = s.tree_step()
+        assert last_sent(s).contains("callHierarchy/outgoingCalls") && s.trees.len() == 1
+        assert tree_reply(mut s, 0, "\"error\":{\"code\":-32603,\"message\":\"no program\"}")
+        assert !s.refs.calls.nodes[0].open && s.refs.calls.nodes[0].branch == .Fresh
+        assert s.notifications.items[s.notifications.items.len() - 1] == "no program"
+        // A stale position is not sent to the server.
+        let i = s.peek_tab(a) ?? s.tabs.len()
+        s.activate(i)
+        s.tabs[i].model.goto(editor.Position {})
+        s.on_text("//\n")
+        s.command(.CallToggle(0))
+        assert s.trees.is_empty() && s.notifications.items[s.notifications.items.len() - 1].contains("Refresh")
+        s.command(.RefreshReferences)
+        let _ = s.tree_step()
+        assert last_sent(s).contains("{\"line\":1,\"character\":16}") && s.refs.calls.outgoing
+        assert tree_reply(mut s, 0, "\"result\":null")
+        assert s.refs.summary() == "No results."
+        s.command(.CallHierarchy)
+        s.command(.DismissCall(0))
+        assert s.refs.calls.rows.is_empty()
+    }
+}
+
+test "the call hierarchy peek previews calls, toggles with Shift Alt H and leaves on Enter" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-call-peek")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = hierarchy_workspace(root)?
+        let a = join(root, "a.ts")
+        let b = join(root, "b.ts")
+        let toggle = ui.Mods { shift: true, opt: true }
+        s.on_key(.Char { ch: 104 }, toggle)
+        assert s.mode == .References && s.peek.calls.title() == "Loading..."
+        let _ = render(s, s.dimensions())
+        let _ = s.tree_step()
+        let answer = wire_call(a, "answer", 0, 16)
+        assert tree_reply(mut s, 0, "\"result\":[$answer]")
+        let _ = s.tree_step()
+        let twice = "{\"from\":${wire_call(a, "twice", 1, 16)},\"fromRanges\":[${wire_site(1, 26, 32)},${wire_site(1, 36, 42)}]}"
+        let caller = "{\"from\":${wire_call(b, "caller", 1, 9)},\"fromRanges\":[${wire_site(1, 20, 26)}]}"
+        assert tree_reply(mut s, 0, "\"result\":[$twice,$caller]")
+        assert s.peek.calls.title() == "Callers of 'answer'" && s.peek.calls.cursor == 1 && s.choices.len() == 2
+        s.on_key(.Down, ui.Mods {})
+        assert s.choices.len() == 1 && s.choices[0].path == b && s.peek.display.is_some() && s.tabs.len() == 1
+        let l = s.dimensions()
+        let r = s.peek_area(l)
+        let scene = render(s, l)
+        assert scene.hit(r.x + r.w - 40.0, r.y + 5.0) == .CallDirection(true)
+        assert scene.hit(s.peek_divider(r) + 90.0, r.y + s.location_zone(l).header + 1.0 + ROW * 1.5) == .CallRow(1)
+        s.pointer(.CallToggle(1), 0.0, 0.0, 1, ui.Mods {}, .Left)
+        assert s.trees.len() == 1 && s.mode == .References
+        s.on_key(.Char { ch: 104 }, toggle)
+        assert s.peek.calls.outgoing && s.peek.calls.title() == "Calls from 'answer'"
+        let _ = s.tree_step()
+        assert tree_reply(mut s, 0, "\"result\":[]")
+        assert s.peek.calls.note == "No calls from 'answer'"
+        s.on_key(.Char { ch: 104 }, toggle)
+        let _ = s.tree_step()
+        assert tree_reply(mut s, 0, "\"result\":[$twice,$caller]")
+        assert s.peek.calls.note.is_empty() && s.peek.calls.rows.len() == 3
+        // Refocus starts again from the selected function.
+        s.on_key(.Enter, ui.Mods { shift: true })
+        assert s.mode == .References && s.peek.calls.title() == "Callers of 'twice'" && s.tabs[0].model.position().line == 2
+        let _ = s.tree_step()
+        assert last_sent(s).contains("incomingCalls") && last_sent(s).contains("twice")
+        assert tree_reply(mut s, 0, "\"result\":[$caller]")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.mode == .Normal && s.tabs[s.active].path == b && s.tabs[s.active].model.selected() == "caller"
+        // Closing the peek cancels what it asked for.
+        s.activate(0)
+        s.on_key(.Char { ch: 104 }, toggle)
+        let _ = s.tree_step()
+        let id = s.trees[0].id
+        s.on_key(.Escape, ui.Mods {})
+        assert s.mode == .Normal && !s.receive_language(std.json.Value.parse("{\"id\":$id,\"result\":[$answer]}")?)
+        assert s.mode == .Normal && !s.peek.calls.active
+    }
+}
+
+fn settle_trees(mut s: Workbench, mut server: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    for _ in 0..700u64 {
+        let _ = s.pump_language(mut server, 60000000)
+        if s.trees.is_empty() { return }
+    }
+}
+
+// Two files, so that callers and references are found beyond the open one.
+fn call_with_provider(id: str, first: (str, str), second: (str, str), at: editor.Position)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, FileMoves, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(home) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Set BLOODEDIT_TEST_LSP_HOME to a profile with language-servers.json"); return }
+    let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-live-calls")?
+    defer { std.sys.Fs.remove_tree(root) ?? () }
+    let a = join(root, first.0)
+    let b = join(root, second.0)
+    std.sys.Fs.write(a, std.bytes.of_str(first.1))?
+    std.sys.Fs.write(b, std.bytes.of_str(second.1))?
+    if id == "typescript" { std.sys.Fs.write(join(root, "tsconfig.json"), b"{}")? }
+    if id == "rust" {
+        std.sys.Fs.write(join(root, "Cargo.toml"), std.bytes.of_str("[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n"))?
+    }
+    let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+    s.folder(root)
+    assert s.open_file(a)
+    let server: Option<std.sys.IoChild> = .None
+    defer end_child(move server)
+    s.command(.LanguageStart)
+    drive_client(mut s, mut server)
+    assert s.ls.ready && s.ls.supports(.CallHierarchy)
+    s.tabs[0].model.goto(at)
+    for _ in 0..12u64 {
+        s.command(.FindReferences)
+        settle_trees(mut s, mut server)
+        if s.refs.list.matched == 2 { break }
+        let _ = s.pump_language(mut server, 500000000)
+    }
+    assert s.refs.list.matched == 2 && s.refs.list.results.len() >= 3 && s.refs.error.is_empty()
+    assert same_path(s.refs.list.results[s.refs.list.rows[s.refs.list.cursor].index].path, a)
+    s.command(.CallHierarchy)
+    settle_trees(mut s, mut server)
+    // Preparing the root also asks for its callers.
+    assert s.refs.calls.nodes.len() == 2 && s.refs.calls.nodes[0].name == "answer" && s.refs.calls.nodes[1].name == "twice"
+    assert same_path(s.refs.calls.nodes[1].path, b) && s.refs.calls.nodes[1].sites.len() == 2
+    // Its file has no editor. The server still knows who calls it.
+    assert s.tabs.len() == 1
+    s.command(.CallToggle(1))
+    settle_trees(mut s, mut server)
+    assert s.refs.calls.nodes.len() == 3 && s.refs.calls.nodes[2].name == "result"
+    s.command(.PeekCalls)
+    settle_trees(mut s, mut server)
+    assert s.peek.calls.rows.len() == 2 && s.choices.len() == 2 && s.peek.display.is_some()
+    s.on_key(.Enter, ui.Mods {})
+    assert same_path(s.tabs[s.active].path, b) && s.tabs[s.active].model.selected() == "twice"
+    s.command(.PeekCalls)
+    s.command(.CallDirection(true))
+    s.on_key(.Char { ch: 104 }, ui.Mods { shift: true, opt: true })
+    settle_trees(mut s, mut server)
+    assert s.peek.calls.outgoing && s.peek.calls.nodes[s.peek.calls.rows[1]].name == "answer"
+    s.cancel()
+    // Run the first search again after its editor was closed.
+    s.close_tab(s.peek_tab(a) ?? 0, true)
+    s.command(.RerunReference(1))
+    settle_trees(mut s, mut server)
+    assert s.refs.kind == .References && s.refs.list.matched == 2 && same_path(s.ls.visit, a)
+    let _ = s.pump_language(mut server)
+    assert s.ls.visit.is_empty()
+}
+
+test "installed typescript server finds references and callers across files" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        call_with_provider("typescript", ("answer.ts", "export function answer(): number { return 42; }\n"),
+            ("calls.ts", "import { answer } from './answer';\nexport function twice(): number { return answer() + answer(); }\nexport function result(): number { return twice(); }\n"),
+            editor.Position { line: 1, column: 19 })?
+    }
+}
+
+test "installed python server finds references and callers across files" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        call_with_provider("python", ("answer.py", "def answer() -> int:\n    return 42\n"),
+            ("calls.py", "from answer import answer\n\ndef twice() -> int:\n    return answer() + answer()\n\ndef result() -> int:\n    return twice()\n"),
+            editor.Position { line: 1, column: 7 })?
+    }
+}
+
+@timeout(ms: 90000)
+test "installed rust server finds references and callers across files" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        call_with_provider("rust", ("lib.rs", "mod calls;\npub fn answer() -> u64 { 42 }\n"),
+            ("calls.rs", "use crate::answer;\npub fn twice() -> u64 { answer() + answer() }\npub fn result() -> u64 { twice() }\n"),
+            editor.Position { line: 2, column: 10 })?
+    }
+}

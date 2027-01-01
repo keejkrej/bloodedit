@@ -1,0 +1,241 @@
+namespace bloodedit
+
+// What the caret did during one message, from any source. The rules come from
+// EditorPaneSelectionChangeEvent in textEditorPane.ts, historyService.ts and
+// cursorUndo.ts: a move of ten lines is a navigation entry, and every new
+// selection of an unchanged document can be undone on its own.
+const FAR_LINES: u64 = 10
+const CURSOR_STEPS: u64 = 50
+
+struct CaretState {
+    document: u64 = 0
+    path: str = ""
+    right: bool = false
+    version: u64 = 0
+    travels: u64 = 0
+    steps: u64 = 0
+    line: u64 = 0
+    pos: editor.Position = editor.Position {}
+    selections: Vec<editor.Selection> = []
+    view: ViewState = ViewState {}
+}
+
+struct CursorStep { selections: Vec<editor.Selection>, view: ViewState }
+
+struct CursorHistory {
+    past: Vec<CursorStep> = []
+    next: Vec<CursorStep> = []
+    version: u64 = 0
+    // Counts undo and redo, which must not record themselves.
+    serial: u64 = 0
+}
+
+fn caret_commands(mut list: Vec<Choice>, keys: bool) {
+    list.push(item("Go to Last Edit Location", .LastEdit, "Ctrl+K Ctrl+Q"))
+    list.push(item("Cursor Undo", .CursorUndo, "Ctrl+U"))
+    list.push(item("Set Selection Anchor", .SetAnchor, "Ctrl+K Ctrl+B"))
+    list.push(item("Select from Anchor to Cursor", .SelectAnchor, "Ctrl+K Ctrl+K"))
+    list.push(item("Cancel Selection Anchor", .CancelAnchor, "Escape"))
+    list.push(item("Find Next Selection", .NextSelection, "Ctrl+F3"))
+    list.push(item("Find Previous Selection", .PreviousSelection, "Ctrl+Shift+F3"))
+    list.push(item("Change All Occurrences", .ChangeAll, "Ctrl+F2"))
+    if keys { return }
+    list.push(item("Cursor Redo", .CursorRedo))
+    list.push(item("Go to Selection Anchor", .GoAnchor))
+}
+
+fn Workbench.caret_state(mut s: Workbench) -> CaretState {
+    if !s.has_file() { return CaretState {} }
+    let i = s.active
+    let document = s.doc_key(i)
+    let tab = s.tabs[i]
+    CaretState {
+        document, path: tab.path.clone(), right: s.right, version: tab.model.version
+        travels: s.travels, steps: tab.cursors.serial
+        line: tab.model.buffer.line_at(tab.model.primary().lo()), pos: tab.model.position()
+        selections: tab.model.selections.clone(), view: tab.view()
+    }
+}
+
+fn Workbench.track_caret(mut s: Workbench, move before: CaretState) {
+    if before.document == 0 || !s.has_file() { return }
+    let now = s.caret_state()
+    let same = now.document == before.document
+    let far = std.num.max(now.line, before.line) - std.num.min(now.line, before.line) >= FAR_LINES
+    if now.travels == before.travels && (!same || far) {
+        s.push_spot(Spot { path: before.path.clone(), pos: before.pos, document: before.document })
+    }
+    if !same || now.right != before.right || now.steps != before.steps { return }
+    let i = s.active
+    if now.version != before.version { s.tabs[i].cursors = CursorHistory { serial: now.steps }; return }
+    if now.selections == before.selections { return }
+    if s.tabs[i].cursors.version != now.version { s.tabs[i].cursors.past.clear() }
+    s.tabs[i].cursors.version = now.version
+    s.tabs[i].cursors.next.clear()
+    s.tabs[i].cursors.past.push(CursorStep { selections: move before.selections, view: before.view })
+    if s.tabs[i].cursors.past.len() > CURSOR_STEPS { s.tabs[i].cursors.past.drop_front(1) }
+}
+
+fn Workbench.cursor_undo(mut s: Workbench, redo: bool) {
+    if !s.has_file() || s.focus_tree || s.in_diff() { return }
+    let i = s.active
+    if s.tabs[i].cursors.version != s.tabs[i].model.version { s.tabs[i].cursors = CursorHistory {}; return }
+    let step = if redo { s.tabs[i].cursors.next.pop() ?? return } else { s.tabs[i].cursors.past.pop() ?? return }
+    let current = CursorStep { selections: s.tabs[i].model.selections.clone(), view: s.tabs[i].view() }
+    if redo { s.tabs[i].cursors.past.push(move current) } else { s.tabs[i].cursors.next.push(move current) }
+    s.tabs[i].cursors.serial += 1
+    s.tabs[i].model.select(step.selections[0])
+    for k in 1..step.selections.len() { let _ = s.tabs[i].model.add_cursor(step.selections[k]) }
+    let opened = false
+    for sel in step.selections {
+        for at in [sel.anchor, sel.caret] {
+            let line = s.tabs[i].model.buffer.line_at(at)
+            if s.tabs[i].unfold_line(line) { opened = true }
+        }
+    }
+    s.tabs[i].set_view(step.view)
+    if opened { s.reveal(); return }
+    s.follow_outline()
+}
+
+fn Workbench.push_spot(mut s: Workbench, move spot: Spot) {
+    if spot.document == 0 { return }
+    let count = s.location.len()
+    if count > 0 && s.location[count - 1].same(spot) { return }
+    s.location.push(move spot)
+    if count >= 200 { s.location.drop_front(1) }
+    s.future.clear()
+}
+
+fn Spot.same(a: Spot, b: Spot) -> bool {
+    a.pos == b.pos && if a.path.is_empty() { a.document == b.document } else { a.path == b.path }
+}
+
+fn Workbench.current_spot(mut s: Workbench) -> Spot {
+    if !s.has_file() { return Spot { path: "", pos: editor.Position {} } }
+    let i = s.active
+    let document = s.doc_key(i)
+    Spot { path: s.tabs[i].path.clone(), pos: s.tabs[i].model.position(), document }
+}
+
+// Untitled documents have no path. Return to them while their tab is open.
+fn Workbench.open_spot(mut s: Workbench, spot: Spot) -> bool needs { std.sys.Fs } {
+    if spot.path.is_empty() && s.doc_index(spot.document, "") is .Some(i) { s.activate(i); return true }
+    !spot.path.is_empty() && s.open_file(spot.path)
+}
+
+fn Workbench.mark_edit(mut s: Workbench) { s.last_edit = .Some(s.current_spot()) }
+
+fn Workbench.visit_last_edit(mut s: Workbench) needs { std.sys.Fs } {
+    let .Some(edit) = s.last_edit else { return }
+    let spot = Spot { path: edit.path.clone(), pos: edit.pos, document: edit.document }
+    s.remember()
+    if !s.open_spot(spot) { return }
+    let i = s.active
+    s.tabs[i].vector_source()
+    s.tabs[i].model.goto(spot.pos)
+    s.focus_tree = false
+    s.reveal_with(.Outside)
+}
+
+// The toolkit only reports three buttons. The Win32 subclass in shell.c queues
+// the side buttons until the next frame.
+fn Workbench.poll_side_buttons(mut s: Workbench) -> bool needs { Caption, std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if s.render || s.host == 0 { return false }
+    if std.os.target() is .Windows {
+        let hwnd = Caption.hwnd(s.host)
+        if hwnd == 0 { return false }
+        let pressed = Caption.side_button(hwnd)
+        if pressed == 0 { return false }
+        return s.side_button(pressed == 2)
+    }
+    false
+}
+
+fn Workbench.side_button(mut s: Workbench, forward: bool) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if !s.active_options().editor.mouse_history || is_dialog(s.mode) { return false }
+    if s.mode != .Normal && !is_find(s.mode) { s.cancel() }
+    handle(mut s, .Do(if forward { .Forward } else { .Back }))
+    true
+}
+
+fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let before = s.caret_state()
+    dispatch(mut s, move msg)
+    s.track_caret(move before)
+    let _ = s.refresh_find()
+    s.keep_last_page()
+    if s.lines_due == 0 {
+        for tab in s.tabs { if tab.pair_scan.is_some() { s.lines_due = s.now_ns + 5000000; break } }
+    }
+}
+
+test "caret moves of ten lines are navigation entries and smaller moves update the current one" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(200))
+        s.tabs[0].model.navigate(.Top, false)
+        for _ in 0..4u64 { handle(mut s, .Key { key: .Down, mods: ui.Mods {} }) }
+        assert s.location.is_empty()
+        handle(mut s, .Key { key: .End, mods: ui.Mods { cmd: true } })
+        assert s.location.len() == 1 && s.tabs[0].model.position().line == 201
+        let l = s.dimensions()
+        s.tabs[0].top = 100
+        handle(mut s, .Down { action: .Edit, x: l.content.x + 2.0, y: l.content.y + 3.0, clicks: 1, mods: ui.Mods {}, button: .Left })
+        handle(mut s, .Up)
+        assert s.tabs[0].model.position().line == 100 && s.location.len() == 2
+        handle(mut s, .Key { key: .Left, mods: ui.Mods { opt: true } })
+        assert s.tabs[0].model.position().line == 201
+        handle(mut s, .Key { key: .Left, mods: ui.Mods { opt: true } })
+        assert s.tabs[0].model.position().line == 5 && s.location.is_empty()
+        assert s.side_button(true) && s.tabs[0].model.position().line == 201
+        assert s.side_button(true) && s.tabs[0].model.position().line == 100
+        assert s.side_button(false) && s.tabs[0].model.position().line == 201
+        s.editor_options.mouse_history = false
+        assert !s.side_button(false) && s.tabs[0].model.position().line == 201
+    }
+}
+
+test "Go to Last Edit Location returns to an untitled document" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(90))
+        s.tabs[0].model.goto(editor.Position { line: 40 })
+        s.on_text("x")
+        s.new_file()
+        handle(mut s, .Key { key: .Char { ch: 107 }, mods: ui.Mods { cmd: true } })
+        handle(mut s, .Key { key: .Char { ch: 113 }, mods: ui.Mods { cmd: true } })
+        assert s.active == 0 && s.tabs[0].model.position() == editor.Position { line: 40, column: 2 }
+        handle(mut s, .Do(.Back))
+        assert s.active == 1
+    }
+}
+
+test "Ctrl+U undoes cursor changes with their scroll position until the text changes" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(200))
+        s.tabs[0].model.navigate(.Top, false)
+        s.tabs[0].top = 1
+        let undo: Msg = .Key { key: .Char { ch: 117 }, mods: ui.Mods { cmd: true } }
+        handle(mut s, .Key { key: .Down, mods: ui.Mods { cmd: true, opt: true } })
+        handle(mut s, .Key { key: .End, mods: ui.Mods { cmd: true } })
+        assert s.tabs[0].top > 150 && s.tabs[0].model.selections.len() == 1
+        handle(mut s, undo.clone())
+        assert s.tabs[0].top == 1 && s.tabs[0].model.selections == [editor.Selection.at(0), editor.Selection.at(4)]
+        handle(mut s, undo.clone())
+        assert s.tabs[0].model.selections == [editor.Selection.at(0)]
+        handle(mut s, undo.clone())
+        assert s.tabs[0].model.caret() == 0
+        handle(mut s, .Do(.CursorRedo))
+        assert s.tabs[0].model.selections.len() == 2
+        handle(mut s, .Do(.CursorRedo))
+        assert s.tabs[0].model.position().line == 201
+        handle(mut s, .Text("x"))
+        handle(mut s, undo.clone())
+        assert s.tabs[0].model.position().line == 201 && s.tabs[0].model.buffer.text().ends_with("x")
+    }
+}

@@ -31,6 +31,7 @@ struct IssueHover {
     local: u64 = 0
     version: u64 = 0
     extra: str = ""
+    other: bool = false
 }
 
 fn marker_key(a: Action) -> bool {
@@ -46,9 +47,16 @@ fn marker_order(a: MarkerEntry, b: MarkerEntry) -> Ordering {
     a.local.cmp(b.local)
 }
 
+// Code OSS writes drive letters in lower case, and so do most servers.
+fn marker_uri(path: str) -> str {
+    let uri = file_uri(path)
+    if std.os.target() is .Windows && uri.len() > 9 { return "file:///${std.text.lower(uri[8..9])}${uri[9..]}" }
+    move uri
+}
+
 fn marker_document(tab: Tab) -> str {
     if tab.path.is_empty() { return "untitled:${tab.name}" }
-    file_uri(tab.path)
+    marker_uri(tab.path)
 }
 
 fn Workbench.markers(s: Workbench, only: bool) -> Vec<MarkerEntry> {
@@ -60,6 +68,14 @@ fn Workbench.markers(s: Workbench, only: bool) -> Vec<MarkerEntry> {
         for j in 0..tab.issues.len() {
             let item = tab.issues[j]
             list.push(MarkerEntry { tab: i, path: path.clone(), local: j, first: item.pos, last: item.end, rank: item.rank() })
+        }
+    }
+    let unopened: Vec<u64> = if only { [] } else { s.unopened_files() }
+    for i in unopened {
+        let path = marker_uri(s.unopened[i].path)
+        for j in 0..s.unopened[i].issues.len() {
+            let item = s.unopened[i].issues[j]
+            list.push(MarkerEntry { tab: s.tabs.len() + i, path: path.clone(), local: j, first: item.pos, last: item.end, rank: item.rank() })
         }
     }
     list.sort_by(marker_order)
@@ -95,7 +111,7 @@ fn Issue.widget_rows(item: Issue) -> u64 {
     1 + std.num.min(17u64, item.text.split("\n").len() + extra)
 }
 
-fn Workbench.view_problem(mut s: Workbench, n: u64, only: bool) {
+fn Workbench.view_problem(mut s: Workbench, n: u64, only: bool, policy: Reveal = .Outside) {
     if !s.has_file() || n >= s.tabs[s.active].issues.len() { return }
     let pos = s.tabs[s.active].issues[n].pos
     let count = s.tabs[s.active].issues[n].widget_rows()
@@ -103,7 +119,7 @@ fn Workbench.view_problem(mut s: Workbench, n: u64, only: bool) {
     s.focus_tree = false
     s.console.focus = false
     s.tabs[s.active].model.goto(pos)
-    s.reveal()
+    s.reveal_with(policy)
     s.marker = s.new_widget(n, only)
     s.mode = .Marker
     let l = s.dimensions()
@@ -119,7 +135,7 @@ fn Workbench.navigate_problems(mut s: Workbench, action: Action) needs { std.sys
     let count = list.len()
     if count == 0 {
         s.cancel()
-        s.notice(if only { "No problems have been detected in this editor." } else { "No problems have been detected in the open editors." })
+        s.notice(if only { "No problems have been detected in this editor." } else { "No problems have been detected in the workspace." })
         return
     }
     let pos = s.tabs[s.active].model.position()
@@ -143,6 +159,11 @@ fn Workbench.navigate_problems(mut s: Workbench, action: Action) needs { std.sys
     }
     let entry = list[next]
     s.remember()
+    if entry.tab >= s.tabs.len() {
+        if s.open_problem(entry.tab, entry.local) is .Some(local) { s.view_problem(local, only) }
+        return
+    }
+    let policy: Reveal = if s.active == entry.tab { .Outside } else { .NearTop }
     if s.active != entry.tab { s.activate(entry.tab) }
-    s.view_problem(entry.local, only)
+    s.view_problem(entry.local, only, policy)
 }

@@ -9,7 +9,7 @@ fn Workbench.path_choice(mut s: Workbench, path: str) needs { std.sys.Fs } {
     else { let _ = s.open_file(path) }
 }
 
-fn Workbench.jump(mut s: Workbench, choice: Choice) needs { std.sys.Fs } {
+fn Workbench.jump(mut s: Workbench, choice: Choice, policy: Reveal = .NearTop) needs { std.sys.Fs } {
     s.remember()
     if !choice.path.is_empty() && !s.open_file(choice.path) { return }
     if !s.has_file() { return }
@@ -23,7 +23,7 @@ fn Workbench.jump(mut s: Workbench, choice: Choice) needs { std.sys.Fs } {
     }
     s.mode = .Normal
     s.focus_tree = false
-    s.reveal()
+    s.reveal_with(policy)
 }
 
 fn Workbench.option(mut s: Workbench, index: u64) needs { std.sys.Fs } {
@@ -78,7 +78,7 @@ fn Workbench.accept(mut s: Workbench, index: u64) needs { std.sys.Fs, ui.WindowH
     if mode == .WorkspaceSearch {
         if index < s.work.results.len() {
             let item = s.work.results[index].clone()
-            s.jump(item)
+            s.jump(item, .Center)
         }
         return
     }
@@ -95,22 +95,29 @@ fn Workbench.accept(mut s: Workbench, index: u64) needs { std.sys.Fs, ui.WindowH
     if entry.action is .Option(n) { s.option(n); return }
     let term = s.prompt.buffer.text()
     s.cancel()
-    if mode == .Symbols || mode == .AllSymbols || mode == .References { s.jump(entry); return }
-    if mode == .QuickOpen {
-        if entry.action is .Tab(i) { s.remember(); s.activate(i) }
-        else { s.path_choice(entry.path) }
-        let (_, symbol_name, symbol) = file_symbol(term)
-        if symbol && s.has_file() {
-            s.sync_symbols()
-            s.pick(.Symbols, symbol_name)
-            if !symbol_name.is_empty() && !s.choices.is_empty() { s.accept(0) }
-            return
-        }
-        let (original, at) = goto_target(term)
-        if original != term && s.has_file() { s.tabs[s.active].vector_source(); s.tabs[s.active].model.goto(at); s.reveal() }
+    if mode == .Symbols || mode == .AllSymbols || mode == .References { s.jump(entry, .Center); return }
+    if mode == .QuickOpen { s.open_pick(entry, term, false); return }
+    if mode == .Commands { s.remember_command(entry.action) }
+    if entry.action != .None { s.command(entry.action) }
+}
+
+// Open a Quick Open row at the line or symbol that was typed after it.
+fn Workbench.open_pick(mut s: Workbench, entry: Choice, term: str, aside: bool) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if aside {
+        s.remember()
+        s.open_to_side(entry.path, match entry.action { .Tab(i) | .OtherTab(i) => .Some(i), _ => .None })
+    } else if entry.action is .Tab(i) { s.remember(); s.activate(i) }
+    else if entry.action is .OtherTab(i) { s.remember(); s.other_group(); s.activate(i) }
+    else { s.path_choice(entry.path) }
+    let (_, symbol_name, symbol) = file_symbol(term)
+    if symbol && s.has_file() {
+        s.sync_symbols()
+        s.pick(.Symbols, symbol_name)
+        if !symbol_name.is_empty() && !s.choices.is_empty() { s.accept(0) }
         return
     }
-    if entry.action != .None { s.command(entry.action) }
+    let (original, at) = goto_target(term)
+    if original != term && s.has_file() { s.tabs[s.active].vector_source(); s.tabs[s.active].model.goto(at); s.reveal_with(.Center) }
 }
 
 fn Workbench.switch_to(mut s: Workbench, side: Sidebar, toggle: bool) {
@@ -119,6 +126,7 @@ fn Workbench.switch_to(mut s: Workbench, side: Sidebar, toggle: bool) {
     s.side = side
     s.side_visible = !hide
     s.focus_tree = !hide && side == .Explorer
+    if !hide { s.console.focus = false }
     if !hide && side == .Extensions { let term = s.addons.filter.clone(); s.pick(.ExtensionFilter, term) }
     if !hide && side == .Source { s.repo.pending = .Status; if s.repo.view.changes && !s.repo.view.collapsed { s.mode = .CommitInput } }
     if !hide && side == .Search {
@@ -190,6 +198,11 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         if (a == .CopyPath || a == .CopyRelative) && s.tree.has_many() { s.tree_paths(a == .CopyRelative); return }
     }
     if s.mode == .Normal && !s.focus_tree && s.diff_command(a) { return }
+    if s.mode == .Normal && !s.focus_tree && code_lookup(a) && s.editing_comparison() {
+        s.lookup_from_diff()
+        if !s.in_diff() { s.command(a) }
+        return
+    }
     if s.in_merge() {
         if a == .Split || a == .FirstGroup || a == .SecondGroup { s.notice("The merge editor already uses two input panes."); return }
         if a == .NextChange || a == .PreviousChange { s.next_conflict(a == .NextChange, false); return }
@@ -204,7 +217,7 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         if s.show_markdown_source(i, .None) { s.command(a) }
         return
     }
-    if s.in_diff() && (a == .Find || a == .Replace || a == .GoLine || a == .GoOffset || a == .SelectAll || a == .Split || a == .Symbols) {
+    if s.in_diff() && (a == .Find || a == .Replace || a == .GoLine || a == .GoOffset || a == .SelectAll || a == .Symbols) {
         s.change_diff(.ToggleDiff)
     }
     match a {
@@ -239,11 +252,17 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         }
         .SwitchModifier => s.editor_options.ctrl_cursors = !s.editor_options.ctrl_cursors
         .ToggleColumn => s.editor_options.column_select = !s.editor_options.column_select
-        .QuickFix | .OrganizeImports => s.show_fixes(a)
+        .QuickFix | .OrganizeImports | .Refactor | .SourceAction => s.show_fixes(a)
         .ChooseFix(n) => s.choose_fix(n)
         .StageHunk => s.queue_stage()
         .RevertHunk => s.revert_hunk()
         .OpenIndexDiff => s.open_index_diff()
+        .ToggleBlame => {
+            s.editor_options.blame = !s.editor_options.blame
+            s.prefs.editor.blame = s.editor_options.blame
+            s.profile_dirty = true
+        }
+        .BlameCommit => s.repo.pending = .BlameCommit
         .CompareSaved => s.compare_saved()
         .CompareFiles => {
             let paths = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Compare Two Files"),
@@ -286,7 +305,20 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         .Trash => s.ask_recycle()
         .Rename => s.name_prompt(.Rename)
         .Refresh => { s.tree.refresh(); s.refresh_index() }
-        .Collapse => { s.tree.expanded = Set.new(); s.tree.refresh() }
+        .Collapse => s.tree.collapse_all()
+        .ShowEditors => { s.pick(.QuickOpen, "edt "); s.prompt.navigate(.Bottom, false) }
+        .TabAt(index) => s.tab_at(index)
+        .FocusSideBar => s.focus_side_bar()
+        .NextPart | .PreviousPart => s.next_part(a == .NextPart)
+        .LeftGroup | .RightGroup => s.focus_side_group(a == .RightGroup)
+        .MoveNextGroup | .MovePreviousGroup => s.move_to_group(a == .MoveNextGroup)
+        .CloseGroup => s.close_group()
+        .CloseFolder => s.close_folder()
+        .CompareClipboard => s.compare_clipboard()
+        .FindInFolder => s.find_in_folder()
+        .FindInTree => s.open_tree_find()
+        .CloseTreeFind => s.leave_tree_find(true)
+        .ToggleTreeFilter | .ToggleTreeFuzzy => s.toggle_tree_find(a == .ToggleTreeFilter)
         .ToggleRoot => { s.tree.collapsed = !s.tree.collapsed; s.tree.refresh() }
         .Save | .SaveAs | .SaveWithoutFormatting => {
             if a != .Save || !s.queue_format(i) { let _ = s.save(i, a == .SaveAs, a != .SaveWithoutFormatting) }
@@ -336,6 +368,10 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
             s.activate(group[next])
         }
         .Back | .Forward => s.history(a == .Forward)
+        .LastEdit => s.visit_last_edit()
+        .CursorUndo | .CursorRedo => s.cursor_undo(a == .CursorRedo)
+        .SetAnchor | .GoAnchor | .SelectAnchor | .CancelAnchor => s.anchor_command(a)
+        .ScrollLineUp | .ScrollLineDown | .ScrollPageUp | .ScrollPageDown => s.scroll_command(a)
         .Recent(index) => if index < s.recent.len() {
             let path = s.recent[index].clone()
             s.path_choice(path)
@@ -382,9 +418,12 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         .LanguageAutomatic(enable) => s.language_permission(enable)
         .Signature => if !s.request_language(a) { s.notice("No signature help provider for this language.") }
         .AllSymbols => s.pick(.AllSymbols)
-        .Symbols | .GoType | .GoImplementation | .GoDeclaration | .GoDefinition | .PeekDefinition | .ShowHover | .References | .PeekReferences => {
-            if !s.request_language(a) { s.local_read(a) }
+        .Symbols | .GoType | .GoImplementation | .GoDeclaration | .GoDefinition | .PeekDefinition | .ShowHover | .References | .PeekReferences |
+        .RevealAside | .PeekDeclaration | .PeekType | .PeekImplementation => {
+            if !s.request_language(a) && !s.defer_command(a) { s.local_read(a) }
         }
+        .OpenLink => s.open_links()
+        .OtherProblem(n, fix) => { s.other_group(); s.command(if fix { .FixProblem(n) } else { .ViewProblem(n) }) }
         .InlineTrigger | .InlineAccept | .InlineNext | .InlinePrev | .InlineLine | .InlineWord | .InlineHide => s.inline_action(a)
         .Suggest => { s.suggest(true); let _ = s.request_language(a) }
         .AssistDetails(show) => s.assist.details = show
@@ -398,9 +437,7 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         }
         .RenameSymbol => s.begin_rename()
         .Find | .Replace => if s.has_file() {
-            let text = if is_find(s.mode) { s.last_find.clone() } else { s.selected_text() }
-            if text.trim().is_empty() || text.contains("\n") { text = s.last_find.clone() }
-            s.pick(if a == .Find { .Find } else { .Replace }, text)
+            s.open_find(a == .Replace)
         }
         .SearchReplace => {
             s.work.replace = !s.work.replace
@@ -422,9 +459,13 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         }
         .SearchEditor => s.search_document()
         .FileReferences => { let file = s.selected_path(); s.find_file_refs(file) }
-        .RefreshReferences => { let file = s.refs.target.clone(); s.find_file_refs(file) }
-        .ClearReferences => { let target = s.refs.target.clone(); s.refs = ReferenceList { target: move target } }
-        .CollapseReferences => { s.refs.list.collapse(); s.refs.focus = false }
+        .RefreshReferences => s.refresh_references()
+        .ClearReferences => s.clear_references()
+        .CollapseReferences => { s.refs.list.collapse(); s.refs.calls.collapse(); s.refs.focus = false }
+        .FindReferences | .FindImplementations | .CallHierarchy | .NextReference | .PreviousReference | .DismissReference(_) |
+        .ReferenceHistory | .ClearReferenceHistory | .PastReference(_) | .RerunReference(_) => s.reference_command(a)
+        .PeekCalls | .CallDirection(_) | .CallRow(_) | .CallToggle(_) | .DismissCall(_) => s.call_command(a)
+        .ShowContextMenu => s.open_editor_menu()
         .ReferenceRow(index) => s.reference_row(index, false)
         .DocumentSearch(field) => s.focus_document(field)
         .DocumentOption(index) => s.document_option(index)
@@ -508,14 +549,14 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
             s.tabs[s.active].lang = LANGUAGES[index].clone()
             s.configure_document(s.active, true)
         }
-        .Next | .Previous => s.find_step(a == .Next)
+        .Next | .Previous => s.find_near(a == .Next, false)
+        .NextSelection | .PreviousSelection => s.find_near(a == .NextSelection, true)
+        .SelectFindMatches => s.select_find_matches()
+        .FindOption(n) => s.find_option(n)
+        .FindToggle => s.toggle_find_replace()
+        .CloseFind => if s.find_visible() { s.close_find() }
         .ReplaceOne | .ReplaceAll => s.replace_matches(a == .ReplaceAll)
-        .InSelection => if is_find(s.mode) && s.has_file() {
-            if s.find_scope.is_some() { s.find_scope = .None }
-            else if s.find_initial.is_some() { s.find_scope = s.find_initial }
-            else { s.notice("Select a range in the editor before using Find in Selection."); return }
-            s.update_find(true)
-        }
+        .InSelection => s.toggle_find_scope()
         .MatchCase | .WholeWord | .Regexp | .PreserveCase => {
             let sidebar = s.mode == .WorkspaceSearch || (!is_find(s.mode) && s.side == .Search && s.side_visible)
             let opts = if sidebar { s.work.opts } else { s.options }
@@ -527,18 +568,29 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         }
         .OpenAside(index) => if index < s.choices.len() {
             if s.mode == .QuickOpen {
-                if s.split.is_none() { s.split_editor() }
-                s.accept(index)
+                let entry = s.choices[index].clone()
+                let term = s.prompt.buffer.text()
+                s.cancel()
+                s.open_pick(entry, term, true)
             } else if s.mode == .AllSymbols || s.mode == .Symbols || s.mode == .Breadcrumbs {
                 if s.mode == .Breadcrumbs && s.choices[index].action == .Folder { s.accept(index); return }
                 let location = s.choices[index].clone()
                 let file = s.mode == .Breadcrumbs
                 s.cancel()
-                if s.split.is_none() || location.path.is_empty() { s.split_editor() } else { s.other_group() }
-                if file { s.path_choice(location.path) } else { s.jump(location) }
+                if location.path.is_empty() { s.split_editor(); s.jump(location, .Center); return }
+                s.remember()
+                s.open_to_side(location.path)
+                if !file && s.has_file() && same_path(s.tabs[s.active].path, location.path) {
+                    s.tabs[s.active].vector_source()
+                    s.tabs[s.active].model.goto(location.pos)
+                    s.reveal_with(.Center)
+                }
             }
         }
-        .ForgetRecent(index) => if s.mode == .QuickOpen && index < s.choices.len() {
+        .ForgetRecent(index) => if s.mode == .Commands && index < s.choices.len() {
+            s.forget_command(s.choices[index].action)
+            s.filter_choices(false)
+        } else if s.mode == .QuickOpen && index < s.choices.len() {
             let item = s.choices[index].clone()
             if item.action is .Tab(i) { s.cancel(); s.close_editor(i) }
             else {
@@ -552,7 +604,7 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         .Result(index) => if index < s.work.results.len() {
             s.locate_result(index)
             let pick = s.work.results[index].clone()
-            s.jump(pick)
+            s.jump(pick, .Center)
         }
         .CollapseOutline => s.collapse_outline()
         .SortOutline(n) => {
@@ -691,7 +743,7 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
             else { s.wrap = !s.wrap }
             s.reveal()
         }
-        .ToggleWhitespace => s.whitespace = !s.whitespace
+        .ToggleWhitespace => s.editor_options.render_whitespace = if s.editor_options.render_whitespace == 0 { ALL_WHITESPACE } else { 0u64 }
         .ToggleAutoClose => s.auto_close = !s.auto_close
         .FontUp | .FontDown | .ResetZoom => {
             if a == .ResetZoom { s.font = 14.0 }
@@ -720,8 +772,8 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
             .ProblemGroup(_) | .FocusProblemFilter => s.problem_action(a)
         .NextProblem | .PreviousProblem | .NextInEditor | .PreviousInEditor => s.navigate_problems(a)
         .ViewProblem(n) => s.view_problem(n, false)
-        .FixProblem(n) => if s.has_file() && n < s.tabs[s.active].issues.len() {
-            let pos = s.tabs[s.active].issues[n].pos
+        .FixProblem(n) => if s.has_file() && n < s.tabs[s.active].diagnostic_count() {
+            let pos = s.tabs[s.active].diagnostic(n).pos
             s.cancel()
             s.tabs[s.active].model.goto(pos)
             s.reveal()
@@ -758,7 +810,7 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
         .Breakpoint(n) => s.breakpoint(n)
         .JumpBreak(index) => if index < s.breaks.len() {
             let target = s.breaks[index].clone()
-            s.jump(Choice { title: "", path: target.path.clone(), pos: editor.Position { line: target.line } })
+            s.jump(Choice { title: "", path: target.path.clone(), pos: editor.Position { line: target.line } }, .Outside)
         }
         .ClearBreaks => s.send_all_breaks(true)
         .Frame(i) => s.debug_frame(i)
@@ -781,8 +833,9 @@ fn Workbench.command(mut s: Workbench, a: Action) needs { std.sys.Fs, ui.WindowH
             else { s.saved_panel_h = s.panel_h; s.panel_h = s.height - 270.0 }
             s.reveal()
         }
+        .OutputChannels | .OutputChannel(_) | .ShowServerOutput => s.output_action(a)
         .ClearConsole => {
-            if s.panel == .Output { s.output.clear(); s.output_offset = 0 }
+            if s.panel == .Output { s.clear_output() }
             else if s.panel == .DebugConsole { s.debug.console.clear(); s.debug.console_top = 0; s.debug.log_view.refresh(s.debug.console) }
             else if s.panel == .Terminal && s.console.active() { s.console.sessions[s.console.current].term.clear_scrollback() }
         }

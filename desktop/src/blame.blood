@@ -1,0 +1,237 @@
+namespace bloodedit
+
+// The author of the current line, as extensions/git/src/blame.ts in Code OSS
+// (MIT) shows it in the status bar. The answer belongs to HEAD. The changes in
+// the index and in the editor map a line back to it.
+struct BlameQuery {
+    root: str
+    path: str
+    rel: str
+    commit: str
+    index: Option<FileMark>
+}
+
+@derive(Copy)
+struct BlameRange { first: u64, last: u64, commit: u64 }
+
+struct BlameCommit { hash: str, author: str, time: i64, summary: str }
+
+@derive(Copy)
+struct LineShift { line: u64, added: u64, removed: u64 }
+
+struct BlamePage {
+    path: str = ""
+    commit: str = ""
+    index: Option<FileMark> = .None
+    commits: Vec<BlameCommit> = []
+    ranges: Vec<BlameRange> = []
+    staged: Vec<LineShift> = []
+}
+
+// Incremental records arrive in any order. Each ends with its file name.
+fn BlamePage.parse(mut page: BlamePage, output: str) {
+    let known: Map<str, u64> = Map.new()
+    let hash = ""
+    let author = ""
+    let time = 0i64
+    let summary = ""
+    let first = 0u64
+    let count = 0u64
+    for line in output.split("\n") {
+        if page.ranges.len() >= 200000 { break }
+        if hash.is_empty() {
+            let parts = line.split(" ")
+            if parts.len() < 4 || !(parts[0].len() == 40 || parts[0].len() == 64) || !is_hex(parts[0]) { continue }
+            first = std.num.parse_u64(parts[2]) ?? continue
+            count = std.num.parse_u64(parts[3].trim()) ?? continue
+            hash = parts[0].clone()
+        } else if line.starts_with("author ") { author = limited(line[7..].trim(), 128) }
+        else if line.starts_with("author-time ") { time = (std.num.parse_u64(line[12..].trim()) ?? 0).to_i64() }
+        else if line.starts_with("summary ") { summary = limited(line[8..].trim(), 256) }
+        else if line.starts_with("filename ") {
+            if first > 0 && count > 0 && count < 16777216 {
+                let at = known.get(hash) ?? page.commits.len()
+                if at == page.commits.len() {
+                    known.insert(hash.clone(), at)
+                    page.commits.push(BlameCommit { hash: hash.clone(), author: move author, time, summary: move summary })
+                }
+                page.ranges.push(BlameRange { first, last: first + count - 1, commit: at })
+            }
+            hash = ""
+            author = ""
+            summary = ""
+            time = 0
+        }
+    }
+    page.ranges.sort_by(|a: BlameRange, b: BlameRange| -> Ordering { a.first.cmp(b.first) })
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+fn BlamePage.at(page: BlamePage, line: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = page.ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if page.ranges[mid].last < line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < page.ranges.len() && page.ranges[lo].first <= line { .Some(page.ranges[lo].commit) } else { .None }
+}
+
+// The line before the changes, or none for a changed line.
+fn original_line(changes: [LineShift], line: u64) -> Option<u64> {
+    let result = line
+    for c in changes {
+        if line < c.line { break }
+        if line < c.line + c.added { return .None }
+        result = (result + c.removed).saturating_sub(c.added)
+    }
+    .Some(result)
+}
+
+fn read_blame(q: BlameQuery, exe: str) -> BlamePage needs { std.sys.Fs, std.sys.Process } {
+    let page = BlamePage { path: q.path.clone(), commit: q.commit.clone(), index: q.index }
+    page.staged = staged_shifts(q)
+    if exe.is_empty() { return page }
+    let command = git_command(exe, q.root, ["-c", "i18n.logOutputEncoding=UTF-8", "blame", "--root", "--incremental", "--no-textconv", q.commit.clone(), "--", q.rel.clone()])
+    command.timeout_ns = 30000000000
+    let out = std.sys.Process.run(command) ?? return page
+    if !out.timed_out && out.status == (std.sys.Exit.Code { code: 0 }) { page.parse(out.stdout) }
+    page
+}
+
+priv fn staged_shifts(q: BlameQuery) -> Vec<LineShift> needs { std.sys.Fs } {
+    let shifts: Vec<LineShift> = []
+    let repo = git.open(q.root) ?? return shifts
+    let store = git.object.Store.open(repo) ?? return shifts
+    let after = index_text(repo, mut store, q.rel) ?? return shifts
+    let id = git.rev.rev_parse(repo, mut store, "${q.commit}:${q.rel}") ?? return shifts
+    let before = git_text(mut store, id) ?? return shifts
+    if before == after { return shifts }
+    line_hunks(before, after)
+}
+
+priv fn line_hunks(before: str, after: str) -> Vec<LineShift> {
+    let list: Vec<LineShift> = []
+    let edits = diff.diff_lines(before, after)
+    let i = 0u64
+    while i < edits.len() {
+        let run = edits[i]
+        i += 1
+        if run.op == .Equal { continue }
+        let shift = LineShift { line: run.b_start + 1, added: run.b_len, removed: run.a_len }
+        while i < edits.len() && edits[i].op != .Equal {
+            shift.removed += edits[i].a_len
+            shift.added += edits[i].b_len
+            i += 1
+        }
+        list.push(shift)
+    }
+    list
+}
+
+fn Workbench.blames(s: Workbench) -> bool {
+    if !s.editor_options.blame || !s.has_file() || s.welcome || !s.repo.ready || s.repo.commit.is_empty() || s.restricted() { return false }
+    let tab = s.tabs[s.active]
+    !tab.readonly && tab.existed && tab.comparison.is_none() && tab.merge.is_none() && tab.picture.is_none() && tab.markdown.is_none() && tab.preferences.is_none() &&
+        tab.extension.is_none() && tab.search_page.is_none() && tab.lines.baseline.is_some() && in_folder(tab.path, s.repo.root)
+}
+
+fn Workbench.blame_page(s: Workbench) -> Option<u64> {
+    let path = s.tabs[s.active].path
+    for i in 0..s.git_jobs.pages.len() {
+        let page = s.git_jobs.pages[i]
+        if page.path == path && page.commit == s.repo.commit && page.index == s.repo.index_stamp { return .Some(i) }
+    }
+    .None
+}
+
+fn Workbench.ask_blame(mut s: Workbench) -> Option<GitRequest> needs { std.sys.Fs, std.sys.Env } {
+    if s.git_jobs.blaming || !s.blames() || s.blame_page().is_some() { return .None }
+    let path = s.tabs[s.active].path.clone()
+    let rel = std.path.relative_in(std.path.host_flavor(), s.repo.root, path).replace("\\", "/")
+    s.git_jobs.blaming = true
+    .Some(GitRequest { exe: s.git_exe(), blame: .Some(BlameQuery { root: s.repo.root.clone(), path: move path, rel: move rel, commit: s.repo.commit.clone(), index: s.repo.index_stamp }) })
+}
+
+// Code OSS shows nothing in a new editor until the cursor has moved.
+fn Workbench.move_blame(mut s: Workbench) -> bool {
+    if !s.has_file() { return false }
+    let id = s.tabs[s.active].document_id
+    let sel = s.tabs[s.active].model.primary()
+    if sel.anchor != 0 || sel.caret != 0 { let changed = s.git_jobs.moved != id; s.git_jobs.moved = id; return changed && id != 0 }
+    if s.git_jobs.moved != id { s.git_jobs.moved = 0 }
+    false
+}
+
+enum LineBlame { None, Text(str), Commit(u64, u64) }
+
+fn Workbench.line_blame(s: Workbench) -> LineBlame {
+    if !s.blames() { return .None }
+    let tab = s.tabs[s.active]
+    if tab.lines.version != tab.model.version { return .None }
+    let sel = tab.model.primary()
+    if sel.anchor == 0 && sel.caret == 0 && s.git_jobs.moved != tab.document_id { return .None }
+    let .Some(i) = s.blame_page() else { return .None }
+    let page = s.git_jobs.pages[i]
+    if page.ranges.is_empty() { return .None }
+    let work: Vec<LineShift> = []
+    let size = tab.model.buffer.len()
+    // A deletion at the end follows the last line.
+    for h in tab.lines.hunks { work.push(LineShift { line: h.line + if h.added == 0 && h.start == size { 1u64 } else { 0u64 }, added: h.added, removed: h.removed }) }
+    let .Some(indexed) = original_line(work, tab.model.position().line) else { return .Text("Not Committed Yet") }
+    let .Some(line) = original_line(page.staged, indexed) else { return .Text("Not Committed Yet (Staged)") }
+    if page.at(line) is .Some(n) { .Commit(i, n) } else { .None }
+}
+
+// fromNow in extensions/git/src/util.ts with full words and "ago".
+fn time_ago(now: i64, then: i64) -> str {
+    let past = now - then
+    if past < 30 && past >= -30 { return "now" }
+    let seconds = if past < 0 { (-past).to_u64() } else { past.to_u64() }
+    let units: Vec<(u64, str)> = [(31536000, "year"), (2592000, "month"), (604800, "week"), (86400, "day"), (3600, "hour"), (60, "minute")]
+    let text = "$seconds seconds"
+    for (size, name) in units {
+        if seconds < size { continue }
+        let n = (seconds + size / 2) / size
+        text = if n == 1 { "1 $name" } else { "$n ${name}s" }
+        break
+    }
+    if past < 0 { "in $text" } else { "$text ago" }
+}
+
+fn Workbench.blame_text(s: Workbench) -> str {
+    match s.line_blame() {
+        .None => ""
+        .Text(text) => text
+        .Commit(i, n) => {
+            let c = s.git_jobs.pages[i].commits[n]
+            "${c.author} (${time_ago(s.wall_seconds, c.time)})"
+        }
+    }
+}
+
+fn Workbench.blame_hint(s: Workbench) -> str {
+    let .Commit(i, n) = s.line_blame() else { return "Git Blame Information" }
+    let c = s.git_jobs.pages[i].commits[n]
+    "${c.author}, ${time_ago(s.wall_seconds, c.time)}\n${c.summary}\n${c.hash[0..7]}"
+}
+
+fn Workbench.open_blame(mut s: Workbench) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Commit(i, n) = s.line_blame() else { return }
+    let hash = s.git_jobs.pages[i].commits[n].hash.clone()
+    let summary = s.git_jobs.pages[i].commits[n].summary.clone()
+    let .Some(exe) = std.sys.which("git", .BinaryOnly) else { s.notice("Git was not found on PATH."); return }
+    let local = Repository { root: s.repo.root.clone() }
+    let .Some(out) = local.run(exe, ["show", "--no-textconv", "--no-ext-diff", "--format=medium", hash.clone()]) else {
+        s.notice("Unable to read this revision.")
+        return
+    }
+    s.document("${hash[0..7]} - $summary", out, "diff")
+}

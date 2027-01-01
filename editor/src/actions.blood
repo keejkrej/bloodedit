@@ -1,11 +1,22 @@
 namespace editor
 
-pub fn Model.all_matches(mut m: Model) -> bool {
-    let pick = if m.primary().empty() { m.buffer.word_at(m.caret()) } else { m.primary() }
+/// Without a selection the word at the caret matches as a whole word. The match
+/// where the command started stays the primary selection.
+pub fn Model.all_matches(mut m: Model, options: FindOptions = FindOptions { sensitive: true }, scope: Option<Selection> = .None) -> bool {
+    let word = m.primary().empty()
+    let pick = if word { m.buffer.word_at(m.caret()) } else { m.primary() }
     let text = m.buffer.slice(pick.lo(), pick.hi())
-    let .Some(q) = Query.compile(text, FindOptions { sensitive: true, word: m.primary().empty() }) else { return false }
-    let all = q.collect(m.buffer.text(), CURSOR_LIMIT + 1)
+    let .Some(q) = Query.compile(text, if word { FindOptions { sensitive: true, word: true } } else { options }) else { return false }
+    let all = q.collect(m.buffer.text(), CURSOR_LIMIT + 1, scope)
     if all.is_empty() || all.len() > CURSOR_LIMIT { return false }
+    for i in 0..all.len() {
+        if all[i].lo() < pick.hi() && pick.lo() < all[i].hi() {
+            let current = all[i]
+            all[i] = all[0]
+            all[0] = current
+            break
+        }
+    }
     m.selections = move all
     m.goal = .None
     true

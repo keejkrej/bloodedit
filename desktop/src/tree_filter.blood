@@ -1,0 +1,43 @@
+namespace bloodedit
+
+// Hides the entries of one workspace folder while the Explorer lists it.
+// Parents are always listed before their children, so the .gitignore files
+// that apply to a folder have been read by the time it is reached.
+struct TreeFilter {
+    rules: Excludes
+    ignore: walk.Ignore
+    // Files that Git ignores are listed but dimmed.
+    scope: IgnoreScope
+}
+
+fn Explorer.filter_for(tree: Explorer, path: str) -> TreeFilter needs { std.sys.Fs } {
+    let ignore = walk.Ignore.empty()
+    if std.os.target() is .Windows { ignore.set_fold(.Insensitive) }
+    TreeFilter { rules: tree.excludes_for(path), ignore: move ignore, scope: IgnoreScope.open(path) }
+}
+
+// Read the folder's .gitignore and return its path, so changes are noticed.
+fn TreeFilter.enter(mut f: TreeFilter, path: str, entries: Vec<std.sys.DirEntry>) -> Option<str> needs { std.sys.Fs } {
+    if !f.rules.git_ignored && !f.scope.active() { return .None }
+    for e in entries {
+        if e.name != ".gitignore" || e.kind != .File { continue }
+        let file = join(path, e.name)
+        f.scope.add_rules(path, file)
+        if !f.rules.git_ignored { return .Some(file) }
+        if (try std.sys.Fs.read_regular_bounded_nofollow(file, SEARCH_BYTES)) is .Ok(data) {
+            f.ignore.add(below(f.rules.root, path), std.text.from_utf8_lossy(data.view_of()))
+        }
+        return .Some(file)
+    }
+    .None
+}
+
+fn TreeFilter.hides(f: TreeFilter, path: str, dir: bool, entries: Vec<std.sys.DirEntry>) -> bool {
+    let rel = below(f.rules.root, path)
+    let kind: walk.EntryKind = if dir { .Dir } else { .File }
+    if f.rules.git_ignored && f.ignore.ignored(rel, kind) { return true }
+    for rule in f.rules.files {
+        if rule.hides(rel, kind, |name: str| -> bool { for e in entries { if same_path(e.name, name) { break true } } else { false } }) { return true }
+    }
+    false
+}

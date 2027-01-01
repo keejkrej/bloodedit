@@ -73,30 +73,32 @@ pub fn Model.column_select(mut m: Model, first: u64, from: u64, last: u64, to: u
     true
 }
 
-pub fn Model.previous_occurrence(mut m: Model) -> bool {
-    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
+pub fn Model.previous_occurrence(mut m: Model, options: FindOptions = FindOptions { sensitive: true }) -> bool {
+    if m.primary().empty() { return m.start_occurrences() }
+    if m.selections.len() >= CURSOR_LIMIT { return false }
     let text = m.buffer.text()
-    let needle = m.selected()
+    let q = m.occurrence_query(options) ?? return false
     let start = m.selections[m.selections.len() - 1].lo()
     for pass in 0..2u64 {
         let at = if pass == 0 { start } else { text.len() }
         let limit = if pass == 0 { 0u64 } else { start }
         while at > limit {
-            let found = std.bytes.rfind(std.bytes.of_str(text[limit..at]), std.bytes.of_str(needle)) ?? break
-            let pos = limit + found
-            if m.add_cursor(Selection { anchor: pos, caret: pos + needle.len() }) { return true }
-            at = pos
+            let hits = q.before(text, limit, at)
+            if hits.is_empty() { break }
+            for i in 0..hits.len() { if m.add_occurrence(hits[hits.len() - 1 - i]) { return true } }
+            at = hits[0].lo()
         }
     }
     false
 }
 
-pub fn Model.skip_occurrence(mut m: Model, backwards: bool) -> bool {
-    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
-    let added = if backwards { m.previous_occurrence() } else { m.next_occurrence() }
+pub fn Model.skip_occurrence(mut m: Model, backwards: bool, options: FindOptions = FindOptions { sensitive: true }) -> bool {
+    if m.primary().empty() { return m.start_occurrences() }
+    let added = if backwards { m.previous_occurrence(options) } else { m.next_occurrence(options) }
     if !added { return false }
     let n = m.selections.len()
     let _ = m.selections.remove(n - 2) ?? return false
+    if !m.words.is_empty() { m.words = m.selections.clone() }
     true
 }
 

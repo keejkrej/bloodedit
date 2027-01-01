@@ -1,0 +1,215 @@
+namespace bloodedit
+
+fn find_fixture(text: str) -> Workbench needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let s = Workbench { height: 390.0 }
+    s.new_file()
+    s.on_text(text)
+    s.tabs[0].model.navigate(.Top, false)
+    s.tabs[0].top = 1
+    move s
+}
+
+test "clicking the editor keeps the find widget open and its input takes the focus back" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one two\nthree one\none")
+        let ctrl = ui.Mods { cmd: true }
+        handle(mut s, .Key { key: .Char { ch: 102 }, mods: ctrl })
+        assert s.mode == .Find && s.last_find == "one" && s.hits.len() == 3
+        assert s.tabs[0].model.primary().empty() && s.finder.position == 0
+        handle(mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.tabs[0].model.position().line == 1 && s.tabs[0].model.selected() == "one"
+        handle(mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.tabs[0].model.position().line == 2 && s.finder.position == 2
+        let l = s.dimensions()
+        handle(mut s, .Down { action: .Edit, x: l.content.x + 2.0, y: l.content.y + l.line_h * 2.0 + 4.0, clicks: 1, mods: ui.Mods {}, button: .Left })
+        handle(mut s, .Up)
+        assert s.mode == .Normal && s.find_visible() && s.hits.len() == 3 && s.find_marks.len() == 3
+        assert s.key_context("findWidgetVisible") == .Some("true") && s.key_context("findInputFocussed") == .Some("false")
+        // Typing goes to the editor and searches again.
+        handle(mut s, .Text("one "))
+        assert s.hits.len() == 4 && s.tabs[0].model.buffer.line(3) == "one one"
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods {} })
+        assert s.mode == .Normal && s.tabs[0].model.selected() == "one" && s.finder.position == 4
+        let now = s.dimensions()
+        let p = render(s, now)
+        let field = field_box(now, .Find, 0)
+        assert p.hit(field.x + 9.0, field.y + 9.0) == .FindField(0)
+        let end = find_box(now, false)
+        assert p.hit(end.x + end.w - 14.0, end.y + 14.0) == .CloseFind
+        handle(mut s, .Down { action: .FindField(0), x: field.x + 9.0, y: field.y + 9.0, clicks: 1, mods: ui.Mods {}, button: .Left })
+        assert s.mode == .Find && s.input == 0 && s.prompt.buffer.text() == "one" && s.hits.len() == 4
+        handle(mut s, .Key { key: .Down, mods: ctrl })
+        assert s.mode == .Normal && s.find_visible()
+        handle(mut s, .Key { key: .Escape, mods: ui.Mods {} })
+        assert !s.find_visible() && s.hits.is_empty() && s.find_marks.is_empty()
+        assert s.tabs[0].model.selected() == "one"
+    }
+}
+
+test "the open widget follows the active editor and hides over a preview" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one two")
+        handle(mut s, .Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+        handle(mut s, .Do(.New))
+        assert s.mode == .Normal && s.find_visible() && s.hits.is_empty() && s.finder.count == 0
+        handle(mut s, .Text("one one one"))
+        assert s.hits.len() == 3
+        handle(mut s, .Do(.Commands))
+        assert s.mode == .Commands && s.hits.len() == 3
+        handle(mut s, .Do(.Cancel))
+        handle(mut s, .Do(.Tab(0)))
+        assert s.hits.len() == 1 && s.tabs[1].model.buffer.len() == 11
+        s.tabs[0].lang = "markdown"
+        handle(mut s, .Do(.Markdown))
+        assert !s.find_visible()
+        handle(mut s, .Do(.Cancel))
+        while !s.tabs.is_empty() { s.close_tab(0, true) }
+        handle(mut s, .Tick)
+        assert !s.finder.shown && s.hits.is_empty()
+    }
+}
+
+test "F3 in the editor opens the widget and Ctrl+F3 searches for the selection" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one two one\ntwo one a.b a.b axb")
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods {} })
+        assert s.mode == .Normal && s.find_visible() && s.last_find == "one" && s.tabs[0].model.position().column == 4
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods {} })
+        assert s.tabs[0].model.position().column == 12
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods { shift: true } })
+        assert s.tabs[0].model.position().column == 4
+        s.tabs[0].model.goto(editor.Position { column: 6 })
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods { cmd: true } })
+        assert s.last_find == "two" && s.tabs[0].model.position() == editor.Position { line: 2, column: 4 }
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods { cmd: true, shift: true } })
+        assert s.tabs[0].model.position() == editor.Position { line: 1, column: 8 }
+        // A selection is searched literally in regular expression mode.
+        s.options.regexp = true
+        let start = s.tabs[0].model.buffer.offset(editor.Position { line: 2, column: 9 })
+        s.tabs[0].model.select(editor.Selection { anchor: start, caret: start + 3 })
+        handle(mut s, .Key { key: .F { n: 3 }, mods: ui.Mods { cmd: true } })
+        assert s.last_find == "a\\.b" && s.hits.len() == 2 && s.tabs[0].model.primary().lo() == start + 4
+        assert shortcut(.F { n: 2 }, ui.Mods { shift: true }) == .None
+        assert shortcut(.F { n: 2 }, ui.Mods { cmd: true }) == .ChangeAll
+    }
+}
+
+test "Alt+Enter selects all matches and the option keys work from the editor" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one ONE\none")
+        let alt = ui.Mods { opt: true }
+        assert s.shortcut_for(.Char { ch: 114 }, alt) == .Menu(5)
+        handle(mut s, .Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+        handle(mut s, .Key { key: .Enter, mods: alt })
+        assert s.mode == .Normal && s.find_visible() && s.tabs[0].model.selections.len() == 3
+        s.tabs[0].model.navigate(.Top, false)
+        handle(mut s, .Key { key: .Char { ch: 99 }, mods: alt })
+        assert s.options.sensitive && s.hits.len() == 2 && s.tabs[0].model.primary().empty()
+        handle(mut s, .Key { key: .Enter, mods: alt })
+        assert s.tabs[0].model.selections.len() == 2
+        handle(mut s, .Text("x"))
+        assert s.tabs[0].model.buffer.text() == "x ONE\nx" && s.finder.count == 0
+    }
+}
+
+test "Replace keeps its text while the editor has the focus and first selects the next match" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one two one two one")
+        s.tabs[0].model.select(editor.Selection { anchor: 0, caret: 3 })
+        handle(mut s, .Key { key: .Char { ch: 104 }, mods: ui.Mods { cmd: true } })
+        assert s.mode == .Replace && s.input == 1 && s.last_find == "one"
+        handle(mut s, .Text("six"))
+        handle(mut s, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+        s.tabs[0].model.navigate(.Top, false)
+        handle(mut s, .Do(.SearchFiles))
+        handle(mut s, .Do(.Cancel))
+        let once: Msg = .Key { key: .Char { ch: 49 }, mods: ui.Mods { cmd: true, shift: true } }
+        s.tabs[0].model.goto(editor.Position { column: 5 })
+        handle(mut s, once.clone())
+        assert s.tabs[0].model.buffer.text() == "one two one two one" && s.tabs[0].model.primary().lo() == 8
+        handle(mut s, once.clone())
+        assert s.tabs[0].model.buffer.text() == "one two six two one" && s.tabs[0].model.primary().lo() == 16
+        handle(mut s, .Key { key: .Enter, mods: ui.Mods { cmd: true, opt: true } })
+        assert s.tabs[0].model.buffer.text() == "six two six two six"
+        handle(mut s, .Do(.FindToggle))
+        assert s.find_visible() && !s.find_replacing()
+        handle(mut s, .Do(.CloseFind))
+        s.tabs[0].readonly = true
+        s.command(.Replace)
+        assert s.mode == .Normal && !s.find_visible()
+    }
+}
+
+test "find in selection takes whole lines and follows edits" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("one\none one\none\none")
+        handle(mut s, .Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+        handle(mut s, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+        s.tabs[0].model.select(editor.Selection { anchor: 6, caret: 12 })
+        handle(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods { opt: true } })
+        assert s.find_scope == .Some(editor.Selection { anchor: 4, caret: 11 }) && s.hits.len() == 2
+        s.tabs[0].model.navigate(.Top, false)
+        handle(mut s, .Text("one "))
+        assert s.find_scope == .Some(editor.Selection { anchor: 8, caret: 15 }) && s.hits.len() == 2
+        handle(mut s, .Key { key: .Char { ch: 108 }, mods: ui.Mods { opt: true } })
+        assert s.find_scope.is_none() && s.hits.len() == 6
+    }
+}
+
+test "past the match limit find, replace and typing search from the caret" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = find_fixture("row\n".repeat(12000))
+        let f3: Msg = .Key { key: .F { n: 3 }, mods: ui.Mods {} }
+        s.last_find = "row"
+        s.tabs[0].model.goto(editor.Position { line: 11000, column: 1 })
+        handle(mut s, f3.clone())
+        assert s.tabs[0].model.position().line == 11000 && s.tabs[0].model.selected() == "row"
+        assert s.hits.len() == RESULT_LIMIT && s.finder.position == 0
+        let shown = false
+        for layer in render(s, s.dimensions()).layers { for run in layer.runs { if run.text == "? of 10000+" { shown = true } } }
+        assert shown
+        handle(mut s, .Do(.Replace))
+        s.prompt.select_all()
+        s.input = 0
+        handle(mut s, .Text("ROW"))
+        assert s.tabs[0].model.position().line == 11000
+        s.command(.Previous)
+        assert s.tabs[0].model.position().line == 10999
+        s.input = 1
+        s.replacement = editor.Model.new("x")
+        s.replace_matches(false)
+        assert s.tabs[0].model.buffer.line(10999) == "x" && s.tabs[0].model.position().line == 11000
+        s.tabs[0].model.navigate(.Top, false)
+        s.command(.Previous)
+        assert s.tabs[0].model.position().line == 12000
+        s.command(.Next)
+        assert s.tabs[0].model.position().line == 1 && s.finder.position == 1
+        handle(mut s, .Do(.SelectFindMatches))
+        assert s.tabs[0].model.selections.len() == RESULT_LIMIT && s.message.contains("10000")
+    }
+}
+
+test "a corrected query searches from where the search started" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let text = "cons\n"
+        for count in [100u64, 50u64] { text.push("row\n".repeat(count)); text.push("cont\n") }
+        let s = find_fixture(text)
+        s.tabs[0].model.goto(editor.Position { line: 120, column: 1 })
+        handle(mut s, .Do(.Find))
+        s.prompt.select_all()
+        handle(mut s, .Text("cons"))
+        assert s.tabs[0].model.position().line == 1
+        handle(mut s, .Key { key: .Backspace, mods: ui.Mods {} })
+        handle(mut s, .Text("t"))
+        assert s.tabs[0].model.position().line == 153
+        // Enter moves on, but typing still starts from the caret's old place.
+        handle(mut s, .Key { key: .Enter, mods: ui.Mods {} })
+        assert s.tabs[0].model.position().line == 102
+        handle(mut s, .Key { key: .Backspace, mods: ui.Mods {} })
+        assert s.tabs[0].model.position().line == 153
+        // A cursor move sets a new start.
+        s.tabs[0].model.goto(editor.Position { line: 90, column: 1 })
+        handle(mut s, .Text("t"))
+        assert s.tabs[0].model.position().line == 102
+    }
+}

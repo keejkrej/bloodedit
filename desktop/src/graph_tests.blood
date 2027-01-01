@@ -125,7 +125,7 @@ test "local branch picker filters, confirms, rejects stale refs, follows a ref a
         s.command(.DetachBranch)
         s.on_text("v1")
         s.accept(0)
-        let short = s.checkout.revision[0..7].clone()
+        let short = s.checkout.revision[0..8].clone()
         s.command(.Checkout)
         s.git()
         assert s.repo.branch == short && std.sys.Fs.read(path)? == b"one\n" && s.repo.changes.is_empty()

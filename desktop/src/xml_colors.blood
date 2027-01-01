@@ -86,7 +86,7 @@ fn xml_colors(spans: [syntax.Span], t: Theme, mut runs: Vec<InkSpan>) {
             .Comment => tone(t, .Comment)
             _ => t.code
         }
-        runs.push(InkSpan { lo: span.start, hi: span.end, ink, kind: span.tone, underline: span.tone == .Info })
+        runs.push(InkSpan { lo: span.start, hi: span.end, ink, kind: span.tone })
     }
 }
 
@@ -104,7 +104,7 @@ test "markup coloring preserves UTF-8 boundaries and spans across attributes and
             at = run.hi
         }
         assert at == line.len()
-        if line.starts_with("<svg") { assert runs[1].ink == 0x7ee787 && runs[3].ink == 0x9cdcfe && runs[6].underline }
+        if line.starts_with("<svg") { assert runs[1].ink == 0x7ee787 && runs[3].ink == 0x9cdcfe && runs[6].kind == .Info && !runs[6].underline }
         if line.starts_with("😀") { assert runs[0].kind == .Comment }
     }
     assert xml.quote == 0 && !xml.tag && xml.until.is_empty()

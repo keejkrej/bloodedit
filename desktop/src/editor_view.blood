@@ -118,7 +118,7 @@ fn color_runs(text: str, spans: [syntax.Span], t: Theme, mut state: ColorState, 
     state.script_line(text, t, mut runs)
 }
 
-fn highlight(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, sel: editor.Selection, ink: u32, edge: u32 = 0) {
+fn highlight(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, sel: editor.Selection, ink: u32, edge: u32 = 0, width: f32 = 2.0) {
     let start = tab.model.buffer.start(row.line)
     let end = tab.model.buffer.end(row.line)
     if sel.hi() < start || sel.lo() > end || sel.empty() { return }
@@ -133,6 +133,7 @@ fn highlight(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, sel: edi
         if x >= end { return }
         let box = rect(x, y, end - x, l.line_h)
         if edge == 0 { p.box(box, ink, 1.0) }
+        else if width == 1.0 { p.box(box, ink, 0.0, edge) }
         else {
             p.box(box, edge)
             p.box(rect(box.x + 2.0, box.y + 2.0, box.w - 4.0, box.h - 4.0), ink)
@@ -230,36 +231,6 @@ fn paint_line(mut p: Surface, l: Layout, tab: Tab, text: str, spans: [InkSpan],
         let box = rect(x + (col - left).to_f32() * l.cell + 2.0, y, l.cell * 1.8, l.line_h)
         p.icon(box, "ellipsis", t.secondary, 14.0)
         p.target(box, .Fold(row.line))
-    }
-}
-
-fn paint_map_line(mut p: Surface, l: Layout, text: str, spans: [syntax.Span], slot: u64, tab_size: u64,
-    band: editor.Band = editor.Band { left: 0, right: 1000000, final_row: true }) {
-    let start = l.content.x + l.content.w + 8.0
-    let y = l.content.y + slot.to_f32() * 2.0
-    let right = std.num.min(band.right, band.left + std.f32.max(0.0, l.map_w - 8.0).to_u64())
-    let col = 0u64
-    let at = 0u64
-    for span in spans {
-        if col >= right { break }
-        let a = col
-        while at < span.end && at < text.len() && col < right {
-            let c = text.byte(at)
-            if c == 9 { col += tab_size - col % tab_size; at += 1 }
-            else if c < 128 { col += 1; at += 1 }
-            else {
-                let cluster = std.text.cluster_in(text, at, text.len())
-                col += cluster.width
-                at = cluster.end
-            }
-        }
-        let lo = std.num.max(a, band.left)
-        let hi = std.num.min(col, right)
-        if span.tone == .Space || hi <= lo || span.start >= text.len() { continue }
-        let ink = tone(p.t, span.tone)
-        let first = text.byte(span.start)
-        let shift = if first == 46 || first == 44 || first == 95 { 0.85f32 } else { 0.15f32 }
-        p.box(rect(start + (lo - band.left).to_f32(), y + shift, (hi - lo).to_f32(), 1.05), ink, 0.0, 0, 0.43)
     }
 }
 

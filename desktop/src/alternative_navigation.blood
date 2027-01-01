@@ -1,0 +1,67 @@
+namespace bloodedit
+
+// Code OSS goToCommands.ts, SymbolNavigationAction (MIT). When the only result
+// is the place the cursor is already at, another command runs instead. By
+// default F12 on a declaration shows its references.
+fn alternative_setting(a: Action) -> str {
+    match a {
+        .GoDefinition | .PeekDefinition | .RevealAside => "alternativeDefinitionCommand"
+        .GoType | .PeekType => "alternativeTypeDefinitionCommand"
+        .GoDeclaration | .PeekDeclaration => "alternativeDeclarationCommand"
+        .GoImplementation | .PeekImplementation => "alternativeImplementationCommand"
+        .References | .PeekReferences => "alternativeReferenceCommand"
+        _ => ""
+    }
+}
+
+fn navigation_command(id: str) -> Action {
+    let known: Vec<Action> = [.GoDefinition, .PeekDefinition, .RevealAside, .GoType, .PeekType, .GoDeclaration, .PeekDeclaration,
+        .GoImplementation, .PeekImplementation, .References, .PeekReferences]
+    for action in known { if command_id(action) == id { return action } }
+    .None
+}
+
+fn Workbench.alternative(s: Workbench, a: Action) -> Action {
+    let name = alternative_setting(a)
+    if name.is_empty() { return .None }
+    let value = s.section_settings(s.language_root(), "editor.gotoLocation.$name")
+    if value.as_str() is .Some(id) { return navigation_command(id) }
+    match a {
+        .GoDefinition | .PeekDefinition | .RevealAside | .GoType | .PeekType | .GoDeclaration | .PeekDeclaration => .References
+        _ => .None
+    }
+}
+
+fn location_contains(item: std.json.Value, path: str, pos: editor.Position) -> bool {
+    let link = item.get_view("targetUri").is_some()
+    let file = uri_file(string_field(item, if link { "targetUri" } else { "uri" })) ?? return false
+    let range = field(item, if link { "targetSelectionRange" } else { "range" })
+    let start = parse_wire_position(field(range, "start")) ?? return false
+    let end = parse_wire_position(field(range, "end")) ?? start
+    same_path(file, path) && !pos.before(start) && !end.before(pos)
+}
+
+// The caller has checked that `value` holds exactly one usable location.
+fn Workbench.alternative_navigation(mut s: Workbench, action: Action, value: std.json.Value) -> bool needs { std.sys.Fs } {
+    if s.ls.alternate || !s.has_file() { return false }
+    let tab = s.tabs[s.active]
+    let pos = tab.model.buffer.position(s.ls.at)
+    let here = if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) && location_contains(item, tab.path, pos) { break true }
+        } else { false }
+    } else { location_contains(value, tab.path, pos) }
+    if !here { return false }
+    let next = s.alternative(action)
+    if next == .None || next == action { return false }
+    if s.request_language(next) { s.ls.alternate = true } else { s.local_read(next) }
+    true
+}
+
+// Without a server the lexical definition can also be the cursor's own word.
+fn Workbench.at_declaration(s: Workbench, choice: Choice) -> bool {
+    let tab = s.tabs[s.active]
+    if !choice.path.is_empty() && !same_path(choice.path, tab.path) { return false }
+    let word = tab.model.buffer.identifier_at(tab.model.caret())
+    !word.empty() && tab.model.buffer.offset(choice.pos) == word.lo() && s.alternative(.GoDefinition) == .References
+}

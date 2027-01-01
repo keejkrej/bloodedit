@@ -3,8 +3,10 @@ namespace bloodedit
 // Pause directory walking between UI frames. A query can be edited or abandoned
 // without finishing a scan. The same index backs Quick Open and Find in Files.
 const INDEX_LIMIT: u64 = 100000
+const WALK_LIMIT: u64 = 1000000
 const RESULT_LIMIT: u64 = 10000
 const SEARCH_BYTES: u64 = 2097152
+const INDEX_AGE: u64 = 1000000000
 
 struct Workspace {
     epoch: u64 = 0
@@ -16,6 +18,13 @@ struct Workspace {
     paths: Vec<str> = []
     seen: Set<str> = Set.new()
     indexed: bool = false
+    // A finished index is walked again when it is next used, unless a watcher
+    // saw no change since. The known files stay in place during that walk.
+    current: bool = false
+    recheck: bool = false
+    again: bool = false
+    found: Set<str> = Set.new()
+    stale_at: u64 = 0
     open_only: bool = false
     changed_only: bool = false
     changes: Set<str> = Set.new()
@@ -23,6 +32,9 @@ struct Workspace {
     opened: Vec<str> = []
     details: bool = false
     use_ignore: bool = true
+    ignore_files: bool = true
+    sift: bool = false
+    visited: u64 = 0
     exclude: str = ""
     include_globs: Vec<walk.Glob> = []
     exclude_globs: Vec<walk.Glob> = []
@@ -49,29 +61,49 @@ fn Workspace.path(work: Workspace, index: u64, root: str) -> str {
     if index < work.paths.len() { work.paths[index].clone() } else { clean(join(root, work.files[index])) }
 }
 
-fn Workbench.index_files(mut s: Workbench) { s.work.index_files(s.tree) }
+// Each session of a picker sees the files as they are now. A search starts anew
+// with every key, so it only looks again after a moment.
+fn Workbench.index_files(mut s: Workbench, typing: bool = false) {
+    if s.work.walker.is_some() {
+        // The walk may have passed a folder before it changed.
+        if !typing && !s.work.current { s.work.again = true }
+        return
+    }
+    if s.work.indexed && !s.work.current && (!typing || s.now_ns >= s.work.stale_at) {
+        s.work.indexed = false
+        s.work.limited = false
+        s.work.recheck = true
+        s.work.found = Set.new()
+    }
+    s.work.index_files(s.tree)
+    if s.work.walker.is_some() { s.work.current = s.index_watched() }
+}
 
 fn Workspace.index_files(mut w: Workspace, tree: Explorer) {
     if tree.root.is_empty() || w.indexed || w.walker.is_some() { return }
     let roots = tree.roots()
     let opts = walk.Options.from_strs(roots.view_of())
     opts.max_depth = .Some(64)
-    opts.gitignore = if w.use_ignore { .Always } else { .Never }
-    opts.no_ignore = !w.use_ignore
+    let ignore = w.use_ignore && w.ignore_files
+    opts.gitignore = if ignore { .Always } else { .Never }
+    opts.no_ignore = !ignore
     opts.hidden = true
-    for name in [".git", ".svn", ".hg", ".ref", "node_modules", ".blood", ".DS_Store"] {
-        opts.excludes.push(walk.Glob.parse(name))
-    }
+    w.visited = 0
+    w.exclude_paths(tree, mut opts.excludes)
     w.walker = .Some(walk.Walk.new(move opts))
 }
 
-fn Workbench.refresh_index(mut s: Workbench) {
+fn Workbench.refresh_index(mut s: Workbench) needs { std.sys.Fs } {
     s.work.indexed = false
+    s.work.current = false
+    s.work.recheck = false
+    s.work.again = false
     s.work.limited = false
     s.work.files.clear()
     s.work.paths.clear()
     s.work.seen = Set.new()
     s.work.walker = .None
+    if s.tree.find.open { s.tree.find.source = Workspace {}; let query = s.tree.find.query.clone(); s.tree.search(query) }
     if s.mode == .AllSymbols { s.workspace_symbols(); s.filter_choices(true) }
     if s.side == .Search && s.side_visible { s.begin_search() }
     else if s.mode == .QuickOpen { s.index_files() }
@@ -106,7 +138,7 @@ fn Workbench.begin_search(mut s: Workbench) {
             if tab.path.is_empty() || tab.readonly { continue }
             s.work.opened.push(tab.path.clone())
         }
-    } else { s.index_files() }
+    } else { s.index_files(true) }
 }
 
 fn Workspace.scanning(w: Workspace) -> bool {
@@ -115,7 +147,7 @@ fn Workspace.scanning(w: Workspace) -> bool {
 }
 
 fn Workbench.index_busy(s: Workbench) -> bool {
-    if s.word_refs.active { return true }
+    if s.word_refs.active || s.tree.finding() { return true }
     if s.mode == .AllSymbols {
         return s.work.symbols.outstanding != 0 ||
             (s.work.symbols.items.len() < SYMBOL_LIMIT && (s.work.walker.is_some() || s.work.symbols.next < s.work.files.len()))
@@ -130,19 +162,54 @@ fn indexed_relative(rel: str) -> str {
     if std.os.target() is .Windows { std.text.lower(rel.replace("\\", "/")) } else { rel.clone() }
 }
 
+fn Workbench.is_indexed(s: Workbench, path: str) -> bool {
+    s.work.seen.contains(if s.tree.grouped() { git_key(path) } else { indexed_relative(s.tree.relative(path)) })
+}
+
+fn Workspace.discover(mut w: Workspace, move key: str) -> bool {
+    if w.recheck { let _ = w.found.insert(key.clone()) }
+    w.seen.insert(move key)
+}
+
+// Remove the files a second walk did not find. Searches and symbols keep their
+// place in the list by index.
+fn Workspace.drop_missing(mut w: Workspace) {
+    if !w.recheck { return }
+    w.recheck = false
+    let found = std.mem.replace(mut w.found, Set.new())
+    if w.limited || found.len() == w.seen.len() { return }
+    let files = std.mem.replace(mut w.files, [])
+    let paths = std.mem.replace(mut w.paths, [])
+    let (next, symbol) = (w.next, w.symbols.next)
+    for i in 0..files.len() {
+        let key = if i < paths.len() { git_key(paths[i]) } else { indexed_relative(files[i]) }
+        if !found.contains(key) {
+            if i < next && !w.from_tabs { w.next -= 1 }
+            if i < symbol { w.symbols.next -= 1 }
+            continue
+        }
+        w.files.push(files[i].clone())
+        if i < paths.len() { w.paths.push(paths[i].clone()) }
+    }
+    w.seen = move found
+}
+
 fn Workspace.walk_batch(mut w: Workspace, tree: Explorer) needs { std.sys.Fs } {
     let .Some(walker) = std.mem.replace(mut w.walker, .None) else { return }
     for _ in 0..192u64 {
         let .Some(e) = walker.next() else { w.indexed = true; break }
+        w.visited += 1
+        if w.visited > WALK_LIMIT { w.indexed = true; w.limited = true; break }
         if e.kind != .File { continue }
+        if w.sift && !tree.searchable(clean(e.path.to_str() ?? continue)) { continue }
         if tree.grouped() {
             let file = clean(e.path.to_str() ?? continue)
-            if !w.seen.insert(git_key(file)) { continue }
+            if !w.discover(git_key(file)) { continue }
             w.files.push(tree.relative(file))
             w.paths.push(move file)
         } else {
             let rel = e.rel.to_str() ?? continue
-            let _ = w.seen.insert(indexed_relative(rel))
+            if !w.discover(indexed_relative(rel)) { continue }
             w.files.push(move rel)
         }
         if w.files.len() >= INDEX_LIMIT {
@@ -192,9 +259,19 @@ fn Workspace.search_batch(mut w: Workspace, tree: Explorer, tabs: [Tab]) -> Vec<
 
 fn Workbench.advance_index(mut s: Workbench) needs { std.sys.Fs } {
     if s.word_refs.active { s.advance_references() }
+    if s.tree.finding() { s.tree.find_batch() }
     if (!s.work.from_tabs || s.mode == .QuickOpen || s.mode == .AllSymbols) && s.work.walker.is_some() {
+        let known = s.work.files.len()
         s.work.walk_batch(s.tree)
-        if s.mode == .QuickOpen && (!s.render || s.work.walker.is_none()) { s.filter_choices(false) }
+        let done = s.work.walker.is_none()
+        if done {
+            s.work.drop_missing()
+            s.work.stale_at = s.now_ns + INDEX_AGE
+            if std.mem.replace(mut s.work.again, false) { s.index_files() }
+        }
+        // Ranking every batch again would make a large first index quadratic.
+        let due = s.work.files.len() < 4096 || s.work.files.len() % 4096 < 192
+        if s.mode == .QuickOpen && (done || due && !s.render && s.work.files.len() != known) { s.refilter() }
     }
     if s.mode == .AllSymbols { if !s.io.active { s.scan_symbols() }; return }
     if s.side != .Search || !s.side_visible || s.work.canceled || (s.io.active && !s.work.from_tabs) { return }
@@ -303,32 +380,24 @@ fn symbol_choice(line: str, markdown: bool) -> Option<Choice> {
 
 fn Workbench.remember(mut s: Workbench) {
     if !s.has_file() { return }
-    let tab = s.tabs[s.active]
-    if tab.path.is_empty() { return }
-    let pos = tab.model.position()
-    let count = s.location.len()
-    if count > 0 && s.location[count - 1].path == tab.path && s.location[count - 1].pos == pos { return }
-    s.location.push(Spot { path: tab.path.clone(), pos })
-    if count >= 200 { s.location.drop_front(1) }
-    s.future.clear()
+    let spot = s.current_spot()
+    s.push_spot(move spot)
 }
 
 fn Workbench.history(mut s: Workbench, forward: bool) needs { std.sys.Fs } {
     loop {
         let next = if forward { (try s.future.pop()).ok() } else { (try s.location.pop()).ok() }
         let .Some(spot) = next else { return }
-        let old = if s.has_file() {
-            let tab = s.tabs[s.active]
-            Spot { path: tab.path.clone(), pos: tab.model.position() }
-        } else { Spot { path: "", pos: editor.Position {} } }
-        if old.path == spot.path && old.pos == spot.pos { continue }
-        if s.open_file(spot.path) {
+        let old = s.current_spot()
+        if old.same(spot) { continue }
+        if s.open_spot(spot) {
+            s.travels += 1
             s.tabs[s.active].vector_source()
             s.tabs[s.active].model.goto(spot.pos)
-            if !old.path.is_empty() {
+            if old.document != 0 {
                 if forward { s.location.push(move old) } else { s.future.push(move old) }
             }
-            s.reveal()
+            s.reveal_with(.Outside)
             return
         }
     }

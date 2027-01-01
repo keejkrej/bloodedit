@@ -1,7 +1,7 @@
 namespace bloodedit
 
 @derive(Copy, Eq)
-enum SearchInput { None, Find, Replace, Project, ProjectReplace, Include, Exclude, Shortcuts, Terminal }
+enum SearchInput { None, Find, Replace, Project, ProjectReplace, Include, Exclude, Shortcuts, Terminal, Explorer }
 
 struct SearchText { field: SearchInput, text: str }
 
@@ -23,6 +23,7 @@ fn Workbench.search_input(s: Workbench) -> SearchInput {
     if s.mode == .SearchFilter { return if s.input == 0 { .Include } else { .Exclude } }
     if s.mode == .Keybindings && !s.keymap.recording && !s.keymap.row_focus { return .Shortcuts }
     if s.mode == .TerminalFind { return .Terminal }
+    if s.mode == .TreeFind { return .Explorer }
     .None
 }
 
@@ -89,7 +90,7 @@ fn QueryHistory.recall(mut h: QueryHistory, field: SearchInput, draft: str, olde
     .None
 }
 
-fn Workbench.query_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+fn Workbench.query_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
     if mods.cmd || mods.opt || mods.shift { return false }
     if s.mode == .Keybindings && key == .Tab && !s.keymap.recording {
         s.keymap.row_focus = !s.keymap.row_focus
@@ -130,5 +131,5 @@ fn Workbench.clear_queries(mut s: Workbench, shortcuts: bool) {
     }
     s.history.values = move keep
     if shortcuts { s.profile_dirty = true }
-    else { s.last_find = "" }
+    else { s.last_find = ""; s.finder.replacement = ""; s.finder.stale = true }
 }

@@ -23,52 +23,60 @@ fn problem_focus(m: Mode) -> bool { m == .ProblemFilter || m == .ProblemList }
 
 fn Workbench.problem_rows(s: Workbench) -> Vec<IssueRow> {
     let list: Vec<IssueRow> = []
-    let filter = s.problems
-    let terms = std.text.lower(filter.query).split(",")
     let global: u64 = 0
     for i in 0..s.tabs.len() {
-        let tab = s.tabs[i]
-        let index = global
-        global += tab.issues.len()
-        if tab.issues.is_empty() || (filter.current_only && i != s.active) { continue }
-        let name = std.text.lower(tab.name)
-        let path = std.text.lower(join(s.quick_folder(tab.path), tab.name)).replace("\\", "/")
-        let first = list.len()
-        let count: u64 = 0
-        for j in 0..tab.issues.len() {
-            let item = tab.issues[j]
-            if (item.info && !filter.info) || (item.warning && !filter.warnings) ||
-                (!item.info && !item.warning && !filter.errors) { continue }
-            if !filter.query.is_empty() {
-                let text = std.text.lower("${item.text} ${item.detail()}")
-                let excluded = false
-                let positive = false
-                let found = false
-                for part in terms {
-                    let term = part.trim()
-                    if term.is_empty() || term == "!" { continue }
-                    let negative = term.starts_with("!")
-                    let pattern = if negative { term[1..].clone() } else { term.clone() }
-                    let fits = if pattern.contains("*") || pattern.contains("?") {
-                        walk.Glob.parse(pattern).matches(path, .File) || walk.Glob.parse(pattern).matches(name, .File)
-                    } else { text.contains(pattern) || path.contains(pattern) }
-                    if negative && fits { excluded = true; break }
-                    if !negative { positive = true; if fits { found = true } }
-                }
-                if excluded || (positive && !found) { continue }
-            }
-            if count == 0 && !filter.table { list.push(IssueRow { tab: i, global: index }) }
-            count += 1
-            if !tab.issues_collapsed || filter.table {
-                list.push(IssueRow { tab: i, global: index + j, local: j })
-                if !filter.table && !item.hide_related {
-                    for r in 0..item.related.len() { list.push(IssueRow { tab: i, global: index + j, local: j, related: r + 1 }) }
-                }
-            }
-        }
-        if count > 0 && !filter.table { list[first].count = count }
+        if !s.problems.current_only || i == s.active { s.file_rows(mut list, i, global, s.tabs[i].issues.view_of()) }
+        global += s.tabs[i].issues.len()
+    }
+    if s.problems.current_only { return move list }
+    for i in s.unopened_files() {
+        s.file_rows(mut list, s.tabs.len() + i, global, s.unopened[i].issues.view_of())
+        global += s.unopened[i].issues.len()
     }
     move list
+}
+
+fn Workbench.file_rows(s: Workbench, mut list: Vec<IssueRow>, i: u64, index: u64, issues: [Issue]) {
+    if issues.len == 0 { return }
+    let filter = s.problems
+    let tab = s.problem_head(i)
+    let terms = std.text.lower(filter.query).split(",")
+    let name = std.text.lower(tab.name)
+    let path = std.text.lower(join(s.quick_folder(tab.path), tab.name)).replace("\\", "/")
+    let first = list.len()
+    let count: u64 = 0
+    for j in 0..issues.len {
+        let item = issues[j]
+        if (item.info && !filter.info) || (item.warning && !filter.warnings) ||
+            (!item.info && !item.warning && !filter.errors) { continue }
+        if !filter.query.is_empty() {
+            let text = std.text.lower("${item.text} ${item.detail()}")
+            let excluded = false
+            let positive = false
+            let found = false
+            for part in terms {
+                let term = part.trim()
+                if term.is_empty() || term == "!" { continue }
+                let negative = term.starts_with("!")
+                let pattern = if negative { term[1..].clone() } else { term.clone() }
+                let fits = if pattern.contains("*") || pattern.contains("?") {
+                    walk.Glob.parse(pattern).matches(path, .File) || walk.Glob.parse(pattern).matches(name, .File)
+                } else { text.contains(pattern) || path.contains(pattern) }
+                if negative && fits { excluded = true; break }
+                if !negative { positive = true; if fits { found = true } }
+            }
+            if excluded || (positive && !found) { continue }
+        }
+        if count == 0 && !filter.table { list.push(IssueRow { tab: i, global: index }) }
+        count += 1
+        if !tab.collapsed || filter.table {
+            list.push(IssueRow { tab: i, global: index + j, local: j })
+            if !filter.table && !item.hide_related {
+                for r in 0..item.related.len() { list.push(IssueRow { tab: i, global: index + j, local: j, related: r + 1 }) }
+            }
+        }
+    }
+    if count > 0 && !filter.table { list[first].count = count }
 }
 
 fn Workbench.problem_action(mut s: Workbench, a: Action) {
@@ -96,10 +104,12 @@ fn Workbench.problem_action(mut s: Workbench, a: Action) {
         .CollapseProblems => {
             let collapse = false
             for tab in s.tabs { if !tab.issues.is_empty() && !tab.issues_collapsed { collapse = true; break } }
-            for i in 0..s.tabs.len() { s.tabs[i].issues_collapsed = collapse }
+            for i in s.unopened_files() { if !s.unopened[i].collapsed { collapse = true; break } }
+            for i in 0..s.tabs.len() + s.unopened.len() { s.collapse_problems(i, collapse) }
         }
-        .ProblemGroup(i) => if i < s.tabs.len() {
-            s.tabs[i].issues_collapsed = !s.tabs[i].issues_collapsed
+        .ProblemGroup(i) => if i < s.tabs.len() + s.unopened.len() {
+            let collapsed = s.problem_head(i).collapsed
+            s.collapse_problems(i, !collapsed)
             s.mode = .ProblemList
             return
         }
@@ -124,6 +134,7 @@ fn Workbench.problem_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods, action:
         s.command(if action == .ShowProblems { .TogglePanel } else { action })
         return
     }
+    if s.leave_field(action) { return }
     if s.mode == .ProblemFilter && key != .Enter && key != .Down && key != .Up {
         s.field_key(key, mods)
         return
@@ -145,14 +156,15 @@ fn Workbench.problem_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods, action:
         .Left | .Right | .Enter => {
             if rows[i].count > 0 {
                 let tab = rows[i].tab
-                if initial && !s.tabs[tab].issues_collapsed && i < last { s.show_problem(rows[i + 1].global); return }
-                if key == .Enter || (key == .Right) == s.tabs[tab].issues_collapsed { s.problem_action(.ProblemGroup(tab)) }
+                let collapsed = s.problem_head(tab).collapsed
+                if initial && !collapsed && i < last { s.show_problem(rows[i + 1].global); return }
+                if key == .Enter || (key == .Right) == collapsed { s.problem_action(.ProblemGroup(tab)) }
             } else if rows[i].related != 0 {
                 if key == .Enter { s.follow_related(rows[i].tab, rows[i].local, rows[i].related - 1); return }
                 if key == .Left { i = i.saturating_sub(rows[i].related) }
             } else if key == .Enter { s.show_problem(rows[i].global); return }
             else {
-                let item = s.tabs[rows[i].tab].issues[rows[i].local]
+                let item = s.problem_issue(rows[i].tab, rows[i].local) ?? return
                 if !item.related.is_empty() && (key == .Right) == item.hide_related {
                     s.toggle_related(rows[i].tab, rows[i].local)
                     return
@@ -247,6 +259,7 @@ test "Problems filtering, collapse, table layout, F8 wrap and jump over unsorted
 fn Workbench.total_problems(s: Workbench) -> u64 {
     let count = 0u64
     for tab in s.tabs { count += tab.issues.len() }
+    for i in s.unopened_files() { count += s.unopened[i].issues.len() }
     count
 }
 

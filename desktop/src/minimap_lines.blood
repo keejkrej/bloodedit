@@ -1,0 +1,136 @@
+namespace bloodedit
+
+// Screen rows that the minimap shows around the first visible row.
+fn minimap_rows(track: ui.Rect, map_w: f32, total: u64, top: u64) -> MapRange {
+    let count = if map_w > 0.0 { (track.h / 2.0).to_u64() } else { 0u64 }
+    let first = map_start(total, count, top)
+    MapRange { first, last: std.num.min(total, first + count - 1) }
+}
+
+// The lines on screen, and those that the minimap adds. A minimap over folded
+// code can reach far down the file, so its share is bounded.
+@derive(Copy)
+struct TokenLines { view: MapRange, all: MapRange }
+
+fn token_lines(tab: Tab, l: Layout, projection: RowProjection, top: u64, height: u64) -> TokenLines {
+    let count = tab.model.buffer.lines()
+    let view = MapRange { first: std.num.min(top, count), last: std.num.min(count, top + height + 1) }
+    if l.map_w <= 0.0 { return TokenLines { view, all: view } }
+    let total = projection.total(count)
+    let track = l.content
+    track.h += l.find_space
+    let rows = minimap_rows(track, l.map_w, total, std.num.clamp(projection.row(view.first), 1u64, total))
+    let first = std.num.clamp(projection.location(rows.first).top, 1u64, count)
+    let last = std.num.clamp(projection.location(rows.last).top, 1u64, count)
+    let start = std.num.max(std.num.min(view.first, first), view.first.saturating_sub(1024))
+    TokenLines { view, all: MapRange { first: start, last: std.num.min(std.num.max(view.last, last), start + 2048) } }
+}
+
+// The next range to tokenize. The screen comes first. The minimap follows in
+// small steps, one for each frame, so that a jump never waits for it.
+fn TokenPage.next_range(page: TokenPage, tab: Tab, lines: TokenLines, complete: bool) -> Option<MapRange> {
+    let count = tab.model.buffer.lines()
+    let step: u64 = if complete { 4096 } else { 64 }
+    let first = page.rows.first
+    let last = std.num.min(count, first + page.rows.rows.len() - std.num.min(1u64, page.rows.rows.len()))
+    let inside = !page.rows.rows.is_empty() && lines.view.first >= first && lines.view.last <= last
+    if !inside {
+        let near = MapRange { first: std.num.max(1u64, lines.view.first.saturating_sub(100)), last: std.num.min(count, lines.view.last + 16) }
+        if !complete { return .Some(near) }
+        return .Some(MapRange { first: std.num.min(near.first, lines.all.first), last: std.num.max(near.last, lines.all.last) })
+    }
+    // Lines that nothing shows are dropped while the range moves.
+    let next = MapRange { first: std.num.max(first, lines.all.first.saturating_sub(200)), last: std.num.min(last, lines.all.last + 200) }
+    if last < lines.all.last { next.last = std.num.min(count, last + step) }
+    else if first > lines.all.first { next.first = std.num.max(1u64, first.saturating_sub(step)) }
+    else if page.version == tab.model.version && page.stamp == tab.stamp { return .None }
+    .Some(next)
+}
+
+// A minimap character is one pixel wide.
+const MAP_INK: u32 = 86
+
+fn paint_map_line(mut p: Surface, l: Layout, text: str, runs: [InkSpan], slot: u64, tab_size: u64,
+    band: editor.Band = editor.Band { left: 0, right: 1000000, final_row: true }) {
+    let start = l.content.x + l.content.w + 8.0
+    let y = l.content.y + slot.to_f32() * 2.0
+    let right = std.num.min(band.right, band.left + std.f32.max(0.0, l.map_w - 8.0).to_u64())
+    let col = 0u64
+    let at = 0u64
+    for run in runs {
+        if col >= right { break }
+        let a = col
+        while at < run.hi && at < text.len() && col < right {
+            let c = text.byte(at)
+            if c == 9 { col += tab_size - col % tab_size; at += 1 }
+            else if c < 128 { col += 1; at += 1 }
+            else {
+                let cluster = std.text.cluster_in(text, at, text.len())
+                col += cluster.width
+                at = cluster.end
+            }
+        }
+        let lo = std.num.max(a, band.left)
+        let hi = std.num.min(col, right)
+        if run.kind == .Space || hi <= lo || run.lo >= text.len() { continue }
+        let first = text.byte(run.lo)
+        let low = first == 46 || first == 44 || first == 95
+        // The compositor blends in linear light, which leaves dark text on a
+        // light ground too faint. Mix as VS Code does for its canvas instead.
+        let ink = mix_rgb(run.ink, p.t.editor, MAP_INK)
+        let box = rect(start + (lo - band.left).to_f32(), y + if low { 0.95f32 } else { 0.15f32 }, (hi - lo).to_f32(), if low { 0.8f32 } else { 1.5f32 })
+        p.box(box, ink)
+    }
+}
+
+test "the minimap takes the token colors of the editor in small steps after the screen" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets"), width: 1280.0, height: 800.0, minimap: true, welcome: false }
+        s.discover()
+        let text = ""
+        for i in 0..900u64 { text.push("export const value$i = \"text\"; // note\n") }
+        let tab = Tab.fresh("a.ts", "/p/a.ts")
+        tab.model = editor.Model.new(text)
+        s.tabs.push(move tab)
+        let l = s.dimensions()
+        assert l.map_w > 0.0 && s.refresh_tokens()
+        let first = s.grammars.pages[0].rows.rows.len()
+        assert first < 100
+        let steps: u64 = 0
+        while s.refresh_tokens() { steps += 1; assert steps < 40 }
+        let shown = token_lines(s.tabs[0], l, s.projections[0], 1, l.rows)
+        assert steps > 2 && shown.all.last > 250 && s.grammars.pages[0].rows.rows.len() >= shown.all.last
+        // An edit updates the same range at once, and a jump starts at the screen.
+        s.on_text("let a = 1;\n")
+        assert s.refresh_tokens() && s.grammars.pages[0].rows.rows.len() >= shown.all.last
+        assert !s.refresh_tokens()
+        s.tabs[0].top = 800
+        assert s.refresh_tokens() && s.grammars.pages[0].rows.first == 700
+        steps = 0
+        while s.refresh_tokens() { steps += 1; assert steps < 40 }
+        assert s.grammars.pages[0].rows.first < 700
+        s.tabs[0].top = 1
+        while s.refresh_tokens() {}
+        for name in ["Dark 2026", "Light 2026", "Monokai"] {
+            assert s.use_theme(name)
+            let _ = s.refresh_tokens()
+            let t = s.custom_theme ?? theme(s.light)
+            let paint = Surface { t, hover: .None }
+            draw_editor(s, s.tabs[0], l, mut paint)
+            let c = ColorState.new("a.ts")
+            let runs: Vec<InkSpan> = []
+            assert s.grammars.colored(s.tabs[0], 200, s.tabs[0].model.buffer.line(200), t, true, mut c, mut runs)
+            // Line 200 is far below the screen and has the ink of its keyword.
+            let y = l.content.y + 199.0 * 2.0
+            let found = false
+            for layer in paint.layers {
+                for box in layer.boxes {
+                    if box.at.x >= l.content.x + l.content.w && std.f32.abs(box.at.y - y - 0.15) < 0.01 && box.at.w == 6.0 {
+                        found = box.fill == ui.Color.from_rgb(mix_rgb(runs[0].ink, t.editor, MAP_INK), 1.0)
+                    }
+                }
+            }
+            assert found
+        }
+    }
+}

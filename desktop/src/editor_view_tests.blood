@@ -1,0 +1,154 @@
+namespace bloodedit
+
+fn view_fixture(name: str, parts: Vec<str>) -> Workbench {
+    let s = Workbench { welcome: false, width: 1280.0, height: 600.0 }
+    let text = ""
+    for part in parts { text.push(part) }
+    s.tabs.push(sample_tab(name, text))
+    s.tabs[0].diagnose()
+    move s
+}
+
+test "Change All Occurrences keeps the match, the view and the options of the highlight" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        for action in [Action.ChangeAll, Action.SelectMatches] {
+            let s = view_fixture("a.txt", ["foo\n", "row\n".repeat(200), "foo Foo\n", "row\n".repeat(200), "foobar\n"])
+            s.tabs[0].model.goto(editor.Position { line: 202, column: 1 })
+            s.reveal_with(.Center)
+            let at = s.tabs[0].model.caret()
+            s.tabs[0].model.select(editor.Selection { anchor: at, caret: at + 3 })
+            let top = s.tabs[0].top
+            handle(mut s, .Do(action))
+            assert s.tabs[0].model.position().line == 202 && s.tabs[0].top == top && top > 100
+            assert s.tabs[0].model.selections.len() == 4
+            s.tabs[0].model.select(editor.Selection { anchor: at, caret: at + 3 })
+            s.editor_options.read(std.json.Value.parse("{\"editor.selectedTextMatchMode\": \"caseSensitive\"}")?)
+            handle(mut s, .Do(action))
+            assert s.tabs[0].model.selections.len() == 3
+        }
+    }
+}
+
+test "Ctrl+D adds whole words from a caret and follows the find options from a selection" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.txt", ["foo foobar foo Foo"])
+        s.tabs[0].model.select(editor.Selection.at(1))
+        for _ in 0..3u64 { handle(mut s, .Do(.AddNext)) }
+        assert s.tabs[0].model.selections.len() == 2 && s.tabs[0].model.selections[1].lo() == 11
+        s.tabs[0].model.select(editor.Selection { anchor: 11, caret: 14 })
+        handle(mut s, .Do(.AddNext))
+        assert s.tabs[0].model.selections[1].lo() == 15
+    }
+}
+
+test "the last line is reachable below lenses without scrollBeyondLastLine" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.ts", ["row\n".repeat(99), "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n".repeat(4), "end"])
+        s.editor_options.read(std.json.Value.parse("{\"editor.scrollBeyondLastLine\": false}")?)
+        handle(mut s, .Key { key: .End, mods: ui.Mods { cmd: true } })
+        let l = s.dimensions()
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), l, false)
+        assert rows[rows.len() - 1].line == 120 && s.tabs[0].model.position().line == 120
+        let top = s.tabs[0].top
+        let _ = s.refresh_rows()
+        assert s.scrollbar_for(false).limit == top - 1
+        handle(mut s, .Wheel { x: l.content.x + 20.0, y: l.content.y + 20.0, dx: 0.0, dy: l.line_h * 9.0, mods: ui.Mods {} })
+        assert s.tabs[0].top == top
+    }
+}
+
+test "Home and End stop at the edges of a wrapped row before the edges of the line" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.md", ["  word", " word".repeat(120)])
+        assert s.wrapped(s.tabs[0])
+        let bands = s.tabs[0].lines_at(1, s.dimensions(), true, 0)
+        let end = s.tabs[0].model.buffer.len()
+        s.tabs[0].model.select(editor.Selection.at(4))
+        handle(mut s, .Key { key: .End, mods: ui.Mods { shift: true } })
+        assert s.tabs[0].model.primary() == editor.Selection { anchor: 4, caret: bands[0].right - 1 }
+        handle(mut s, .Key { key: .End, mods: ui.Mods {} })
+        assert s.tabs[0].model.caret() == end
+        let inside = bands[1].left + 9
+        s.tabs[0].model.select(editor.Selection.at(inside))
+        handle(mut s, .Key { key: .Home, mods: ui.Mods {} })
+        let edge = s.tabs[0].model.caret()
+        assert edge >= bands[1].left && edge < inside
+        handle(mut s, .Key { key: .Home, mods: ui.Mods {} })
+        assert s.tabs[0].model.caret() == 2
+        handle(mut s, .Key { key: .Home, mods: ui.Mods {} })
+        assert s.tabs[0].model.caret() == 0
+    }
+}
+
+test "Cursor Undo opens the fold that hides the caret" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.ts", ["function f() {\n", "  row()\n".repeat(60), "}\n", "f()\n".repeat(20)])
+        s.tabs[0].model.goto(editor.Position { line: 40, column: 3 })
+        s.reveal()
+        handle(mut s, .Key { key: .Home, mods: ui.Mods { cmd: true } })
+        handle(mut s, .Do(.FoldHere))
+        assert s.tabs[0].is_folded(1)
+        handle(mut s, .Do(.CursorUndo))
+        assert s.tabs[0].model.position().line == 40 && !s.tabs[0].is_folded(1)
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), s.dimensions(), false)
+        assert rows[0].line <= 40 && rows[rows.len() - 1].line >= 40
+    }
+}
+
+priv fn drag_below(mut s: Workbench, steps: u64) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let l = s.dimensions()
+    let x = l.content.x + 2.0
+    handle(mut s, .Down { action: .Edit, x, y: l.content.y + 3.0, clicks: 1, mods: ui.Mods {}, button: .Left })
+    for _ in 0..steps { handle(mut s, .Move { x, y: l.content.y + l.content.h + 20.0, action: .None }) }
+}
+
+test "a drag below the editor selects to the last visible row and scrolls past folds" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.ts", ["row\n".repeat(99), "function f() {\n", "  row()\n".repeat(298), "}\n", "f()\n".repeat(200)])
+        s.tabs[0].model.goto(editor.Position { line: 100, column: 1 })
+        handle(mut s, .Do(.FoldHere))
+        s.tabs[0].top = 90
+        drag_below(mut s, 20)
+        let rows = viewport(s.tabs[0], s.tabs[0].view(), s.dimensions(), false)
+        assert rows[0].line == 408 && s.tabs[0].model.primary().anchor == 89 * 4
+        assert s.tabs[0].model.position().line == rows[rows.len() - 1].line
+    }
+}
+
+test "a drag over wrapped text scrolls one row and ends at the end of the file" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = view_fixture("a.md", ["word ".repeat(2000), "\nlast"])
+        drag_below(mut s, 1)
+        assert s.tabs[0].top == 1 && s.tabs[0].sub == 1
+        assert s.tabs[0].model.position().line == 1
+        s.tabs[0].top = 2
+        s.tabs[0].sub = 0
+        drag_below(mut s, 1)
+        assert s.tabs[0].model.caret() == s.tabs[0].model.buffer.len()
+    }
+}
+
+test "large and read-only documents have bracket pairs, scanned in steps after a pause" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let fixed = sample_tab("b.ts", "f({\n})\n")
+        fixed.readonly = true
+        fixed.diagnose()
+        assert fixed.pairs.len() == 2 && fixed.issues.is_empty()
+        let s = view_fixture("a.ts", ["f({\n})\n".repeat(39000)])
+        s.now_ns = 1000
+        handle(mut s, .Tick)
+        let steps = 0u64
+        while s.lines_due != 0 { handle(mut s, .RefreshLines); steps += 1 }
+        assert s.tabs[0].pairs.len() == 78000 && s.tabs[0].issues.is_empty() && steps > 3
+        assert s.tabs[0].pairs[77999].close == 273000 - 2 && s.tabs[0].pairs[77999].depth == 0
+        s.tabs[0].diagnose()
+        assert s.tabs[0].pairs.len() == 78000
+        handle(mut s, .Text("x"))
+        assert s.tabs[0].pairs.is_empty() && s.lines_due == 300001000
+        while s.lines_due != 0 { handle(mut s, .RefreshLines) }
+        assert s.tabs[0].pairs.len() == 78000 && s.tabs[0].pairs[0].open == 3
+        s.tabs[0].lang = "txt"
+        s.tabs[0].diagnose()
+        assert s.tabs[0].pairs.is_empty() && s.tabs[0].pair_scan.is_none()
+    }
+}

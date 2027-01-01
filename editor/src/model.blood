@@ -56,6 +56,9 @@ pub struct Model {
     priv future: Vec<Step> = []
     priv weight: u64 = 0
     priv goal: Option<u64> = .None
+    // The selections after Add Selection to Next Find Match started from an
+    // empty one. While they are unchanged it adds whole words only.
+    words: Vec<Selection> = []
     stops: Vec<Stop> = []
     stop_id: u64 = 0
     /// Optional second view. Track its endpoints on edits and history replay.
@@ -66,6 +69,9 @@ pub struct Model {
     // as selections. Their visibility is independent of undo history.
     pub folds: Vec<Fold> = []
     pub manual_folds: Vec<Fold> = []
+    /// Selection anchor and Find in Selection range. Both follow edits.
+    pub anchor: Option<u64> = .None
+    pub scope: Option<Selection> = .None
 }
 
 pub fn Model.new(text: str) -> Model {
@@ -144,6 +150,7 @@ priv fn Model.splice(mut m: Model, lo: u64, hi: u64, text: str) {
             caret: shifted(mark.caret, lo, hi, text.len())
         })
     }
+    if m.anchor.is_some() || m.scope.is_some() { m.track_marks(lo, hi, text.len()) }
     let _ = m.buffer.splice(lo, hi, text)
 }
 

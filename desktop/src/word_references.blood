@@ -5,6 +5,7 @@ namespace bloodedit
 // view or presenting textual matches as semantic references.
 struct WordReferences {
     active: bool = false
+    panel: bool = false
     origin: str = ""
     project: str = ""
     version: u64 = 0
@@ -22,19 +23,31 @@ fn Workbench.word_references(mut s: Workbench) needs { std.sys.Fs } {
     let at = tab.model.caret()
     let term = tab.word(at)
     if term.is_empty() { s.notice("Place the cursor on an identifier to find references."); return }
+    let path = tab.path.clone()
+    let version = tab.model.version
+    s.cancel()
+    if !s.search_word(term, path, false) { s.references_in_file(); return }
+    s.word_refs.at = at
+    s.word_refs.version = version
+}
+
+fn Workbench.search_word(mut s: Workbench, term: str, path: str, panel: bool) -> bool needs { std.sys.Fs } {
     let opts = editor.FindOptions { sensitive: true, word: true }
     let query = editor.Query.compile(term, opts)
-    if query.is_none() { s.references_in_file(); return }
+    if query.is_none() { return false }
     let job = WordReferences {
-        active: true, origin: tab.path.clone(), project: s.tree.identity(), version: tab.model.version, at,
-        search: Workspace { needle: move term, opts, query: move query, include_globs: search_patterns("*.blood") }
+        active: true, panel, origin: path.clone(), project: s.tree.identity(),
+        search: Workspace { needle: term.clone(), opts, query: move query, include_globs: search_patterns("*.blood") }
     }
     job.search.index_files(s.tree)
-    s.cancel()
+    if s.word_refs.panel { s.refs.waiting = false }
     s.word_refs = move job
+    if panel { s.refs.waiting = true }
+    true
 }
 
 fn Workbench.reference_origin(s: Workbench) -> bool {
+    if s.word_refs.panel { return s.word_refs.active && s.refs.waiting && s.tree.identity() == s.word_refs.project }
     if !s.has_file() || s.mode != .Normal || !s.word_refs.active { return false }
     let tab = s.tabs[s.active]
     tab.path == s.word_refs.origin && s.tree.identity() == s.word_refs.project &&
@@ -53,10 +66,14 @@ fn Workbench.advance_references(mut s: Workbench) needs { std.sys.Fs } {
         for match_item in job.search.results {
             if same_path(match_item.path, job.origin) { found = true; break }
         }
-        if !found && job.search.query is .Some(query) {
-            let buffer = s.tabs[s.active].model.buffer.text()
+        if !found && job.search.query is .Some(query) && reference_text(job.origin, s.tabs) is .Some(buffer) {
             job.search.match_file(query, job.origin, s.tree.relative(job.origin), buffer)
         }
+    }
+    if job.panel {
+        s.refs.partial = job.search.limited || job.search.results.len() >= RESULT_LIMIT || job.search.skipped > 0
+        s.refs.fill(std.mem.replace(mut job.search.results, []))
+        return
     }
     if job.search.results.is_empty() { s.notice("No text matches found for ${job.search.needle}."); return }
     let limited = job.search.limited || job.search.results.len() >= RESULT_LIMIT || job.search.skipped > 0

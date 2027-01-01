@@ -1,0 +1,74 @@
+namespace bloodedit
+
+// The hover of the editor group without focus. It never moves the focus or
+// touches the active document's own request.
+fn Workbench.other_tip(mut s: Workbench) {
+    let hit = s.text_under(.OtherEdit, s.mouse_x, s.mouse_y) ?? return
+    let i = hit.tab
+    let pos = s.tabs[i].model.buffer.position(hit.at)
+    let (path, version) = (s.tabs[i].path.clone(), s.tabs[i].model.version)
+    let read = PointerRead { stage: .Queued, other: true, path: move path, version, at: hit.at }
+    let served = s.served(i, .Inspect)
+    for k in 0..s.tabs[i].diagnostic_count() {
+        if !s.tabs[i].diagnostic(k).includes(pos) { continue }
+        s.tooltip = s.tabs[i].diagnostic(k).text.clone()
+        s.issue_hover = IssueHover { visible: true, tab: i, local: k, version, other: true }
+        if served { s.reading.hover = move read }
+        return
+    }
+    if s.link_tip() { return }
+    let word = s.tabs[i].model.buffer.identifier_at(hit.at)
+    if word.empty() { return }
+    s.show_preview()
+    if served { s.reading.hover = move read; return }
+    let hint = script_tip(s.tabs[i], hit.at)
+    if !hint.is_empty() {
+        s.document_hover_at((try std.json.Value.parse("{\"kind\":\"plaintext\",\"value\":${std.json.encode(hint)}}")).ok() ?? .Null, false, true, hit.at)
+    }
+}
+
+fn Workbench.other_hover(mut s: Workbench, i: u64, at: u64, contents: std.json.Value) {
+    if s.mode != .Normal || s.drag != .None { return }
+    if s.issue_hover.visible {
+        if s.issue_hover.other && s.issue_hover.tab == i { s.issue_hover.extra = wire_text(contents) }
+        return
+    }
+    if s.hover == .OtherEdit { s.document_hover_at(contents, false, true, at) }
+}
+
+// "Follow link (ctrl + click)" for the link under the pointer.
+fn Workbench.link_tip(mut s: Workbench) -> bool {
+    let hit = s.text_under(s.hover, s.mouse_x, s.mouse_y) ?? return false
+    let link = s.link_at(hit.tab, hit.at) ?? return false
+    let label = if link.tooltip.is_empty() { "Follow link" } else { link.tooltip.clone() }
+    let keys = s.link_keys()
+    let plain = "$label ($keys)"
+    let (file, version) = (s.tabs[hit.tab].path.clone(), s.tabs[hit.tab].model.version)
+    let runs: Vec<MdRun> = [MdRun { text: move label, link: link.target.clone() }, MdRun { text: " ($keys)" }]
+    s.documentation = DocumentationHover { plain: plain.clone(), text: plain.clone(), base: 1, file: move file, version,
+        start: link.lo, end: link.hi, other: hit.other, blocks: [MdBlock { runs: move runs }], font: s.documentation.font }
+    s.tooltip = move plain
+    true
+}
+
+priv fn Workbench.link_keys(s: Workbench) -> str {
+    let mac = std.os.target() is .MacOs
+    if s.active_options().editor.ctrl_cursors { if mac { "option + click" } else { "alt + click" } }
+    else if mac { "cmd + click" } else { "ctrl + click" }
+}
+
+fn Workbench.follow_documentation(mut s: Workbench, n: u64) needs { std.sys.Fs, ui.desktop.Host } {
+    if n >= s.documentation.page.items.len() { return }
+    let link = s.documentation.page.items[n].link.clone()
+    let file = s.documentation.file.clone()
+    if openable(link) { s.follow_link(link, file) }
+}
+
+// A click with the link modifier moves the caret, then follows the link.
+fn Workbench.click_link(mut s: Workbench, x: f32, y: f32) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let hit = s.text_under(.Edit, x, y) ?? return false
+    let link = s.link_at(hit.tab, hit.at) ?? return false
+    s.tabs[hit.tab].model.select(editor.Selection.at(hit.at))
+    s.open_source_link(hit.tab, link)
+    true
+}

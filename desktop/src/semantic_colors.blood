@@ -37,8 +37,9 @@ fn first_semantic(spans: [SemanticSpan], line: u64) -> u64 {
 
 // Preserve the grammar colors between semantic spans and all original
 // byte ranges. This also handles a range contained inside a single run.
-fn SemanticSession.overlay(service: SemanticSession, tab: Tab, line: u64, t: Theme, mut runs: Vec<InkSpan>) {
-    if service.jobs.is_empty() || runs.is_empty() { return }
+fn SemanticSession.overlay(service: SemanticSession, tab: Tab, line: u64, t: Theme, mut runs: Vec<InkSpan>, styles: ScopeTheme = ScopeTheme {}) {
+    if service.jobs.is_empty() || runs.is_empty() || (styles.has_semantic() && !styles.semantic) { return }
+    let language = language_id(tab.language_file())
     for job in service.jobs {
         if !job.finished || job.version != tab.model.version || job.path != tab.path { continue }
         let cursor = first_semantic(job.spans, line)
@@ -61,7 +62,8 @@ fn SemanticSession.overlay(service: SemanticSession, tab: Tab, line: u64, t: The
                 let span = run
                 span.lo = at
                 span.hi = std.num.min(run.hi, mark.hi)
-                span.ink = service.ink(mark, t, span.ink)
+                if styles.semantic { service.style(styles, mark, language).apply(mut span) }
+                else { span.ink = service.ink(mark, t, span.ink) }
                 if service.has(mark.modifiers, "deprecated") { span.strike = true }
                 output.push(span)
                 at = span.hi
@@ -80,12 +82,12 @@ fn SemanticSession.overlay(service: SemanticSession, tab: Tab, line: u64, t: The
 // The other editor group can display a different language from the active
 // editor. Job paths and revisions identify the correct server's overlay.
 fn Workbench.overlay_semantic(s: Workbench, tab: Tab, line: u64, t: Theme, mut runs: Vec<InkSpan>) {
-    s.ls.semantic.overlay(tab, line, t, mut runs)
+    s.ls.semantic.overlay(tab, line, t, mut runs, s.grammars.styles)
     if s.services.parked.is_empty() || tab.path.is_empty() { return }
     for server in s.services.parked {
         for job in server.semantic.jobs {
             if job.path == tab.path && job.version == tab.model.version {
-                server.semantic.overlay(tab, line, t, mut runs)
+                server.semantic.overlay(tab, line, t, mut runs, s.grammars.styles)
                 return
             }
         }

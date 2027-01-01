@@ -10,7 +10,7 @@ fn normalized_section(values: std.json.Value) -> std.json.Value {
     let prefs = Preferences {
         editor: o.editor, font_size: o.font.to_u64(), font_family: effective.family.clone(), line_height: o.height
         tab_size: o.size, spaces: o.spaces, minimap: o.minimap, numbers: o.numbers, wrap: o.wrap,
-        whitespace: o.whitespace, auto_close: o.auto_close, auto_save: o.auto_save, trim: o.trim
+        auto_close: o.auto_close, auto_save: o.auto_save, trim: o.trim
         file_eol: if o.eol == .CRLF { "\r\n" } else { "\n" }
     }
     let text = prefs.settings_json()

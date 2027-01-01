@@ -46,6 +46,7 @@ fn GrammarCache.retheme(mut cache: GrammarCache, addons: Addons, key: str, t: Th
     for entry in addons.themes {
         if key == entry.label || key == entry.id {
             cache.styles.read(entry.file, entry.root, t.editor, 0)
+            cache.styles.complete_semantic()
             break
         }
     }
@@ -53,13 +54,12 @@ fn GrammarCache.retheme(mut cache: GrammarCache, addons: Addons, key: str, t: Th
     true
 }
 
-fn LoadedGrammar.update(mut g: LoadedGrammar, mut page: TokenPage, tab: Tab, first: u64, last: u64, styles: ScopeTheme) -> bool {
+fn LoadedGrammar.update(mut g: LoadedGrammar, mut page: TokenPage, tab: Tab, view: TokenLines, complete: bool, styles: ScopeTheme) -> bool {
     let .Some(tm) = std.mem.replace(mut g.tokenizer, .None) else { return false }
-    let before = page.rows.first
-    let changed = page.version != tab.model.version || page.stamp != tab.stamp
-    if changed || first < before || last >= before + page.rows.rows.len() {
-        let start = std.num.max(1u64, first.saturating_sub(100))
-        let stop = std.num.min(tab.model.buffer.lines(), last + 16)
+    let changed = false
+    if page.next_range(tab, view, complete) is .Some(range) {
+        let start = range.first
+        let stop = range.last
         let lines: Vec<str> = []
         let budget: u64 = 262144
         for line in start..stop + 1 {
@@ -84,7 +84,7 @@ fn LoadedGrammar.update(mut g: LoadedGrammar, mut page: TokenPage, tab: Tab, fir
     changed
 }
 
-fn GrammarCache.update(mut cache: GrammarCache, group: u64, addons: Addons, tab: Tab, top: u64, height: u64)
+fn GrammarCache.update(mut cache: GrammarCache, group: u64, addons: Addons, tab: Tab, lines: TokenLines, complete: bool)
     -> bool needs { std.sys.Fs } {
     if tab.preferences.is_some() || tab.extension.is_some() || tab.search_page.is_some() || tab.comparison.is_some() ||
         tab.picture.is_some() || tab.markdown.is_some() || tab.is_markdown() {
@@ -99,8 +99,7 @@ fn GrammarCache.update(mut cache: GrammarCache, group: u64, addons: Addons, tab:
     if cache.pages[group].key != key || cache.pages[group].id != tab.document_id {
         cache.pages[group] = TokenPage { slot, id: tab.document_id, key }
     }
-    let end = std.num.min(tab.model.buffer.lines(), top + height + 1)
-    cache.loaded[slot].update(mut cache.pages[group], tab, top, end, cache.styles)
+    cache.loaded[slot].update(mut cache.pages[group], tab, lines, complete, cache.styles)
 }
 
 fn Workbench.refresh_tokens(mut s: Workbench) -> bool needs { std.sys.Fs } {
@@ -109,13 +108,15 @@ fn Workbench.refresh_tokens(mut s: Workbench) -> bool needs { std.sys.Fs } {
     let key = if s.custom_theme.is_some() { s.theme_name.clone() } else if s.light { "Light 2026" } else { "Dark 2026" }
     if s.mode == .Theme && s.preview_colors is .Some(preview) { t = preview; key = s.preview_name.clone() }
     let changed = s.grammars.retheme(s.addons, key, t)
-    let height = s.dimensions().rows
+    let l = s.dimensions()
     let active = s.active
     let _ = s.doc_key(active)
-    if s.grammars.update(0, s.addons, s.tabs[active], s.tabs[active].top, height) { changed = true }
+    let lines = token_lines(s.tabs[active], l, s.projections[0], s.tabs[active].top, l.rows)
+    if s.grammars.update(0, s.addons, s.tabs[active], lines, s.render) { changed = true }
     if s.split is .Some(i) && i < s.tabs.len() {
         let _ = s.doc_key(i)
-        if s.grammars.update(1, s.addons, s.tabs[i], s.other.top, height) { changed = true }
+        let other = token_lines(s.tabs[i], s.inactive_layout(l), s.projections[1], s.other.top, l.rows)
+        if s.grammars.update(1, s.addons, s.tabs[i], other, s.render) { changed = true }
     }
     changed
 }

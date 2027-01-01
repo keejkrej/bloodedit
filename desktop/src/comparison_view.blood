@@ -84,7 +84,7 @@ fn comparison_mark(l: Layout, d: Comparison, which: bool, line: u64, text: str, 
     .Some(l.content.x + (col - d.left).to_f32() * l.cell)
 }
 
-fn comparison_side(s: Workbench, tab: Tab, d: Comparison, l: Layout, added: bool, mut p: Surface) {
+fn comparison_side(s: Workbench, tab: Tab, d: Comparison, l: Layout, added: bool, mut p: Surface, focused: bool) {
     let t = p.t
     let x = l.area.x
     let marker = if added { "+" } else { "−" }
@@ -145,8 +145,8 @@ fn comparison_side(s: Workbench, tab: Tab, d: Comparison, l: Layout, added: bool
         p.text(rect(x + 5.0, y, 39.0, l.line_h), "$line", t.line_number, std.f32.min(l.font, 14.0), l.face, .Right)
         let caret = comparison_mark(l, d, added, line, text, y, tab.model.tab_size, mut p)
         let current = ViewRow { line, sub: 0, band: editor.Band { left: d.left, right: d.left + l.columns, final_row: true } }
-        paint_line(mut p, l, tab, text, runs, current, y, l.font, s.whitespace)
-        if caret is .Some(cx) && s.mode == .Normal && (!s.cursor_hidden || !s.editor_options.blink || s.render) {
+        paint_line(mut p, l, tab, text, runs, current, y, l.font, s.editor_options.render_whitespace == ALL_WHITESPACE)
+        if focused && caret is .Some(cx) && s.mode == .Normal && (!s.cursor_hidden || !s.editor_options.blink || s.render) {
             p.box(rect(cx, y, 2.0, l.line_h), t.active)
         }
     }
@@ -182,15 +182,15 @@ fn diff_track(l: Layout, left: bool) -> ui.Rect {
     rect(edge - 31.0, l.content.y, 30.0, l.content.h)
 }
 
-fn draw_comparison(s: Workbench, tab: Tab, d: Comparison, l: Layout, mut p: Surface) {
+fn draw_comparison(s: Workbench, tab: Tab, d: Comparison, l: Layout, mut p: Surface, focused: bool = true) {
     let t = p.t
     let left = comparison_layout(l, false)
     let right = comparison_layout(l, true)
     let split = right.area.x - 1.0
     if !d.code.is_empty() || tab.snapshot.is_some() { comparison_crumb(s, d, l, mut p) }
     p.box(rect(split, l.content.y, 1.0, l.content.h), t.border)
-    comparison_side(s, tab, d, left, false, mut p)
-    comparison_side(s, tab, d, right, true, mut p)
+    comparison_side(s, tab, d, left, false, mut p, focused)
+    comparison_side(s, tab, d, right, true, mut p, focused)
     if d.changes.is_empty() {
         p.text(rect(l.area.x + 15.0, l.area.y + TABS, left.area.w - 20.0, CRUMBS), "No differences", t.secondary, 12.0, ui.FACE_REGULAR, .Right)
     }

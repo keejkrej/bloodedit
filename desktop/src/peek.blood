@@ -15,6 +15,8 @@ struct LocationPeek {
     cursor: u64 = 0
     scroll: u64 = 0
     error: str = ""
+    calls: CallTree = CallTree {}
+    calls_from: SymbolAnchor = SymbolAnchor {}
 }
 
 struct PeekGroup {
@@ -171,7 +173,7 @@ fn Workbench.follow_location(mut s: Workbench, aside: bool, line: u64 = 0) needs
         else { s.open_to_side(choice.path) }
         if !choice.path.is_empty() && !same_path(s.tabs[s.active].path, choice.path) { return }
     }
-    s.jump(choice)
+    s.jump(choice, .Center)
     if choice.highlight > 0 && s.has_file() && (choice.path.is_empty() || same_path(choice.path, s.tabs[s.active].path)) {
         let span = peek_span(s.tabs[s.active].model.buffer, choice)
         s.tabs[s.active].model.select(span)
@@ -180,6 +182,7 @@ fn Workbench.follow_location(mut s: Workbench, aside: bool, line: u64 = 0) needs
 }
 
 fn Workbench.peek_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if s.peek.calls.active { return s.call_peek_key(key, mods) }
     if s.peek.rows.is_empty() { s.cancel(); return true }
     let row = std.num.min(s.peek.cursor, s.peek.rows.len() - 1)
     let item = s.peek.rows[row]
@@ -222,6 +225,10 @@ fn Workbench.peek_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool ne
 fn Workbench.scroll_locations(mut s: Workbench, l: Layout, x: f32, dx: f32, dy: f32) {
     if s.selected >= s.choices.len() { return }
     let area = s.peek_area(l)
+    if x > s.peek_divider(area) && s.peek.calls.active {
+        s.peek.calls.top = shift_index(s.peek.calls.top, dy / ROW, s.peek.calls.rows.len().saturating_sub(s.call_rows(true)))
+        return
+    }
     if x > s.peek_divider(area) {
         let n = s.peek.rows.len().saturating_sub((area.h / ROW).to_u64().saturating_sub(1))
         s.peek.scroll = shift_index(s.peek.scroll, dy / ROW, n)
@@ -235,6 +242,7 @@ fn Workbench.scroll_locations(mut s: Workbench, l: Layout, x: f32, dx: f32, dy: 
 }
 
 fn Workbench.peek_pointer(mut s: Workbench, action: Action, clicks: u32, mods: ui.Mods) needs { std.sys.Fs } {
+    if s.peek.calls.active { s.call_peek_pointer(action, clicks, mods); return }
     match action {
         .PeekOpen => s.follow_location(mods.cmd || mods.opt)
         .PeekSource(line) => if clicks > 1 { s.follow_location(mods.cmd || mods.opt, line) }

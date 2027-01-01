@@ -32,9 +32,8 @@ fn scoped_spans(text: str, token: textmate.Token, ink: ScopeInk, t: Theme,
                 pos += 1
             }
         }
-        let link = kind == .StringLit && (text[start..pos].starts_with("https://") || text[start..pos].starts_with("http://"))
         runs.push(InkSpan { lo: start, hi: pos, ink: rgb, kind, bold: ink.bold, italic: ink.italic,
-            underline: link || ink.underline, strike: ink.strike })
+            underline: ink.underline, strike: ink.strike })
     }
 }
 
@@ -55,9 +54,13 @@ fn GrammarCache.colored(cache: GrammarCache, tab: Tab, line: u64, text: str, t: 
         if palette[token.scope].script { embedded = true }
         scoped_spans(text, token, palette[token.scope], t, mut state, mut runs)
     }
-    let file_script = state.script
-    if embedded { state.script = true }
-    state.script_line(text, t, mut runs)
-    state.script = file_script
+    // This pass imitates the server's colors for the default themes. Other
+    // themes show the grammar until the semantic tokens arrive.
+    if t.tokens.plain == UNSET_RGB {
+        let file_script = state.script
+        if embedded { state.script = true }
+        state.script_line(text, t, mut runs)
+        state.script = file_script
+    }
     true
 }

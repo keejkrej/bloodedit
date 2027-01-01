@@ -83,6 +83,7 @@ fn Theme.read_colors(mut t: Theme, c: std.json.Value) {
     t.focus = themed(c, "focusBorder", t.chrome, t.focus)
     t.hover = themed(c, "list.hoverBackground", t.chrome, t.hover)
     t.selected = themed(c, "list.inactiveSelectionBackground", t.chrome, t.selected)
+    t.row = themed(c, "list.inactiveSelectionBackground", t.chrome, t.row)
     t.selection = themed(c, "editor.selectionBackground", t.editor, t.selection)
     t.word = themed(c, "editor.wordHighlightBackground", t.editor, t.word)
     t.suggest = themed(c, "quickInputList.focusBackground", t.chrome, t.suggest)
@@ -127,19 +128,20 @@ fn Theme.read_colors(mut t: Theme, c: std.json.Value) {
     t.removed_line = themed(c, "diffEditor.removedLineBackground", t.editor, t.removed_line)
     t.added_text = themed(c, "diffEditor.insertedTextBackground", t.diff_line(true), t.added_text)
     t.removed_text = themed(c, "diffEditor.removedTextBackground", t.diff_line(false), t.removed_text)
+    t.reading.read(c, t.editor)
     t.tokens.plain = t.code
 }
 
-fn Theme.read_theme(mut t: Theme, file: str, root: str, depth: u64) -> bool needs { std.sys.Fs } {
+fn Theme.read_theme(mut t: Theme, file: str, root: str, depth: u64, mut table: ColorTable) -> bool needs { std.sys.Fs } {
     if depth >= 8 { return false }
     let .Some(doc) = read_config(file) else { return false }
     if !doc.is_object() { return false }
     let include = string_field(doc, "include")
     if !include.is_empty() {
         let .Some(other) = contribution_path(root, parent(file), include) else { return false }
-        if !t.read_theme(other, root, depth + 1) { return false }
+        if !t.read_theme(other, root, depth + 1, mut table) { return false }
     }
-    if doc.get_view("colors") is .Some(colors) { t.read_colors(colors) }
+    if doc.get_view("colors") is .Some(colors) { t.read_colors(colors); table.read(colors) }
     if doc.get_view("tokenColors") is .Some(tokens) && tokens.is_array() {
         for i in 0..std.num.min(10000u64, tokens.len()) {
             let .Some(token) = tokens.at_view(i) else { continue }
@@ -150,6 +152,7 @@ fn Theme.read_theme(mut t: Theme, file: str, root: str, depth: u64) -> bool need
         }
     }
     if t.tokens.variable == UNSET_RGB { t.tokens.variable = t.code }
+    if depth == 0 { t.marks = table.marks(t); t.bars = table.bars(t); t.reading.finish(table, t) }
     true
 }
 
@@ -204,7 +207,17 @@ fn Workbench.theme_named(s: Workbench, name: str) -> Option<Theme> needs { std.s
     for entry in s.addons.themes {
         if std.text.lower(entry.id) != lower && std.text.lower(entry.label) != lower { continue }
         let t = theme(entry.light)
-        if !t.read_theme(entry.file, entry.root, 0) { return .None }
+        // The registered backgrounds of the side bar, the tabs, widgets and rows.
+        t.chrome = if entry.contrast { if entry.light { 0xffffff } else { 0x000000 } } else if entry.light { 0xf3f3f3 } else { 0x252526 }
+        t.popup = if entry.contrast && !entry.light { 0x0c141f } else { t.chrome }
+        t.tabstrip = t.chrome
+        if !entry.contrast {
+            t.selected = if entry.light { 0xe4e6f1 } else { 0x37373d }
+            t.row = t.selected
+        }
+        t.reading = ReadingPalette.registered(entry.light)
+        let table = ColorTable { light: entry.light, contrast: entry.contrast }
+        if !t.read_theme(entry.file, entry.root, 0, mut table) { return .None }
         return .Some(t)
     }
     .None

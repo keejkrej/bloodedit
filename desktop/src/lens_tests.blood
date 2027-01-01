@@ -101,7 +101,7 @@ test "live TypeScript CodeLens opens references and implementations from the sym
         s.editor_options.reference_lens = true
         s.editor_options.all_functions = true
         s.editor_options.implementation_lens = true
-        let server: Option<std.sys.PipeChild> = .None
+        let server: Option<std.sys.IoChild> = .None
         defer end_child(move server)
         s.command(.LanguageStart)
         drive_client(mut s, mut server)

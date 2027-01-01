@@ -1,0 +1,300 @@
+namespace bloodedit
+
+const FILE_CANDIDATES: u64 = 512
+const EDITOR_HISTORY: u64 = 200
+const COMMAND_HISTORY: u64 = 50
+
+fn Workbench.history_choice(s: Workbench, index: u64) -> Choice {
+    let tab = s.tabs[index]
+    Choice { title: tab.name.clone(), action: .Tab(index), detail: s.quick_folder(tab.path), path: tab.path.clone() }
+}
+
+// The editor history: open and closed files in one most recently used order.
+// Files keep the order of `recent`; editors without a file, such as an
+// untitled buffer, are placed by the time they were last shown.
+fn Workbench.editor_history(s: Workbench) -> Vec<Choice> {
+    let order: Vec<UsedEditor> = []
+    for i in 0..s.tabs.len() {
+        let tab = s.tabs[i]
+        let stamp = std.num.max(tab.used_left, tab.used_right)
+        order.push(UsedEditor { index: i, when_used: if i == s.active { s.use_order + 1 } else { stamp } })
+    }
+    order.sort_by(|x: UsedEditor, y: UsedEditor| -> Ordering {
+        if x.when_used == y.when_used { x.index.cmp(y.index) } else { y.when_used.cmp(x.when_used) }
+    })
+    let list: Vec<Choice> = []
+    let next = 0u64
+    if !order.is_empty() { list.push(s.history_choice(order[0].index)); next = 1 }
+    for path in s.recent {
+        let open: Option<u64> = .None
+        for i in 0..order.len() { if same_path(s.tabs[order[i].index].path, path) { open = .Some(i); break } }
+        if open is .Some(at) {
+            while next <= at { list.push(s.history_choice(order[next].index)); next += 1 }
+        } else if s.tree.root.is_empty() || s.tree.in_workspace(path) {
+            // The list is shared by all folders, the history is not.
+            list.push(Choice { title: base(path), path: path.clone(), detail: s.quick_folder(path) })
+        }
+    }
+    while next < order.len() { list.push(s.history_choice(order[next].index)); next += 1 }
+    move list
+}
+
+fn Workbench.in_history(s: Workbench, pick: Choice) -> bool {
+    if pick.action is .Tab(_) || pick.action is .OtherTab(_) { return true }
+    for path in s.recent { if same_path(path, pick.path) { return true } }
+    false
+}
+
+// Whether the file name in `path` starts with `prefix`, ignoring ASCII case.
+fn named_like(path: str, prefix: str) -> bool {
+    let start = path.len()
+    while start > 0 && !slash(path.byte(start - 1)) { start -= 1 }
+    if path.len() - start < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(path.byte(start + i)) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn Workspace.file_candidates(w: Workspace, query: FileQuery, native: bool) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let seen = Set.new<u64>()
+    let words: Vec<str> = []
+    if query.pieces.is_empty() { words.push(query.whole.text.clone()) }
+    for piece in query.pieces { words.push(piece.text.clone()) }
+    let needle = std.text.join(words, " ")
+    needle = if native { needle.replace("/", "\\") } else { needle.replace("\\", "/") }
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for hit in matcher.rank_lines(needle, w.files.view_of(), FILE_CANDIDATES, .Fuzzy) {
+        if seen.insert(hit.index) { found.push(hit.index) }
+    }
+    if found.len() < FILE_CANDIDATES || query.separated { return move found }
+    // A short query can fill that list with folders. Files named after the
+    // query always rank first, so make sure they take part.
+    let prefix = std.text.ascii_lower_str(query.whole.text)
+    for i in 0..w.files.len() {
+        if found.len() >= 2 * FILE_CANDIDATES { break }
+        if named_like(w.files[i], prefix) && seen.insert(i) { found.push(i) }
+    }
+    move found
+}
+
+// "edt " lists the open editors of each group in the order of their tabs.
+fn Workbench.open_editors(s: Workbench, needle: str) -> Vec<Choice> {
+    let query = FileQuery.new(needle)
+    let list: Vec<Choice> = []
+    for right in [false, true] {
+        if right && s.split.is_none() { break }
+        let first = list.len()
+        for i in s.group_members(right) {
+            let item = s.history_choice(i)
+            if s.split.is_some() && right != s.right { item.action = .OtherTab(i) }
+            list.push(move item)
+        }
+        if s.split.is_some() && first < list.len() && needle.is_empty() { list[first].group = if right { "Group 2" } else { "Group 1" } }
+    }
+    if needle.is_empty() { list } else { query.rank(list, false, true) }
+}
+
+// The files that a typed path names, absolute or below a workspace folder. They
+// need not be in the index. Asking a network server on every key would stall.
+fn Workbench.named_files(s: Workbench, text: str) -> Vec<str> needs { std.sys.Fs } {
+    let name = text.trim().clone()
+    let list: Vec<str> = []
+    if !name.contains("/") && !name.contains("\\") || name.starts_with("//") || name.starts_with("\\\\") { return move list }
+    let paths: Vec<str> = []
+    if std.path.is_abs_in(std.path.host_flavor(), name) { paths.push(clean(name)) }
+    else { for root in s.tree.roots() { paths.push(clean(join(root, name))) } }
+    for path in paths {
+        if (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .File {
+            let file = absolute(path)
+            let root = for root in s.tree.roots() { if in_folder(file, root) { break root.clone() } } else { parent(file) }
+            list.push(disk_case(file, root))
+        }
+    }
+    move list
+}
+
+// The spelling on disk of a path below a folder. Windows opens a file by any
+// letter case, but Git and language servers compare the names.
+fn disk_case(path: str, root: str) -> str needs { std.sys.Fs } {
+    let folder = parent(path)
+    if same_path(path, root) || folder == path { return root.clone() }
+    let dir = disk_case(folder, root)
+    let name = base(path)
+    if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+        let found = name.clone()
+        for e in entries {
+            if e.name == name { return join(dir, name) }
+            if same_path(e.name, name) { found = e.name.clone() }
+        }
+        name = move found
+    }
+    join(dir, name)
+}
+
+fn Workbench.file_choices(s: Workbench, needle: str) -> Vec<Choice> {
+    if needle.starts_with("edt ") { return s.open_editors(needle[4..].clone()) }
+    let query = FileQuery.new(needle)
+    let empty = query.whole.text.is_empty()
+    let list = s.editor_history()
+    if !empty { list = query.rank(list, false, true) }
+    let known = Set.new<str>()
+    for item in list { if !item.path.is_empty() { let _ = known.insert(git_key(item.path)) } }
+    if !list.is_empty() {
+        list[0].group = "recently opened"
+        if empty { return move list }
+    }
+    let picks: Vec<u64> = if empty { [] } else { s.work.file_candidates(query, s.tree.grouped() && std.os.target() is .Windows) }
+    if empty { for i in 0..std.num.min(100u64, s.work.files.len()) { picks.push(i) } }
+    let files: Vec<Choice> = []
+    let exact: Vec<Choice> = [Choice { title: base(path), detail: s.quick_folder(path), path: path.clone() } for path in s.named if !known.contains(git_key(path))]
+    for item in exact { let _ = known.insert(git_key(item.path)) }
+    for i in picks {
+        let path = s.work.path(i, s.tree.root)
+        if known.contains(git_key(path)) { continue }
+        let rel = s.work.files[i]
+        let name = base(path)
+        let detail = if rel.len() > name.len() { rel[0..rel.len() - name.len() - 1].clone() } else { "" }
+        files.push(Choice { title: move name, detail: move detail, path: move path })
+    }
+    if !empty { files = query.rank(files, true, false) }
+    files.truncate(std.num.min(files.len(), FILE_CANDIDATES))
+    if !exact.is_empty() { exact.append_move(move files); files = move exact }
+    if !files.is_empty() && !empty { files[0].group = "file results" }
+    for item in files { list.push(item.clone()) }
+    move list
+}
+
+// Repeating the shortcut that opened a picker walks its rows. Only then does
+// letting go of Ctrl accept the row, as VS Code's quick navigation does.
+fn Workbench.quick_navigate(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if (s.mode != .QuickOpen && s.mode != .OpenRecent) || !mods.cmd || mods.opt { return false }
+    let ui.KeyIn.Char { ch } = key else { return false }
+    let letter = std.text.lower(glyph(ch))
+    let files = letter == "p" || letter == "e"
+    if if s.mode == .QuickOpen { !files } else { letter != "r" } { return false }
+    s.step_choice(!mods.shift)
+    s.quick_stepped = true
+    true
+}
+
+fn Workbench.quick_release(mut s: Workbench) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if !std.mem.replace(mut s.quick_stepped, false) { return }
+    if (s.mode == .QuickOpen || s.mode == .OpenRecent) && !s.choices.is_empty() { let index = s.selected; s.accept(index) }
+}
+
+fn word_break(b: u8) -> bool { !std.text.is_ascii_alnum(b) && b < 128 && b != 95 }
+
+fn next_word(text: str, start: u64) -> u64 {
+    for i in start..text.len() {
+        if word_break(text.byte(i)) || i > 0 && word_break(text.byte(i - 1)) { return i }
+    }
+    text.len()
+}
+
+fn words_at(word: str, text: str, i: u64, at: u64, mut dead: Set<u64>) -> bool {
+    if i == word.len() { return true }
+    if at >= text.len() { return false }
+    let (a, b) = (word.byte(i), text.byte(at))
+    if a != b && !(word_break(a) && word_break(b)) { return false }
+    let state = i * (text.len() + 1) + at
+    if dead.contains(state) { return false }
+    let next = at + 1
+    if words_at(word, text, i + 1, next, mut dead) { return true }
+    loop {
+        next = next_word(text, next)
+        if next >= text.len() { break }
+        if words_at(word, text, i + 1, next, mut dead) { return true }
+        next += 1
+    }
+    let _ = dead.insert(state)
+    false
+}
+
+// VS Code's command filter: a substring of the title, or the beginnings of
+// its words, so "tmi" finds "View: Toggle Minimap" (base/common/filters.ts).
+fn matches_command(term: str, title: str) -> bool {
+    let word = std.text.lower(term)
+    let text = std.text.lower(title)
+    if text.contains(word) { return true }
+    if word.len() > 128 { return false }
+    let dead = Set.new<u64>()
+    let at = 0u64
+    while at < text.len() {
+        if words_at(word, text, 0, at, mut dead) { return true }
+        at = next_word(text, at + 1)
+    }
+    false
+}
+
+fn Workbench.used_command(s: Workbench, action: Action) -> Option<u64> {
+    let id = command_id(action)
+    if id.is_empty() { return .None }
+    for i in 0..s.command_history.len() { if s.command_history[i] == id { return .Some(i) } }
+    .None
+}
+
+fn Workbench.remember_command(mut s: Workbench, action: Action) {
+    s.forget_command(action)
+    let id = command_id(action)
+    if id.is_empty() { return }
+    let list: Vec<str> = [move id]
+    for old in s.command_history { if list.len() < COMMAND_HISTORY { list.push(old.clone()) } }
+    s.command_history = move list
+    s.profile_dirty = true
+}
+
+fn Workbench.forget_command(mut s: Workbench, action: Action) {
+    if s.used_command(action) is .Some(i) { let _ = s.command_history.try_remove(i); s.profile_dirty = true }
+}
+
+@derive(Copy)
+struct RankedCommand { index: u64, rank: u64 }
+
+// Recently used commands come first, then the others by title. Looser matches
+// follow under their own heading, where VS Code lists "similar commands".
+// VS Code lists these among the keyboard shortcuts but not in the palette.
+fn palette_hidden(action: Action) -> bool {
+    action == .FindInTree || action == .CloseTreeFind || action == .ToggleTreeFilter || action == .ToggleTreeFuzzy ||
+        action is .TabAt(index) && index != LAST_TAB
+}
+
+fn Workbench.command_choices(s: Workbench, term: str) -> Vec<Choice> {
+    let all = s.command_list(false)
+    let order: Vec<RankedCommand> = []
+    let loose: Vec<u64> = []
+    let labels: Vec<str> = []
+    for i in 0..all.len() {
+        if palette_hidden(all[i].action) { continue }
+        if term.is_empty() || matches_command(term, all[i].title) || command_id(all[i].action) == term {
+            order.push(RankedCommand { index: i, rank: s.used_command(all[i].action) ?? COMMAND_HISTORY })
+        } else {
+            loose.push(i)
+            labels.push("${all[i].title} ${all[i].detail} ${all[i].shortcut}")
+        }
+    }
+    order.sort_by(|a: RankedCommand, b: RankedCommand| -> Ordering {
+        if a.rank != b.rank { return a.rank.cmp(b.rank) }
+        let named = compare_names(all[a.index].title, all[b.index].title)
+        if named == .Equal { a.index.cmp(b.index) } else { named }
+    })
+    let list: Vec<Choice> = []
+    for i in 0..order.len() {
+        let entry = all[order[i].index].clone()
+        let used = order[i].rank < COMMAND_HISTORY
+        if used && i == 0 { entry.group = "recently used" }
+        if !used && i > 0 && order[i - 1].rank < COMMAND_HISTORY { entry.group = "other commands" }
+        list.push(move entry)
+    }
+    if term.trim().len() < 3 { return move list }
+    let first = true
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    for hit in matcher.rank_lines(term, labels.view_of(), 100, .Fuzzy) {
+        let entry = all[loose[hit.index]].clone()
+        if first { entry.group = "similar commands" }
+        first = false
+        list.push(move entry)
+    }
+    move list
+}

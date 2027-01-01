@@ -3,14 +3,17 @@ namespace bloodedit
 fn Workbench.tree_key(mut s: Workbench, key: ui.KeyIn, range: bool = false) -> bool needs { std.sys.Fs } {
     let n = s.tree.rows.len()
     if n == 0 { return false }
+    s.tree.page = s.tree_page()
     let i: u64 = 0
     for j in 0..n { if s.tree.rows[j].path == s.tree.selected { i = j; break } }
+    if !range && !s.tree.selected.is_empty() && s.tree.part_key(i, key) { return true }
     let entry = s.tree.rows[i].clone()
     match key {
-        .Up => if i > 0 { i -= 1 }
-        .Down => if i + 1 < n && !s.tree.selected.is_empty() { i += 1 }
+        .Up => i = s.tree.step(i, false)
+        .Down => if !s.tree.selected.is_empty() { i = s.tree.step(i, true) }
         .Home => i = 0
         .End => i = n - 1
+        .PageUp | .PageDown => i = s.tree.turn(i, key == .PageDown)
         .Right => if entry.dir {
             if !entry.open { s.tree.toggle(entry.path) } else if i + 1 < n { i += 1 }
         }
@@ -33,12 +36,8 @@ fn Workbench.tree_key(mut s: Workbench, key: ui.KeyIn, range: bool = false) -> b
     }
     if i < s.tree.rows.len() {
         let path = s.tree.rows[i].path.clone()
-        if range {
-            s.tree.choose(i, true, false)
-            let capacity = std.num.max(1u64, (std.f32.max(1.0, s.dimensions().sidebar.h - 108.0) / ROW).to_u64())
-            if i < s.tree.top { s.tree.top = i }
-            if i >= s.tree.top + capacity { s.tree.top = i + 1 - capacity }
-        } else { s.tree.reveal(path) }
+        if range { s.tree.choose(i, true, false) } else { s.tree.select_one(path) }
+        s.tree.show_row(i)
     }
     true
 }
@@ -48,10 +47,10 @@ fn Workbench.on_text(mut s: Workbench, text: str) needs { std.sys.Fs, ui.WindowH
     s.dismiss_color()
     s.mark = ""
     if s.mode == .Notifications || s.mode == .QuickFix || s.mode == .Switcher || s.mode == .References || s.mode == .SearchResults { return }
-    if s.in_terminal() { s.console.sessions[s.console.current].type_text(text, false); return }
+    if s.in_terminal() && !s.chord { s.console.sessions[s.console.current].type_text(text, false); return }
     if s.mode == .Change || s.mode == .Marker { s.cancel() }
     if s.in_preferences() && s.mode == .Normal && !s.focus_tree && !s.chord { s.focus_preferences(true) }
-    if s.mode == .CommitInput { let _ = s.repo.message.insert(editor.normalized(text), true); return }
+    if s.mode == .CommitInput && !s.chord { let _ = s.repo.message.insert(editor.normalized(text), true); return }
     if s.mode == .Keybindings && s.keymap.menu { return }
     if s.mode == .Keybindings && s.keymap.table_chord { s.keymap.table_chord = false; return }
     if s.mode == .Keybindings && s.keymap.condition {
@@ -69,7 +68,8 @@ fn Workbench.on_text(mut s: Workbench, text: str) needs { std.sys.Fs, ui.WindowH
         s.prompt_changed()
         return
     }
-    if s.focus_tree || !s.has_file() { return }
+    if s.focus_tree { s.tree_type(text); return }
+    if !s.has_file() { return }
     if s.tabs[s.active].markdown.is_some() || s.tabs[s.active].picture.is_some() { return }
     if s.editing_comparison() { s.live_input(text); return }
     if s.tabs[s.active].readonly { s.notice("This editor is read-only."); return }
@@ -83,13 +83,29 @@ fn Workbench.on_text(mut s: Workbench, text: str) needs { std.sys.Fs, ui.WindowH
     else { s.queue_inline() }
 }
 
+fn Workbench.start_chord(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let ui.KeyIn.Char { ch } = key else { return false }
+    if !mods.cmd || mods.shift || mods.opt || std.text.lower(glyph(ch)) != "k" { return false }
+    s.chord = true
+    s.keymap.prefix = "ctrl+k"
+    s.status = "(Ctrl+K) was pressed. Waiting for second key of chord..."
+    true
+}
+
+// F6 and F11 belong to the debugger while a program runs.
+fn Workbench.shortcut_now(s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> Action {
+    if s.debug.paused && key == (ui.KeyIn.F { n: 11 }) && !mods.shift { return .StepIn }
+    if s.debug.active && !s.debug.paused && key == (ui.KeyIn.F { n: 6 }) && !mods.shift { return .DebugPause }
+    s.shortcut_for(key, mods)
+}
+
 fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
     if s.documentation.keyboard && (key == .PageDown || key == .PageUp) && s.showing_documentation() {
         let amount = s.documentation_box(s.dimensions()).h - 34.0
         s.scroll_documentation(if key == .PageDown { amount } else { -amount })
         return
     }
-    if s.word_refs.active && key == .Escape { s.word_refs = WordReferences {}; return }
+    if s.word_refs.active && !s.word_refs.panel && key == .Escape { s.word_refs = WordReferences {}; return }
     if s.mode == .WorkspaceTrust { s.trust_key(key); return }
     if s.color_key(key, mods) { return }
     let i = s.active
@@ -103,6 +119,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     }
     if s.mode == .Keybindings && s.binding_key(key, mods) { return }
     if s.reference_key(key, mods) { return }
+    if s.tree_find_key(key, mods) || s.part_key(key, mods) { return }
     if !s.keymap.capturing && s.query_key(key, mods) { return }
     if s.result_key(key, mods) { return }
     if s.mode == .SearchResults {
@@ -113,12 +130,12 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     if s.mode == .Notifications { s.notification_key(key, mods); return }
     if s.in_terminal() {
         if s.chord { s.second_key(pressed_key(key, mods)); return }
-        if s.first_key(key, mods) { return }
-        let cmd = shortcut(key, mods)
+        if s.first_key(key, mods) || s.start_chord(key, mods) { return }
+        let cmd = s.shortcut_now(key, mods)
         if cmd == .Find { s.find_terminal() }
         else if cmd == .Split { s.split_terminal() }
         else if mods.cmd && (key == .PageUp || key == .PageDown) { s.cycle_terminal(key == .PageDown) }
-        else if cmd == .Terminal || cmd == .NewTerminal || cmd == .TogglePanel || cmd == .Commands || cmd == .QuickOpen || cmd == .FocusEditor {
+        else if cmd == .FocusEditor || s.skips_shell(cmd, key, mods) {
             s.command(cmd)
         } else { s.terminal_key(key, mods) }
         return
@@ -141,9 +158,11 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     if key == .Escape {
         if s.drag == .TextMove { s.reset_text_drag() }
         else if s.drag is .Tab(_) || s.drag is .Node(_) { s.drag = .None; s.tree_drag = TreeDrag {} }
+        else if is_find(s.mode) && !s.chord { s.close_find() }
         else if s.chord || s.mode != .Normal { s.cancel() }
         else if !s.cut.items.is_empty() { s.cut = CutItem {} }
         else if s.focus_tree { s.focus_tree = false }
+        else if s.leave_editor_widget() {}
         else if s.has_file() && (s.tabs[i].model.has_snippet() || s.tabs[i].model.selections.len() > 1 || !s.tabs[i].model.primary().empty()) {
             let at = s.tabs[i].model.caret()
             s.tabs[i].model.end_snippet()
@@ -180,13 +199,12 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     }
     if s.chord { s.second_key(pressed_key(key, mods)); return }
     if s.first_key(key, mods) { return }
-    if key is .Char { ch } && mods.cmd && !mods.shift && !mods.opt && std.text.lower(glyph(ch)) == "k" {
-        s.chord = true
-        s.keymap.prefix = "ctrl+k"
-        s.status = "(Ctrl+K) was pressed. Waiting for second key of chord..."
-        return
+    if s.start_chord(key, mods) { return }
+    let action = s.user_action(key, mods) ?? s.shortcut_now(key, mods)
+    if is_find(s.mode) {
+        if find_command(action) { s.command(action); return }
+        if action == .ScrollLineDown { s.cancel(); return }
     }
-    let action = if s.debug.paused && key == (ui.KeyIn.F { n: 11 }) && !mods.shift { Action.StepIn } else { shortcut(key, mods) }
     if s.docked && (action == .NextTab || action == .PrevTab || action == .RecentEditor || action == .ReverseRecent ||
         action == .FirstGroup || action == .SecondGroup || action == .ToggleSide || action == .Split ||
         action == .SearchFiles || action == .Terminal || action == .Settings || action == .Keybindings) {
@@ -217,14 +235,13 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     if s.document_key(key, mods, action) { return }
     if s.mode == .TerminalFind {
         if key == .Enter || key == (ui.KeyIn.F { n: 3 }) { s.terminal_match(!mods.shift) }
-        else { s.field_key(key, mods) }
+        else if !s.leave_field(action) { s.field_key(key, mods) }
         return
     }
     if problem_focus(s.mode) { s.problem_key(key, mods, action); return }
     if s.mode == .CommitInput {
         if key == .Enter && mods.cmd { s.command(.PrepareCommit) }
-        else if action == .Commands || action == .QuickOpen || action == .FocusEditor { s.cancel(); s.command(action) }
-        else { s.field_key(key, mods) }
+        else if !s.leave_field(action) { s.field_key(key, mods) }
         return
     }
     if debug_focus(s.mode) && action == .Find { s.command(.DebugFind); return }
@@ -233,7 +250,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
             if s.mode == .DebugFilter { s.cancel() }
             else { s.debug.seek_console(mods.shift, s.panel_h) }
         } else if key is .F { .. } { s.cancel(); s.command(action) }
-        else { s.field_key(key, mods) }
+        else if !s.leave_field(action) { s.field_key(key, mods) }
         return
     }
     if s.mode == .DebugInput {
@@ -247,7 +264,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
             s.prompt = editor.Model.new(if next < n { s.debug.history[next].clone() } else { "" })
             s.prompt.navigate(.Bottom, false)
         } else if key is .F { .. } { s.cancel(); s.command(action) }
-        else { s.field_key(key, mods) }
+        else if !s.leave_field(action) { s.field_key(key, mods) }
         return
     }
     if s.mode != .Normal {
@@ -258,6 +275,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
                 s.pick(.Menu(index))
                 return
             }
+            if menu == 35 && key == .Left { s.pick(.Menu(9)); s.menu_hot = true; return }
             if menu >= 9 && key == .Left { s.cancel(); return }
         }
         if s.mode == .Breadcrumbs && s.prompt.buffer.len() == 0 {
@@ -282,7 +300,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
             if search && s.work.replace && (s.input == 1 || (mods.cmd && mods.opt)) {
                 s.preview_replace()
             } else if find {
-                if s.input == 1 { s.replace_matches(mods.cmd || mods.opt) }
+                if s.input == 1 { if !mods.cmd { s.replace_matches(false) } }
                 else { s.find_step(!mods.shift) }
             } else { let selected = s.selected; s.accept(selected) }
             return
@@ -316,15 +334,12 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
             s.pick(.QuickOpen)
             return
         }
-        if action == .Commands || action == .QuickOpen || action == .Save || action == .Close {
-            s.cancel()
-            s.command(action)
-            return
-        }
+        if s.quick_navigate(key, mods) { return }
+        if s.leave_field(action) { return }
         s.field_key(key, mods)
         return
     }
-    if s.focus_tree && !mods.cmd && !mods.opt && s.tree_key(key, mods.shift) { return }
+    if s.focus_tree && s.explorer_key(key, mods) { return }
     if s.focus_tree && mods.cmd && key == .Enter { s.command(.OpenSide); return }
     if s.focus_tree && key == .Delete { s.command(.Trash); return }
     if s.focus_tree && action == .RenameSymbol { s.command(.Rename); return }
@@ -332,6 +347,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     if !s.focus_tree && s.picture_key(key, action) { return }
     if !s.focus_tree && s.live_key(key, mods, action) { return }
     if !s.focus_tree && !mods.cmd && !mods.opt && s.diff_key(key, mods) { return }
+    if s.focus_tree && needs_editor(action) { return }
     if action != .None { s.command(action); return }
     if s.focus_tree || !s.has_file() { return }
     let l = s.dimensions()
@@ -340,6 +356,7 @@ fn Workbench.on_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.
     if s.tabs[i].readonly && (key == .Space || key == .Enter || key == .Backspace || key == .Delete || key == .Tab) { return }
     if s.active_options().editor.column_select && mods.shift && !mods.cmd && !mods.opt && s.column_key(key, l.rows) { return }
     if (s.wrapped(s.tabs[i]) || !s.tabs[i].model.folds.is_empty() || s.tabs[i].decorated(l)) && s.move_display(key, mods.shift) { return }
+    if !mods.cmd && !mods.opt && (key == .Home || key == .End) && s.move_row_edge(key == .End, mods.shift) { return }
     if model_key(mut s.tabs[i].model, key, mods, l.rows, false) { s.changed() } else { s.reveal() }
 }
 
@@ -351,6 +368,11 @@ fn shift_index(current: u64, change: f32, limit: u64) -> u64 {
 fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods) {
     let l = s.dimensions()
     if s.picture_wheel(x, y, dx, dy, mods) { return }
+    if mods.opt {
+        let fast = s.active_options().editor.fast_scroll.to_f32()
+        s.scroll(x, y, dx * fast, dy * fast, ui.Mods { cmd: mods.cmd, shift: mods.shift })
+        return
+    }
     if s.mode == .QuickFix { s.step_fix(if dy < 0.0 { -1.0 } else { 1.0 }); return }
     if s.mode == .Notifications {
         let i = s.notifications.selected
@@ -382,10 +404,9 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
         return
     }
     if s.assist.visible() { s.assist = Assist {} }
-    if mods.cmd {
+    if mods.cmd && s.active_options().editor.wheel_zoom {
         s.font = std.f32.clamp(s.font + if dy < 0.0 { 1.0f32 } else { -1.0f32 }, 8.0, 40.0)
         s.preferences_changed(.FontUp)
-        s.reveal()
         return
     }
     if s.in_preferences() && inside(l.area, x, y) && s.mode == .Normal && y >= l.area.y + TABS { s.focus_preferences(false) }
@@ -397,7 +418,7 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
         s.selected = s.first
         return
     }
-    if !problem_focus(s.mode) && s.mode != .Normal && !debug_focus(s.mode) && s.mode != .CommitInput && s.mode != .ExtensionFilter && !is_find(s.mode) && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .SearchResults && s.mode != .SearchDocument && s.mode != .TerminalFind {
+    if !problem_focus(s.mode) && s.mode != .Normal && !debug_focus(s.mode) && s.mode != .CommitInput && s.mode != .ExtensionFilter && !is_find(s.mode) && s.mode != .WorkspaceSearch && s.mode != .SearchFilter && s.mode != .SearchResults && s.mode != .SearchDocument && s.mode != .TerminalFind && s.mode != .TreeFind {
         if !s.choices.is_empty() { s.step_choice(dy > 0.0) }
         return
     }
@@ -416,9 +437,7 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
         return
     }
     if inside(l.panel, x, y) && s.panel == .Output {
-        let n = s.output.len()
-        let rows = (std.f32.max(1.0, l.panel.h - 44.0) / 19.0).to_u64()
-        s.output_offset = shift_index(s.output_offset, -amount, n - std.num.min(n, rows))
+        s.scroll_output(l.panel, amount)
         return
     }
     if inside(l.panel, x, y) && s.panel == .Terminal && s.console.active() {
@@ -433,8 +452,9 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
             let n = s.work.rows.len()
             s.work.top = shift_index(s.work.top, amount, n.saturating_sub(s.work.capacity(l.sidebar.h)))
         } else if s.side == .References {
-            let total = s.refs.list.rows.len()
             let capacity = reference_capacity(l.sidebar)
+            s.refs.calls.top = shift_index(s.refs.calls.top, amount, s.refs.calls.rows.len().saturating_sub(capacity))
+            let total = s.refs.list.rows.len()
             s.refs.list.top = shift_index(s.refs.list.top, amount, total.saturating_sub(capacity))
         } else if s.side == .Source {
             s.repo.scroll_source(l.sidebar, y, amount)
@@ -452,7 +472,7 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
             s.symbol_top = shift_index(s.symbol_top, amount, n.saturating_sub((s.section_height(l.sidebar, true) / ROW).to_u64()))
         } else {
             let n = s.tree.rows.len()
-            s.tree.top = shift_index(s.tree.top, amount, n - std.num.min(n, visible))
+            s.tree.top = shift_index(s.tree.top, amount, n.saturating_sub(s.tree_page()))
         }
         return
     }
@@ -476,9 +496,9 @@ fn Workbench.scroll(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, mods: ui
         s.scroll_merge(if mods.shift { 0.0 } else { amount }, if mods.shift { dy } else { dx }, l)
         return
     }
-    if !other && s.in_diff() {
+    if index < s.tabs.len() && s.tabs[index].side_by_side() {
         let horiz = if mods.shift { dy } else { dx }
-        s.diff_scroll(if mods.shift { 0.0f32 } else { amount }, std.f32.round(horiz / l.cell))
+        s.diff_scroll(if mods.shift { 0.0f32 } else { amount }, std.f32.round(horiz / l.cell), other)
         return
     }
     if !mods.shift { s.scroll_editor(amount, other) }
@@ -544,8 +564,8 @@ fn Workbench.drag_to(mut s: Workbench, x: f32, y: f32) {
     let i = s.active
     let count = s.tabs[i].model.buffer.lines()
     if s.drag == .Edit || s.drag == .Gutter || s.drag == .ColumnDrag {
-        if y < l.content.y && s.tabs[i].top > 1 { s.tabs[i].top -= 1 }
-        if y > l.content.y + l.content.h && s.tabs[i].top < count { s.tabs[i].top += 1 }
+        if y < l.content.y { s.scroll_editor(-1.0, false) }
+        if y > l.content.y + l.content.h { s.scroll_editor(1.0, false) }
         let at = s.hit_editor(x, y)
         if s.drag == .ColumnDrag {
             let from = s.tabs[i].model.buffer.line_at(s.drag_start)
@@ -554,7 +574,8 @@ fn Workbench.drag_to(mut s: Workbench, x: f32, y: f32) {
             let b = s.tabs[i].model.visual(at)
             let _ = s.tabs[i].model.column_select(from, a, to, b)
         } else if s.drag == .Edit {
-            s.tabs[i].model.select(editor.Selection { anchor: s.drag_start, caret: at })
+            let next = s.drag_selection(at)
+            s.tabs[i].model.select(next)
         } else {
             let from = s.tabs[i].model.buffer.line_at(s.drag_start)
             let to = s.tabs[i].model.buffer.line_at(at)
@@ -572,16 +593,7 @@ fn Workbench.drag_to(mut s: Workbench, x: f32, y: f32) {
             s.tabs[i].sub = at.sub
         } else { s.tabs[i].left = next }
     }
-    if s.drag == .Minimap {
-        let fraction = std.f32.clamp((y - l.content.y) / std.f32.max(1.0, l.content.h), 0.0, 1.0)
-        let total = s.projections[0].total(count)
-        let row = if total.to_f32() * 2.0 < l.content.h {
-            std.num.min(total, std.f32.max(0.0, (y - l.content.y) / 2.0).to_u64())
-        } else { (fraction * total.to_f32()).to_u64() }
-        let at = s.projections[0].location(std.num.min(total, row - std.num.min(l.rows / 2, row) + 1))
-        s.tabs[i].sub = at.sub
-        s.tabs[i].top = std.num.min(count, at.top)
-    }
+    if s.drag == .Minimap { s.drag_minimap(y) }
 }
 
 fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u32,
@@ -614,7 +626,7 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
     if action is .ColorControl(n) { s.color_click(n, x, y); return }
     if action is .Swatch(n) { s.open_color(.Some(n)); return }
     s.dismiss_color()
-    if !(action is .ReferenceRow(_)) { s.refs.focus = false }
+    if !(action is .ReferenceRow(_)) && !(action is .CallRow(_)) { s.refs.focus = false }
     if s.in_preferences() && !s.keymap.recording && s.options_row.is_none() {
         let r = s.dimensions().area
         let within = inside(r, x, y) && y >= r.y + TABS
@@ -670,6 +682,7 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
     if s.mode == .Notifications && action != .Separator { s.cancel() }
     if problem_focus(s.mode) && action != .Input(0) && action != .ResizePanel && action != .MaxPanel { s.cancel() }
     if is_name(s.mode) && action != .Input(0) { s.cancel() }
+    if s.mode == .TreeFind && action != .Input(0) && action != .Separator && action != .ToggleTreeFilter && action != .ToggleTreeFuzzy { s.cancel() }
     if action is .AssistDetails(show) { s.assist.details = show; return }
     if action is .Suggestion(index) { s.accept_suggestion(index); return }
     s.assist = Assist {}
@@ -702,6 +715,11 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
     }
     if action != .ResizePanel && s.mode != .TerminalFind { s.console.focus = false }
     if button == .Right {
+        if action == .OtherEdit {
+            s.other_group()
+            s.pointer(.Edit, x, y, clicks, mods, button)
+            return
+        }
         let pack: Option<u64> = match action { .Extension(n) => .Some(n), .ExtensionGear(n) => .Some(n), _ => .None }
         if pack is .Some(n) {
             s.anchor_x = x
@@ -714,6 +732,7 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
             if !s.entry_context(index) { return }
             menu = 31
         } else if action is .Node(index) && index < s.tree.rows.len() {
+            s.point_part(index, x)
             if !s.tree.is_chosen(s.tree.rows[index].path) { s.tree.choose(index, false, false) }
             else { s.tree.selected = s.tree.rows[index].path.clone() }
             menu = if s.tree.is_root(s.tree.selected) { 18u64 } else { 10u64 }
@@ -730,6 +749,8 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
             let at = s.hit_editor(x, y)
             let sel = s.tabs[s.active].model.primary()
             if at < sel.lo() || at > sel.hi() { s.tabs[s.active].model.select(editor.Selection.at(at)) }
+        } else if action is .DiffText(right) {
+            if !s.diff_context(right, x, y) { return }
         } else { return }
         s.anchor_x = x
         s.anchor_y = y
@@ -769,6 +790,7 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
         s.grip = d.scrollbar(l, left).grip(x, y)
     }
     if (action == .Scroll || action == .Minimap) && s.has_file() { let _ = s.refresh_rows() }
+    if action == .Minimap && s.has_file() && !s.press_minimap(y) { return }
     if (action == .Scroll || action == .Horizontal) && s.has_file() { s.grip = s.scrollbar_for(action == .Horizontal).grip(x, y) }
     if action == .MergeResize || action == .MoveDebug || action is .ResizeSection(_) || action == .GraphResize || action == .DiffScroll || action == .ResizeGroup || action == .ResizeAuxiliary || action == .Resize || action == .ResizePanel || action == .Scroll || action == .Horizontal || action == .Minimap {
         s.drag = action
@@ -785,21 +807,25 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
         let anchor = if mods.shift { s.tabs[i].model.primary().anchor } else { at }
         let multi = if s.active_options().editor.ctrl_cursors { mods.cmd } else { mods.opt }
         let definition = if s.active_options().editor.ctrl_cursors { mods.opt } else { mods.cmd }
+        if action == .Edit && multi && definition && !mods.shift {
+            s.tabs[i].model.select(editor.Selection.at(at))
+            s.command(.RevealAside)
+            return
+        }
         if action == .Edit && (multi && mods.shift || s.active_options().editor.column_select && !multi && !definition) {
             s.drag_start = anchor
             s.drag = .ColumnDrag
             s.drag_to(x, y)
             return
         }
+        if action == .Edit && clicks == 1 && definition && s.click_link(x, y) { return }
         if action == .Edit && clicks == 1 && !multi && !mods.shift && s.start_text_drag(at, x, y, mods.cmd) { return }
         if multi { let _ = s.tabs[i].model.toggle_cursor(at); return }
         s.drag_start = anchor
         if action == .Gutter { s.drag = .Gutter; s.drag_to(x, y); return }
         s.tabs[i].model.select(editor.Selection { anchor, caret: at })
         if definition { s.command(.GoDefinition) }
-        else if clicks == 2 { s.tabs[i].model.select_word() }
-        else if clicks >= 3 { s.tabs[i].model.select_line() }
-        else { s.drag = .Edit }
+        else { s.start_selection(clicks) }
         return
     }
     if action is .Node(index) && index < s.tree.rows.len() {
@@ -839,11 +865,12 @@ fn Workbench.pointer(mut s: Workbench, action: Action, x: f32, y: f32, clicks: u
         if focused { s.focus_field(n, x, clicks) }
         return
     }
+    if action is .FindField(n) { s.focus_find(n); s.focus_field(n, x, clicks); return }
     if action is .Input(n) { if s.mode == .Keybindings { s.keymap.row_focus = false }; if s.mode == .Settings && n == 1 { s.replacement.select_all() } else { s.focus_field(n, x, clicks) }; return }
     s.command(action)
 }
 
-fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+fn dispatch(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
     if s.showing_documentation() {
         if msg is .Wheel { x, y, dy, .. } && inside(s.documentation_box(s.dimensions()), x, y) {
             s.scroll_documentation(dy)
@@ -852,6 +879,10 @@ fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui
         if msg is .Down { action, button, .. } && action is .DocumentationZoom(increase) && button == .Left {
             s.documentation.font = std.f32.clamp(s.documentation.font + if increase { 1.0f32 } else { -1.0f32 }, 11.0, 22.0)
             s.documentation.measured = 0.0
+            return
+        }
+        if msg is .Down { action, button, .. } && action is .DocumentationLink(n) && button == .Left {
+            s.follow_documentation(n)
             return
         }
         if msg is .Down { action, button, .. } && (action == .DocumentationBody || action == .CopyDocumentation) {
@@ -869,9 +900,24 @@ fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui
         s.cursor_hidden = false
         s.blink_after = s.now_ns + 530000000
         if s.ls.current == .Inspect { s.ls.current = .None }
+        s.drop_link()
+        s.cancel_read(true)
     }
+    s.tree.page = s.tree_page()
     match move msg {
-        .ReleaseCtrl => if s.mode == .Switcher { let n = s.selected; s.accept(n) }
+        .Track { x, y, action, mods } => {
+            s.reading.mods = mods
+            dispatch(mut s, .Move { x, y, action })
+            s.track_link()
+            return
+        }
+        .Modifiers(mods) => {
+            s.reading.mods = mods
+            s.track_link()
+            if !mods.cmd { dispatch(mut s, .ReleaseCtrl) }
+            return
+        }
+        .ReleaseCtrl => if s.mode == .Switcher { let n = s.selected; s.accept(n) } else { s.quick_release() }
         .HistoryTimeout => if s.history.due != 0 && s.now_ns >= s.history.due {
             if s.history.target == .Shortcuts { s.profile_dirty = true }
             s.history.flush()
@@ -895,7 +941,12 @@ fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui
         }
         .AutoSave => s.auto_save()
         .RefreshResults => s.refresh_edited_results()
-        .RefreshLines => { s.lines_due = 0; s.track_active() }
+        .RefreshLines => {
+            s.lines_due = 0
+            s.step_pairs()
+            s.track_active()
+        }
+        .GitPoll => {}
         .Index => {
             if s.index_busy() { s.advance_index() }
             if !s.searches.is_empty() { s.pump_searches() }
@@ -914,7 +965,7 @@ fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui
                 return
             }
             if s.issue_hover.visible && (action == .ProblemBody || action is .ViewProblem(_) || action is .FixProblem(_) ||
-                action is .RelatedProblem(_, _, _)) {
+                action is .RelatedProblem(_, _, _) || action is .OtherProblem(_, _)) {
                 s.hover = action
                 s.mouse_x = x
                 s.mouse_y = y
@@ -927,6 +978,7 @@ fn handle(mut s: Workbench, move msg: Msg) needs { std.sys.Fs, ui.WindowHost, ui
             s.mouse_x = x
             s.mouse_y = y
             if s.ls.current == .Inspect { s.ls.current = .None }
+            s.cancel_read(true)
             s.hover_due = if action == .None || s.drag != .None { 0u64 } else { s.now_ns + 380000000 }
             if s.drag != .None { s.drag_to(x, y) }
             else if s.mode == .QuickFix && action is .ChooseFix(index) { s.fixes.selected = index }

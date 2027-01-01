@@ -99,7 +99,7 @@ test "live TypeScript completion resolution imports the selected symbol as one u
         let s = Workbench { home: root.clone() }
         s.folder(root)
         assert s.open_file(file)
-        let server: Option<std.sys.PipeChild> = .None
+        let server: Option<std.sys.IoChild> = .None
         defer end_child(move server)
         s.command(.LanguageStart)
         drive_client(mut s, mut server)

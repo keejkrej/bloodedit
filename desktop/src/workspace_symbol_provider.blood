@@ -95,6 +95,6 @@ fn Workbench.receive_workspace_symbols(mut s: Workbench, id: u64, message: std.j
         if s.work.symbols.live.seen.insert(symbol_identity(entry)) { s.work.symbols.live.items.push(move entry) }
     }
     if before == s.work.symbols.live.items.len() { return false }
-    s.refilter_symbols()
+    s.refilter()
     true
 }

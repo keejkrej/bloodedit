@@ -31,13 +31,15 @@ void bloodedit_win_console(void) {
 typedef struct {
     HDROP handle;
     UINT count, index;
+    UINT side;
 } Drop;
 
 static const UINT_PTR subclass_id = 0x42454454;
 
 static void reset_drop(Drop *queue) {
     if (queue->handle) DragFinish(queue->handle);
-    *queue = (Drop){0};
+    queue->handle = NULL;
+    queue->count = queue->index = 0;
 }
 
 static LRESULT CALLBACK accept_drop(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -50,6 +52,12 @@ static LRESULT CALLBACK accept_drop(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         if (!queue->count || queue->count > 128) reset_drop(queue);
         return 0;
     }
+    // The toolkit has no side buttons. Navigate on the press, as Code OSS does.
+    if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK) {
+        queue->side = GET_XBUTTON_WPARAM(wp);
+        return TRUE;
+    }
+    if (msg == WM_XBUTTONUP) return TRUE;
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, accept_drop, id);
         reset_drop(queue);
@@ -71,6 +79,16 @@ int32_t bloodedit_win_accept_drop(uint64_t window) {
     }
     DragAcceptFiles(hwnd, TRUE);
     return 1;
+}
+
+// 1 is the back button and 2 the forward button.
+uint32_t bloodedit_win_side_button(uint64_t window) {
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass((HWND)(uintptr_t)window, accept_drop, subclass_id, &data)) return 0;
+    Drop *queue = (Drop *)data;
+    const UINT side = queue->side;
+    queue->side = 0;
+    return side == XBUTTON1 || side == XBUTTON2 ? side : 0;
 }
 
 uint64_t bloodedit_win_drop_pending(uint64_t window) {
@@ -145,4 +163,89 @@ int32_t bloodedit_win_move_new(const uint8_t *src, uint64_t ns, const uint8_t *d
     if (!a || !b) return 0;
     from[a] = to[b] = 0;
     return MoveFileExW(from, to, 0) ? 1 : 0;
+}
+
+// Recursive change notifications for language servers. The system fills the
+// buffer in the background and the editor collects it between frames, so no
+// thread is needed. A share that rejects buffers over 64 KB is not watched.
+typedef struct {
+    HANDLE dir;
+    OVERLAPPED io;
+    BOOL broken;
+    DWORD data[65536];
+} Watch;
+
+static void watch_read(Watch *w) {
+    ResetEvent(w->io.hEvent);
+    w->broken = !ReadDirectoryChangesW(w->dir, w->data, sizeof(w->data), TRUE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        NULL, &w->io, NULL);
+}
+
+void bloodedit_win_watch_close(uint64_t handle) {
+    Watch *w = (Watch *)(uintptr_t)handle;
+    if (!w) return;
+    DWORD n = 0;
+    if (!w->broken && CancelIoEx(w->dir, &w->io)) GetOverlappedResult(w->dir, &w->io, &n, TRUE);
+    CloseHandle(w->dir);
+    CloseHandle(w->io.hEvent);
+    HeapFree(GetProcessHeap(), 0, w);
+}
+
+uint64_t bloodedit_win_watch_open(const uint8_t *path, uint64_t len) {
+    if (!path || !len || len > 98301 || memchr(path, 0, (size_t)len)) return 0;
+    WCHAR name[32768];
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, name, ARRAYSIZE(name) - 1);
+    if (n <= 0) return 0;
+    name[n] = 0;
+    HANDLE dir = CreateFileW(name, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return 0;
+    Watch *w = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*w));
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!w || !event) {
+        if (w) HeapFree(GetProcessHeap(), 0, w);
+        if (event) CloseHandle(event);
+        CloseHandle(dir);
+        return 0;
+    }
+    w->dir = dir;
+    w->io.hEvent = event;
+    watch_read(w);
+    if (!w->broken) return (uint64_t)(uintptr_t)w;
+    bloodedit_win_watch_close((uint64_t)(uintptr_t)w);
+    return 0;
+}
+
+int32_t bloodedit_win_watch_ready(uint64_t handle) {
+    const Watch *w = (const Watch *)(uintptr_t)handle;
+    return w && (w->broken || HasOverlappedIoCompleted(&w->io));
+}
+
+// Write "<kind><relative path>\0" records with the kinds of the language
+// server protocol. Return their size, -2 for lost events or -1 when the
+// folder can no longer be watched.
+int64_t bloodedit_win_watch_next(uint64_t handle, uint8_t *out, uint64_t cap) {
+    Watch *w = (Watch *)(uintptr_t)handle;
+    DWORD bytes = 0;
+    if (!w || !out || cap > INT_MAX || w->broken || !GetOverlappedResult(w->dir, &w->io, &bytes, FALSE)) return -1;
+    int64_t used = 0;
+    const BYTE *at = (const BYTE *)w->data;
+    while (bytes) {
+        const FILE_NOTIFY_INFORMATION *item = (const FILE_NOTIFY_INFORMATION *)at;
+        const BOOL added = item->Action == FILE_ACTION_ADDED || item->Action == FILE_ACTION_RENAMED_NEW_NAME;
+        if ((uint64_t)used + 2 > cap) { used = -2; break; }
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item->FileName, (int)(item->FileNameLength / sizeof(WCHAR)),
+                                    (char *)out + used + 1, (int)(cap - (uint64_t)used - 2), NULL, NULL);
+        if (n > 0) {
+            out[used] = added ? '1' : item->Action == FILE_ACTION_MODIFIED ? '2' : '3';
+            out[used + 1 + n] = 0;
+            used += n + 2;
+        } else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) { used = -2; break; }
+        if (!item->NextEntryOffset) break;
+        at += item->NextEntryOffset;
+    }
+    if (!bytes) used = -2;
+    watch_read(w);
+    return used;
 }

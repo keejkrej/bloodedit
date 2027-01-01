@@ -1,7 +1,7 @@
 namespace bloodedit
 
 @derive(Copy)
-struct Pair { open: u64, close: u64 }
+struct Pair { open: u64, close: u64, depth: u64 = 0, indent: u64 = NO_INDENT }
 
 fn Tab.nearby_pair(tab: Tab) -> Option<Pair> {
     let at = tab.model.caret()
@@ -49,7 +49,7 @@ fn draw_pair(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, pair: Pa
         if !col_in_band(row.band, x, l.columns) { continue }
         let left = tab.column_x(l, row, x)
         let box = rect(left, y, l.cell, l.line_h)
-        p.box(box, p.t.word, 1.0, p.t.secondary)
+        p.box(box, blend(p.t.reading.bracket, p.t.editor), 0.0, p.t.reading.bracket_edge)
     }
 }
 
@@ -71,18 +71,26 @@ fn Tab.visible_selections(tab: Tab, view: ViewState, focused: bool, first: u64, 
     move items
 }
 
-fn Tab.active_pairs(tab: Tab) -> Vec<Pair> {
+fn Tab.active_pairs(tab: Tab, mode: u64) -> Vec<Pair> {
     let result: Vec<Pair> = []
+    if mode == NEVER_MATCH || tab.pairs.is_empty() { return move result }
     if tab.model.selections.len() == 1 {
-        if tab.nearby_pair() is .Some(pair) { result.push(pair) }
+        let near = tab.nearby_pair()
+        if near.is_none() && mode == ALWAYS_MATCH && tab.model.primary().empty() { near = tab.enclosing_pair(tab.model.caret()) }
+        if near is .Some(pair) { result.push(pair) }
         return move result
     }
     if tab.model.selections.len() > 100 { return move result }
-    let offsets: Set<u64> = Set.new()
-    for sel in tab.model.selections { if sel.empty() { let _ = offsets.insert(sel.caret) } }
-    for pair in tab.pairs {
-        if offsets.contains(pair.open) || offsets.contains(pair.close) ||
-            offsets.contains(pair.open + 1) || offsets.contains(pair.close + 1) { result.push(pair) }
+    for sel in tab.model.selections {
+        if !sel.empty() { continue }
+        let near: Option<Pair> = .None
+        for pair in tab.pairs {
+            let at = sel.caret
+            if at == pair.open || at == pair.close { near = .Some(pair); break }
+            if at == pair.open + 1 || at == pair.close + 1 { near = .Some(pair) }
+        }
+        if near.is_none() && mode == ALWAYS_MATCH { near = tab.enclosing_pair(sel.caret) }
+        if near is .Some(pair) { result.push(pair) }
     }
     move result
 }

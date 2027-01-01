@@ -17,7 +17,7 @@ Usage: bloodedit [options] [folder] [files...]
   --view NAME                     Open menu, selection-menu, editor-menu, explorer-menu, tab-menu,
                                   multicursor, accounts, manage, profiles,
                                   notifications, change, switcher, goto, empty, welcome, walkthrough, recent, image, peek-definition, peek-references, markdown-source, markdown, markdown-side,
-                                  commands, files, find, replace, search, language-mode, resource-language, resource-associate,
+                                  commands, files, find, find-editor, selection-anchor, replace, search, language-mode, resource-language, resource-associate,
                                   search-details, replace-files, symbols, all-symbols, outline, secondary, problems,
                                   rename, references, hover, settings, suggest, quick-fix, split, groups,
                                   themes, snippets, extensions, vsix, keybindings, source, source-history, source-menu, source-diff, branches, debug, terminal,
@@ -104,7 +104,7 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
             if s.open_file(path, false, true) && jump {
                 s.tabs[s.active].vector_source()
                 s.tabs[s.active].model.goto(pos)
-                s.reveal()
+                s.reveal_with(.Center)
             }
         }
         jump = false
@@ -119,6 +119,9 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
             if !s.open_transcript(file) { std.sys.Stdio.eprintln("Cannot open terminal transcript: $file"); return .Some(1) }
         }
     }
+    // The VS Code captures reach the line with the keyboard, which only scrolls
+    // as far as needed. --goto centres it, as in VS Code.
+    if !view.is_empty() && s.has_file() { let i = s.active; s.tabs[i].top = 1; s.reveal() }
     match view {
         "" => {}
         "commands" => s.pick(.Commands, query)
@@ -144,6 +147,7 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
             s.pick(.Menu(index))
             s.focus_tree = index == 10
         }
+        "peek-menu" => { s.anchor_x = 507.0; s.anchor_y = 99.0; s.pick(.Menu(35)) }
         "accounts" => s.pick(.Menu(20))
         "manage" => s.pick(.Menu(21))
         "profiles" => s.choose_profile()
@@ -156,6 +160,12 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
         "notifications" => { if !query.is_empty() { s.notice(query) }; s.notification_action(.Notifications) }
         "change" => { let _ = s.repo.local_status(s.tree.root); s.next_hunk(true, true) }
         "files" => s.pick(.QuickOpen, query)
+        "tree-find" | "tree-filter" => {
+            s.tree.find.filter = view == "tree-filter"
+            s.open_tree_find()
+            s.prompt = editor.Model.new(query)
+            s.prompt_changed()
+        }
         "file-references" => {
             let path = if query.is_empty() { s.selected_path() } else { absolute(join(s.tree.root, query)) }
             s.find_file_refs(path)
@@ -170,10 +180,16 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
             }
         }
         "pinned" => if s.has_file() { let index = s.active; s.pin(index) }
-        "find" | "find-next" | "replace" => {
+        "find" | "find-next" | "find-editor" | "replace" => {
             s.pick(if view == "replace" { .Replace } else { .Find }, query)
             s.prompt.navigate(.Bottom, false)
             if view == "find-next" { s.find_step(true) }
+            if view == "find-editor" { s.cancel() }
+        }
+        "selection-anchor" => if s.has_file() {
+            let i = s.active
+            s.tabs[i].model.anchor = .Some(s.tabs[i].model.caret())
+            s.tabs[i].model.goto(editor.Position { line: 12, column: 6 })
         }
         "search" | "search-first" | "search-next" | "search-tree" | "search-editor" => {
             s.work.as_tree = view == "search-tree"
@@ -186,6 +202,21 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
         "all-symbols" => s.pick(.AllSymbols, query)
         "outline" => { s.outline = true; s.sync_symbols() }
         "problems" => { s.panel_open(.Problems, false); s.problems.query = query.clone() }
+        "problems-files" => {
+            s.ls = LanguageClient { language: "typescript", root: s.tree.root.clone() }
+            let at = "\"range\":{\"start\":{\"line\":3,\"character\":4},\"end\":{\"line\":3,\"character\":9}}"
+            let list = "[{$at,\"severity\":1,\"source\":\"ts\",\"code\":2322,\"message\":\"Type 'string' is not assignable to type 'number'.\"},{$at,\"severity\":2,\"source\":\"ts\",\"message\":\"'draft' is declared but never used.\"}]"
+            let _ = s.store_problems(join(s.tree.root, "src/types.ts"), std.json.Value.parse(list) ?? .Null)
+            s.panel_open(.Problems, false)
+        }
+        "output" | "output-menu" => {
+            s.ls.language = "rust"
+            let n = s.output_channel(channel_name("rust"))
+            s.channels[n].log("[Info  - 9:41:07 AM] Proc-macro server started")
+            s.channels[n].log("2026-01-05T09:41:08.220Z ERROR rust_analyzer::main_loop: FetchWorkspaceError: failed to load the workspace manifest C:\\code\\notes\\Cargo.toml because a member is missing")
+            let _ = s.output_channel(channel_name("typescript"))
+            s.output_action(if view == "output" { .ShowServerOutput } else { .OutputChannels })
+        }
         "keybindings" => { s.pick(.Keybindings, query); s.prompt.navigate(.Bottom, false) }
         "themes" => s.pick(.Theme, query)
         "snippets" => s.pick(.Snippets, query)
@@ -259,6 +290,10 @@ fn startup(mut s: Workbench, args: [str]) -> Option<u8> needs { std.sys.Fs, std.
         "switcher" => s.switch_recent(true)
         "goto" => s.pick(.GoLine, query)
         "peek-references" => s.references_in_file()
+        "references-view" | "reference-history" => {
+            s.find_symbol(.References)
+            if view == "reference-history" { s.clear_references() }
+        }
         "peek-definition" => s.local_definition(false, true)
         "empty" => s.welcome = false
         "welcome" | "walkthrough" => {
@@ -348,6 +383,7 @@ fn shell(s: Workbench, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.active_options().editor.blink && !s.render && s.has_file() && !s.welcome && !s.focus_tree && !s.in_terminal() && s.mode == .Normal {
         sh.every("blink", std.time.millis(530), .Blink)
     }
+    if s.git_jobs.reading || s.git_jobs.blaming { sh.every("git", std.time.millis(28), .GitPoll) }
     if s.debug.active { sh.every("debug", std.time.millis(43), .DebugPoll) }
     if s.ls.running || !s.services.parked.is_empty() { sh.every("language", std.time.millis(56), .LanguagePoll) }
     if s.search_due != 0 && !s.render { sh.at("search-edits", s.search_due, .RefreshResults) }
@@ -374,15 +410,15 @@ fn draw(_id: ui.app.Main, s: Workbench, mut v: ui.View<Msg>) {
             .Down { button, clicks } => .Send(.Down { action: p.hit(x, y), x, y, clicks, mods, button })
             .Move => {
                 let action = p.hit(x, y)
-                let moved = action == .Edit && (x - mx > 3.0 || mx - x > 3.0 || y - my > 3.0 || my - y > 3.0)
-                if action != hover || dragging || moved { .Send(.Move { x, y, action }) } else { .Take }
+                let moved = (action == .Edit || action == .OtherEdit) && (x - mx > 3.0 || mx - x > 3.0 || y - my > 3.0 || my - y > 3.0)
+                if action != hover || dragging || moved { .Send(.Track { x, y, action, mods }) } else { .Take }
             }
-            .Leave => .Send(.Move { x, y, action: .None })
+            .Leave => .Send(.Track { x, y, action: .None, mods })
             .Up { .. } => .Send(.PointerUp { x, y, action: p.hit(x, y), copy: mods.cmd })
             .Cancel => .Send(.CancelDrag)
             .Wheel { dx, dy, .. } => .Send(.Wheel { x, y, dx, dy, mods })
             .Key { key, .. } => .Send(.Key { key, mods })
-            .Mods => if nodes { .Send(.CopyDrag(mods.cmd)) } else if !mods.cmd { .Send(.ReleaseCtrl) } else { .Pass }
+            .Mods => if nodes { .Send(.CopyDrag(mods.cmd)) } else { .Send(.Modifiers(mods)) }
             .Text { text } => .Send(.Text(text.clone()))
             .Composing { text, .. } => .Send(.Compose(text.clone()))
             _ => .Pass
@@ -428,33 +464,43 @@ fn update(mut s: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Init { cmds.focus(ui.key("workbench")) }
     else if msg is .TerminalPoll { s.console.tick = true }
     else if msg is .PollFiles { s.poll = true }
+    else if msg is .GitPoll {}
     else if msg is .LanguagePoll { s.ls.tick = true }
     else if msg is .DebugPoll { s.debug.tick = true }
     else if msg is .ToggleWindow { cmds.fullscreen() }
     else { s.events.push(move msg) }
 }
 
-fn run(mut s: Workbench) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+fn run(mut s: Workbench) -> u8 needs { FileEvents, ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let requests = std.sync.Channel.new<ScanRequest>(SEARCH_QUEUE)
     let replies = std.sync.Channel.new<ScanReply>(SEARCH_QUEUE)
+    let git_requests = std.sync.Channel.new<GitRequest>(4)
+    let git_replies = std.sync.Channel.new<GitReply>(4)
     let code = scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..SEARCH_WORKERS { workers.push(fork { scan_worker(requests, replies) }) }
+        for _ in 0..2u64 { workers.push(fork { git_worker(git_requests, git_replies) }) }
         s.io.active = true
-        let result = run_window(mut s, requests, replies)
+        let result = run_window(mut s, requests, replies, git_requests, git_replies)
         requests.close()
         replies.close()
+        git_requests.close()
+        git_replies.close()
         for worker in move workers { std.tasks.Task.join_ok(move worker) }
         result
     }
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move git_requests)
+    std.sync.Channel.release(move git_replies)
     code
 }
 
-fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies: std.sync.Channel<ScanReply>) -> u8
-    needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock } {
+fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies: std.sync.Channel<ScanReply>,
+    git_requests: std.sync.Channel<GitRequest>, git_replies: std.sync.Channel<GitReply>) -> u8
+    needs { FileEvents, ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env, ui.desktop.Host, FileMoves, Caption, pty.PtySys, std.sys.Net, std.sys.Random, std.os.Libc, std.sys.Clock } {
     if s.render {
+        s.settle_git()
         while s.index_busy() { s.advance_index(); s.io_search(requests, replies, true) }
         if s.capture_view == "search-first" || s.capture_view == "search-next" { s.next_result(true) }
         if s.capture_view == "search-next" { s.next_result(true) }
@@ -466,9 +512,9 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
     let handles: Vec<Option<pty.Pty>> = Vec.new_linear()
     for _ in 0..s.console.sessions.len() { handles.push_linear(.None) }
     defer close_terminals(move handles)
-    let server: Option<std.sys.PipeChild> = .None
+    let server: Option<std.sys.IoChild> = .None
     defer end_child(move server)
-    let parked: Vec<Option<std.sys.PipeChild>> = Vec.new_linear()
+    let parked: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
     defer close_language_pipes(move parked)
     let adapter = DebugHost {}
     defer adapter.close()
@@ -485,6 +531,9 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
         r.font(BOLD_CODE, if std.sys.Fs.exists(path) ?? false { path.clone() } else { "Consolas" })
         let italic = join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Fonts\\consolai.ttf")
         r.font(ITALIC_CODE, if std.sys.Fs.exists(italic) ?? false { italic.clone() } else { "Consolas" })
+        let label = join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "Fonts\\segoeuii.ttf")
+        s.italic_font = std.sys.Fs.exists(label) ?? false
+        if s.italic_font { r.font(UI_ITALIC, label) }
     } else { r.font(BOLD_CODE, if std.os.target() is .MacOs { "Menlo Bold" } else { "DejaVu Sans Mono Bold" }) }
     while r.next(mut s, shell, draw, update) {
         if r.has_open_error(ui.app.MAIN) { return 2 }
@@ -493,6 +542,7 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
         if wall / 1000000000 != s.wall_seconds || s.versions.date.is_empty() {
             s.wall_seconds = wall / 1000000000
             s.versions.date = history_date(wall)
+            s.clock = clock_label(wall)
         }
         if s.host == 0 && r.is_open(ui.app.MAIN) {
             s.host = r.window_handle(ui.app.MAIN)
@@ -503,11 +553,12 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
             if std.os.target() is .Windows && !s.render { let _ = Caption.accept_drop(Caption.hwnd(s.host)) }
         }
         if s.shell_files() { caption(s); r.invalidate_all() }
+        if s.poll_side_buttons() { r.invalidate_all() }
         if s.poll && s.protect_edits() { r.invalidate_all() }
         if s.poll && s.load_services() { r.invalidate_all() }
         if s.poll && s.load_trust() { r.invalidate_all() }
         if s.poll && s.poll_files() {
-            if s.repo.pending != .Idle { s.git() }
+            if s.repo.pending != .Idle && (s.render || s.repo.pending != .Status) { s.git() }
             r.invalidate_all()
         }
         if s.debug.tick && s.pump_debug(mut adapter) { r.invalidate_all() }
@@ -515,6 +566,8 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
             s.console.tick = false
             if s.pump_terminals(mut handles) { r.invalidate_all() }
         }
+        // Before the events, so Quick Open knows about a file that was just made.
+        s.watch_step()
         if !s.events.is_empty() {
             let events = std.mem.replace(mut s.events, [])
             let old_cursor = s.pointer_cursor()
@@ -534,7 +587,7 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
                 s.profile_dirty = false
                 if !s.write_profile() { s.notice("Cannot write Bloodedit settings.") }
             }
-            if s.repo.pending != .Idle { s.git() }
+            if s.repo.pending != .Idle && (s.render || s.repo.pending != .Status) { s.git() }
             if s.debug.start || !s.debug.transport.out.is_empty() { let _ = s.pump_debug(mut adapter) }
             if s.console.create || s.console.kill.is_some() || s.console.running() { let _ = s.pump_terminals(mut handles) }
             if s.host != 0 && !s.render && old_cursor != s.pointer_cursor() {
@@ -549,7 +602,10 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
             r.invalidate_all()
         }
         if s.prompt_trust() { r.invalidate_all() }
-        if s.language_frame(mut server, mut parked) { r.invalidate_all() }
+        let shown = s.pointer_cursor()
+        if s.language_frame(mut server, mut parked) || s.follow_resolved() { r.invalidate_all() }
+        if s.host != 0 && !s.render && shown != s.pointer_cursor() { let _ = ui.WindowHost.set_cursor(s.host, s.pointer_cursor().raw()) }
+        if s.git_frame(git_requests, git_replies) { r.invalidate_all() }
         if s.refresh_comparison() { r.invalidate_all() }
         if s.refresh_markdown() { r.invalidate_all() }
         if s.refresh_media(mut r, mut markdown_images) { r.invalidate_all() }
@@ -557,7 +613,9 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
         if s.sync_font(mut r) { r.invalidate_all() }
         if s.refresh_tokens() { r.invalidate_all() }
         if s.refresh_folding() { r.invalidate_all() }
+        if s.refresh_find() { r.invalidate_all() }
         if s.refresh_rows() { r.invalidate_all() }
+        if s.refresh_copies() { r.invalidate_all() }
         if s.measure_documentation() { r.invalidate_all() }
         if s.measure_fields() { r.invalidate_all() }
         if s.measure_labels() { r.invalidate_all() }
@@ -568,7 +626,7 @@ fn run_window(mut s: Workbench, requests: std.sync.Channel<ScanRequest>, replies
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, FileMoves, Caption, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, FileMoves, FileEvents, Caption, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let s = Workbench { wall_seconds: std.time.wall_ns() / 1000000000 }
         let args = std.os.args()
         if std.os.target() is .Windows {
@@ -592,6 +650,7 @@ pub fn main() -> u8 {
         if startup(mut s, args) is .Some(status) { return status }
         if !s.render && s.mode == .Normal { s.restore(previous) }
         s.trust.enabled = !s.render && !s.home.is_empty()
+        s.services.files.available = !s.render && std.os.target() is .Windows
         let _ = s.load_trust()
         let _ = s.prompt_trust()
         if !s.render { s.console.load_profiles() }

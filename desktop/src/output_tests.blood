@@ -1,0 +1,109 @@
+namespace bloodedit
+
+
+fn server_message(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "server logs and messages fill the channel of their language and keep the main output apart" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { clock: "9:05:07 AM" }
+        s.ls = LanguageClient { language: "javascript", running: true, ready: true, root: "C:\\code" }
+        s.command(.Panel(.Output))
+        assert s.receive_language(server_message("{\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"first\\nsecond\"}}"))
+        assert s.receive_language(server_message("{\"method\":\"window/showMessage\",\"params\":{\"type\":1,\"message\":\"broken\"}}"))
+        assert s.receive_language(server_message("{\"id\":\"q\",\"method\":\"window/showMessageRequest\",\"params\":{\"type\":2,\"message\":\"Reload?\",\"actions\":[{\"title\":\"Yes\"}]}}"))
+        assert s.ls.transport.out[0].contains("\"id\":\"q\",\"result\":null")
+        assert s.channels.len() == 1 && s.channels[0].name == "TypeScript Language Server"
+        assert s.channels[0].lines == ["[Info  - 9:05:07 AM] first", "second", "[Error - 9:05:07 AM] broken", "[Warn  - 9:05:07 AM] Reload?"]
+        assert s.output == ["broken", "Reload?"]
+        s.ls = LanguageClient { language: "rust", running: true, ready: true, root: "C:\\code" }
+        let _ = s.receive_language(server_message("{\"method\":\"window/logMessage\",\"params\":{\"type\":4,\"message\":\"plain\"}}"))
+        assert s.channels.len() == 2 && s.channels[1].lines == ["plain"]
+        s.command(.OutputChannels)
+        let titles: Vec<str> = []
+        for choice in s.choices { titles.push(choice.title.clone()) }
+        assert titles == ["Bloodedit", "TypeScript Language Server", "Rust Language Server"]
+        assert s.checked_item(.OutputChannel(0)) && s.selected == 0
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Down, ui.Mods {})
+        s.on_key(.Enter, ui.Mods {})
+        assert s.channel == "Rust Language Server" && s.mode == .Normal && s.checked_item(.OutputChannel(2))
+        s.command(.ClearConsole)
+        assert s.channels[1].lines.is_empty() && s.channels[0].lines.len() == 4 && s.output.len() == 2
+    }
+}
+
+test "stderr keeps partial lines, split characters and colors out of the channel and stays bounded" {
+    let s = Workbench {}
+    s.ls = LanguageClient { language: "python", running: true }
+    let text = std.bytes.of_str("\x1b[32mINFO\x1b[0m größe\r\nhalf")
+    let cut: u64 = 17
+    assert text[cut - 1] == 195
+    s.ls.transport.errors.push_bytes(text[..cut])
+    assert !s.log_server() && s.channels[0].lines.is_empty()
+    s.ls.transport.errors.push_bytes(text[cut..])
+    let _ = s.log_server()
+    assert s.channels[0].lines == ["INFO größe"] && s.channels[0].partial == "half"
+    s.ls.transport.failed = true
+    let _ = s.log_server()
+    assert s.channels[0].lines[1] == "half" && s.channels[0].lines[2].ends_with("Connection to server got closed.")
+    for i in 0..5000u64 { s.channels[0].append("$i") }
+    let n = s.channels[0].lines.len()
+    assert n >= CHANNEL_LINES && n <= CHANNEL_LINES + 200 && s.channels[0].lines[n - 1] == "4999"
+    for i in 0..20u64 { let _ = s.output_channel("c$i") }
+    assert s.channels.len() == MAX_CHANNELS
+}
+
+test "long output wraps, scrolls to its first line and holds its place while lines arrive" {
+    assert wrap_output("abcdef\nxy", 4) == ["abcd", "ef", "xy"]
+    let lines: Vec<str> = ["0123456789"]
+    for i in 1..10u64 { lines.push("$i") }
+    assert visible_output(lines.view_of(), 0, 3, 4) == ["7", "8", "9"]
+    let limit = output_limit(lines.view_of(), 4, 4)
+    assert limit == 8 && visible_output(lines.view_of(), limit, 4, 4) == ["0123", "4567", "89", "1"]
+    let c = OutputChannel { name: "x" }
+    for i in 0..10u64 { c.append("$i") }
+    c.offset = 4
+    c.append("new")
+    assert c.offset == 5 && visible_output(c.lines.view_of(), c.offset, 2, 80) == ["4", "5"]
+}
+
+test "live server writes stderr, a flood does not block it and its last words survive the exit" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(node) = std.sys.Env.var("BLOODEDIT_TEST_NODE") else { std.r#test.skip("Set BLOODEDIT_TEST_NODE to node"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-output")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let script = join(root, "server.mjs")
+        std.sys.Fs.write(script, std.bytes.of_str("""
+        import fs from "node:fs";
+        fs.writeSync(2, "x".repeat(99) + "\\n");
+        for (let i = 0; i < 3000; i++) fs.writeSync(2, "line " + i + " " + "y".repeat(90) + "\\n");
+        const send = m => { const b = JSON.stringify(m); fs.writeSync(1, "Content-Length: " + Buffer.byteLength(b) + "\\r\\n\\r\\n" + b); };
+        process.stdin.once("data", () => {
+            send({jsonrpc: "2.0", id: 1, result: {capabilities: {}}});
+            send({jsonrpc: "2.0", method: "window/logMessage", params: {type: 3, message: "serving"}});
+            setTimeout(() => { fs.writeSync(2, "last words"); process.exit(3); }, 300);
+        });
+        """))?
+        let config = "{\"typescript\":{\"command\":${std.json.encode(node)},\"args\":[${std.json.encode(script)}]}}"
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        let file = join(root, "a.ts")
+        std.sys.Fs.write(file, std.bytes.of_str("let a = 1;\n"))?
+        let s = Workbench { home: root.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        let ready = false
+        for _ in 0..400u64 {
+            let _ = s.pump_language(mut server, 50000000)
+            if s.ls.ready { ready = true }
+            if ready && !s.ls.running { break }
+        }
+        assert ready && !s.ls.running
+        let lines = s.channels[0].lines
+        let text = std.text.join(lines, "\n")
+        assert text.contains("line 2999 y") && text.contains("serving") && text.contains("last words")
+        assert lines[lines.len() - 1].contains("Connection to server got closed.")
+    }
+}

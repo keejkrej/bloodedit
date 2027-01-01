@@ -6,7 +6,7 @@ fn is_name(mode: Mode) -> bool { mode == .NewFile || mode == .NewFolder || mode 
 
 fn Workbench.cancel(mut s: Workbench) {
     s.history.flush()
-    if s.word_refs.active { s.word_refs = WordReferences {} }
+    if s.word_refs.active && !s.word_refs.panel { s.word_refs = WordReferences {} }
     if !s.documentation.plain.is_empty() { s.documentation = DocumentationHover {} }
     s.dismiss_color()
     s.park_preferences()
@@ -17,7 +17,7 @@ fn Workbench.cancel(mut s: Workbench) {
     if s.mode == .ConfirmTrash { s.recycle = false; s.recycle_files = CutItem {} }
     s.stop_preview()
     if s.mode == .AllSymbols { s.work.symbols = SymbolIndex {} }
-    if s.mode == .References { s.peek = LocationPeek {} }
+    if s.mode == .References { s.drop_trees(true); s.peek = LocationPeek {} }
     if s.mode == .Change { s.hunk = HunkPreview {} }
     if s.mode == .Marker { s.marker = ProblemWidget {} }
     s.issue_hover = IssueHover {}
@@ -26,8 +26,8 @@ fn Workbench.cancel(mut s: Workbench) {
     s.review_compact = false
     s.refactor = RefactorPanel {}
     if is_name(s.mode) { s.focus_tree = s.return_tree }
-    s.find_scope = .None
-    s.find_initial = .None
+    if !s.finder.shown { s.clear_find() }
+    else if s.mode == .RenameSymbol { s.hits.clear(); s.finder.stale = true }
     s.assist = Assist {}
     s.mode = .Normal
     s.crumb_symbols = false
@@ -35,13 +35,10 @@ fn Workbench.cancel(mut s: Workbench) {
     s.review.clear()
     s.input = 0
     s.mark = ""
-    s.hits.clear()
-    s.find_bad = false
-    s.find_zone = false
-    s.find_marks.clear()
     s.choices.clear()
     s.closing = false
     s.closing_all = false
+    s.closing_folder = false
     s.keep_other = false
     s.only_right = false
     s.after_save_close = false
@@ -52,16 +49,19 @@ fn Workbench.cancel(mut s: Workbench) {
     s.drag = .None
 }
 
-fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
+fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "", moves: bool = true) {
     s.history.flush()
     if s.docked && mode != s.mode { s.park_preferences() }
     if mode == .Keybindings { s.stop_binding(); s.keymap.row_focus = false }
     s.stop_preview()
     s.assist = Assist {}
+    if is_find(mode) {
+        s.finder.shown = true
+        s.finder.replace = mode == .Replace
+        if !is_find(s.mode) { s.replacement = editor.Model.new(s.finder.replacement) }
+    }
+    if !s.finder.shown { s.clear_find() }
     if !is_find(mode) || !is_find(s.mode) {
-        s.find_zone = false
-        s.find_marks.clear()
-        s.find_scope = .None
         s.find_initial = if is_find(mode) && s.has_file() && !s.tabs[s.active].model.primary().empty() {
             .Some(s.tabs[s.active].model.primary())
         } else { .None }
@@ -69,6 +69,7 @@ fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
     if mode == .Settings && s.mode != .Settings { s.settings_workspace = false; s.settings_tree = SettingTree {} }
     s.mode = mode
     s.crumb_symbols = false
+    s.quick_stepped = false
     s.options_row = .None
     s.prompt = editor.Model.new(text)
     s.input = 0
@@ -76,9 +77,10 @@ fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
     s.first = 0
     s.focus_tree = false
     s.status = ""
-    s.hits.clear()
+    if mode == .RenameSymbol { s.hits.clear() }
     s.mark = ""
     s.choices.clear()
+    s.named.clear()
     if mode == .QuickOpen { s.index_files() }
     if mode == .AllSymbols { s.workspace_symbols() }
     if mode == .Symbols && !s.can_request(.Symbols) { s.sync_symbols() }
@@ -95,8 +97,9 @@ fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
             else if index == 29 { s.extension_menu() }
             else if index == 30 { s.outline_menu() }
             else if index == 34 { s.server_menu() }
+            else if index == 37 { s.output_menu() }
             else if index >= 31 && index <= 33 { s.history_menu(index) }
-            else if index == 9 || index == 10 || index == 11 { s.context_items(index) } else { menu_items(index) }
+            else if index == 9 || index == 10 || index == 11 || index == 35 { s.context_items(index) } else { menu_items(index) }
         if index == 8 {
             let count = menu_count(s.width)
             if count > 0 && count < 8 {
@@ -120,7 +123,8 @@ fn Workbench.pick(mut s: Workbench, mode: Mode, text: str = "") {
     }
     if is_find(mode) {
         s.last_find = text.clone()
-        s.update_find(true)
+        s.update_find(moves)
+        if !moves { s.clear_caret_of_widget() }
     } else { s.filter_choices(true) }
 }
 
@@ -184,54 +188,6 @@ fn Explorer.quick_folder(tree: Explorer, path: str) -> str {
     move dir
 }
 
-fn Workbench.file_choices(s: Workbench, needle: str) -> Vec<Choice> {
-    let list: Vec<Choice> = []
-    let found = Set.new<str>()
-    let opened: Vec<str> = []
-    for tab in s.tabs { opened.push(tab.name.clone()) }
-    let matches: Vec<u64> = []
-    if needle.is_empty() {
-        for j in 0..s.tabs.len() { matches.push(s.tabs.len() - 1 - j) }
-    } else {
-        let matcher = fuzzy.Matcher.new(.Smart)
-        for hit in matcher.rank_lines(needle, opened.view_of(), 100, .Fuzzy) { matches.push(hit.index) }
-    }
-    for i in matches {
-        let tab = s.tabs[i]
-        list.push(Choice {
-            title: tab.name.clone(), action: .Tab(i), detail: s.quick_folder(tab.path), path: tab.path.clone()
-        })
-        let _ = found.insert(tab.path.clone())
-    }
-    if needle.is_empty() {
-        for path in s.recent {
-            if found.contains(path) { continue }
-            list.push(Choice { title: base(path), path: path.clone(), detail: s.quick_folder(path) })
-            let _ = found.insert(path.clone())
-        }
-    }
-    if !list.is_empty() {
-        list[0].group = "recently opened"
-        if needle.is_empty() { return move list }
-    }
-    let ranked: Vec<u64> = []
-    if needle.is_empty() {
-        for i in 0..std.num.min(100u64, s.work.files.len()) { ranked.push(i) }
-    } else {
-        let matcher = fuzzy.Matcher.new(.Smart)
-        for hit in matcher.rank_lines(needle, s.work.files.view_of(), 100, .Fuzzy) { ranked.push(hit.index) }
-    }
-    for i in ranked {
-        let rel = s.work.files[i]
-        let path = s.work.path(i, s.tree.root)
-        if found.contains(path) { continue }
-        let name = base(path)
-        let detail = if rel.len() > name.len() { rel[0..rel.len() - name.len() - 1].clone() } else { "" }
-        list.push(Choice { title: move name, detail: move detail, path: move path })
-    }
-    move list
-}
-
 fn Workbench.filter_choices(mut s: Workbench, reset: bool) {
     let term = s.prompt.buffer.text()
     let index = if reset { 0u64 } else { s.selected }
@@ -247,11 +203,12 @@ fn Workbench.filter_choices(mut s: Workbench, reset: bool) {
         let (label, _, _) = file_symbol(term)
         let (file, _) = goto_target(label)
         s.choices = s.file_choices(file)
+    } else if s.mode == .Commands {
+        s.choices = s.command_choices(term)
     } else if s.mode == .GoLine {
         s.prompt_for_line(term)
     } else {
         let all: Vec<Choice> = match s.mode {
-            .Commands => s.command_list(false)
             .Branches => s.checkout.menu()
             .NewBranch => [item("Create the branch from '${s.checkout.target}'", .NewBranch)]
             .Profiles => s.profiles.items.clone()
@@ -266,6 +223,7 @@ fn Workbench.filter_choices(mut s: Workbench, reset: bool) {
             .Breadcrumbs => s.breadcrumbs.clone()
             .Symbols => s.symbols.clone()
             .References => s.choices.clone()
+            .ReferenceHistory => s.past_choices()
             .TerminalProfiles | .TerminalSessions => s.console.choices(s.mode == .TerminalSessions)
             .RemoveFolder => s.folder_choices()
             .Tasks => s.task_choices()
@@ -321,12 +279,23 @@ fn Workbench.update_find(mut s: Workbench, select: bool) {
     s.find_marks.clear()
     s.hits.clear()
     s.find_bad = false
-    if !s.has_file() || s.last_find.is_empty() { return }
+    s.finder.stale = false
+    s.finder.position = 0
+    s.finder.count = 0
+    if !s.has_file() { return }
+    let active = s.active
+    let document = s.doc_key(active)
+    let version = s.tabs[active].model.version
+    if document != s.finder.document || version != s.finder.version { s.finder.forget_start() }
+    s.finder.document = document
+    s.finder.version = version
+    s.tabs[active].model.scope = s.find_scope
+    if s.last_find.is_empty() { return }
     let .Some(q) = editor.Query.compile(s.last_find, s.options) else { s.find_bad = true; return }
     let index = s.active
-    let start = s.tabs[index].model.primary().lo()
+    let start = s.find_start()
     s.hits = q.collect(s.tabs[index].model.buffer.text(), RESULT_LIMIT, s.find_scope)
-    if is_find(s.mode) {
+    if s.find_visible() {
         let b = s.tabs[index].model.buffer
         let previous: u64 = 0
         for hit in s.hits {
@@ -335,57 +304,63 @@ fn Workbench.update_find(mut s: Workbench, select: bool) {
             if previous < last { s.find_marks.push(SearchMark { line, last, selection: hit }); previous = last }
         }
     }
-    s.selected = 0
-    for i in 0..s.hits.len() {
-        if s.hits[i].lo() >= start { s.selected = i; break }
-    }
     if select && !s.hits.is_empty() {
-        s.tabs[index].model.select(s.hits[s.selected])
-        s.reveal_match()
+        let next = s.hits[0]
+        if s.hits.len() == RESULT_LIMIT && start > s.hits[RESULT_LIMIT - 1].lo() {
+            next = q.step(s.tabs[index].model.buffer.text(), editor.Selection.at(start), true, s.find_scope) ?? next
+        } else { for hit in s.hits { if hit.lo() >= start { next = hit; break } } }
+        s.choose_match(next)
     }
+    s.place_match()
 }
 
 fn Workbench.reveal_match(mut s: Workbench) {
-    if is_find(s.mode) && s.has_file() {
+    if s.find_visible() && s.has_file() {
         let i = s.active
         let hit = s.tabs[i].model.primary()
         let line = s.tabs[i].model.buffer.line_at(hit.lo())
-        let space = if s.mode == .Replace { 66.0f32 } else { 37.0f32 }
+        let space = if s.find_replacing() { 66.0f32 } else { 37.0f32 }
         let padding = (space / s.dimensions().line_h).to_u64() + 1
         if line <= padding { s.find_zone = true }
-        else if line <= s.tabs[i].top + padding { s.tabs[i].top = std.num.max(1u64, line - padding) }
-    }
-    s.reveal()
+        s.reveal_with(.Outside)
+        if line > padding && line <= s.tabs[i].top + padding { s.tabs[i].top = line - padding }
+    } else { s.reveal_with(.Outside) }
 }
 
 fn Workbench.find_step(mut s: Workbench, forward: bool) {
     if !s.has_file() { return }
-    if s.last_find.is_empty() { s.last_find = s.selected_text() }
     if s.hits.is_empty() { s.update_find(false) }
     let n = s.hits.len()
     if n == 0 { return }
     let sel = s.tabs[s.active].model.primary()
+    if n == RESULT_LIMIT {
+        // Only the first matches are listed. Search the text itself.
+        let q = editor.Query.compile(s.last_find, s.options) ?? return
+        let hit = q.step(s.tabs[s.active].model.buffer.text(), sel, forward, s.find_scope) ?? return
+        s.choose_match(hit)
+        s.place_match()
+        if !s.find_visible() { s.hits.clear() }
+        return
+    }
+    let next = n - 1
     if forward {
-        s.selected = 0
-        for i in 0..n {
-            if s.hits[i].lo() >= sel.hi() && s.hits[i] != sel { s.selected = i; break }
-        }
+        next = for i in 0..n { if s.hits[i].lo() >= sel.hi() && s.hits[i] != sel { break i } } else { 0u64 }
     } else {
-        s.selected = n - 1
         for i in 0..n {
             let j = n - i - 1
-            if s.hits[j].hi() <= sel.lo() && s.hits[j] != sel { s.selected = j; break }
+            if s.hits[j].hi() <= sel.lo() && s.hits[j] != sel { next = j; break }
         }
     }
-    s.tabs[s.active].model.select(s.hits[s.selected])
-    s.reveal_match()
-    if !is_find(s.mode) { s.hits.clear() }
+    let hit = s.hits[next]
+    s.choose_match(hit)
+    s.finder.position = next + 1
+    if !s.find_visible() { s.hits.clear() }
 }
 
 fn Workbench.replace_matches(mut s: Workbench, all: bool) {
-    if !s.has_file() || s.hits.is_empty() { return }
+    if !s.has_file() || !s.find_visible() || s.hits.is_empty() { return }
     if s.tabs[s.active].readonly { s.notice("This editor is read-only."); return }
-    let text = s.replacement.buffer.text()
+    let text = if is_find(s.mode) { s.replacement.buffer.text() } else { s.finder.replacement.clone() }
     let i = s.active
     let .Some(q) = editor.Query.compile(s.last_find, s.options) else { return }
     let before = s.tabs[i].model.buffer.len()
@@ -394,7 +369,19 @@ fn Workbench.replace_matches(mut s: Workbench, all: bool) {
         if n == 0 { s.notice("No changes were made."); return }
         s.notice("Replaced $n matches.")
     } else {
-        let hit = s.hits[s.selected]
+        let sel = s.tabs[i].model.primary()
+        let hit = editor.Selection { anchor: sel.lo(), caret: sel.hi() }
+        let found = s.match_index(sel).is_some()
+        if !found && s.hits.len() == RESULT_LIMIT {
+            let area = s.find_scope ?? editor.Selection { caret: before }
+            let next = q.collect(s.tabs[i].model.buffer.text(), 1, .Some(editor.Selection { anchor: hit.lo(), caret: area.hi() }))
+            found = hit.lo() >= area.lo() && next == [hit]
+        }
+        if !found {
+            s.tabs[i].model.select(editor.Selection.at(sel.lo()))
+            s.update_find(true)
+            return
+        }
         let .Some(value) = q.replacement(s.tabs[i].model.buffer.text(), hit, text) else { s.notice("Cannot expand this replacement."); return }
         let _ = s.tabs[i].model.replace(hit.lo(), hit.hi(), value)
     }
@@ -405,10 +392,10 @@ fn Workbench.replace_matches(mut s: Workbench, all: bool) {
         s.find_initial = s.find_scope
     } else { s.find_initial = .None }
     s.changed()
-    s.update_find(true)
+    s.update_find(!all)
 }
 
-fn Workbench.prompt_changed(mut s: Workbench, remember: bool = true) {
+fn Workbench.prompt_changed(mut s: Workbench, remember: bool = true) needs { std.sys.Fs } {
     if s.mode == .Keybindings { s.keymap.row_focus = false }
     if remember { s.record_query() }
     if s.mode == .TerminalFind { s.search_terminal(); return }
@@ -421,6 +408,7 @@ fn Workbench.prompt_changed(mut s: Workbench, remember: bool = true) {
     }
     if s.mode == .NewBranch { s.status = "" }
     if is_name(s.mode) { s.status = ""; return }
+    if s.mode == .TreeFind { let query = s.prompt.buffer.text(); s.tree.search(query); return }
     if s.mode == .SearchFilter {
         if s.input == 1 { s.work.exclude = s.replacement.buffer.text() }
         else { s.filter = s.prompt.buffer.text() }
@@ -429,10 +417,16 @@ fn Workbench.prompt_changed(mut s: Workbench, remember: bool = true) {
         return
     }
     if s.input == 1 {
+        if is_find(s.mode) { s.finder.replacement = s.replacement.buffer.text() }
         if s.mode == .WorkspaceSearch { s.work.replacement = s.replacement.buffer.text() }
         return
     }
     let text = s.prompt.buffer.text()
+    if s.mode == .QuickOpen {
+        let (label, _, _) = file_symbol(text)
+        let (name, _) = goto_target(label)
+        s.named = s.named_files(name)
+    }
     if is_find(s.mode) { s.last_find = move text; s.update_find(true); return }
     if s.mode == .WorkspaceSearch {
         s.work.needle = move text
@@ -454,13 +448,15 @@ fn Workbench.changed(mut s: Workbench) {
     s.assist = Assist {}
     if s.active_options().auto_save { s.save_ticks = 3 }
     s.edit_search(s.active)
-    if s.tabs[s.active].lines.baseline.is_some() { s.lines_due = s.now_ns + 120000000 }
     s.tabs[s.active].preview = false
+    s.mark_edit()
     if s.split == .Some(s.active) {
         s.other.sel = s.tabs[s.active].model.tracked ?? s.tabs[s.active].model.primary()
         s.other.top = std.num.min(s.other.top, s.tabs[s.active].model.buffer.lines())
     }
     s.tabs[s.active].diagnose()
+    if s.tabs[s.active].pair_scan.is_some() { s.lines_due = s.now_ns + 300000000 }
+    else if s.tabs[s.active].lines.baseline.is_some() { s.lines_due = s.now_ns + 120000000 }
     s.problem_top = 0
     s.mark = ""
     if s.outline || s.aux.showing(.Outline) { s.sync_symbols() }

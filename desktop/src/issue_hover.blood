@@ -2,10 +2,10 @@ namespace bloodedit
 
 fn draw_issue_hover(s: Workbench, l: Layout, mut p: Surface) {
     let h = s.issue_hover
-    if !h.visible || h.tab != s.active || !s.has_file() { return }
+    if !h.visible || !s.has_file() || s.group_tab(h.other) != .Some(h.tab) { return }
     let tab = s.tabs[h.tab]
-    if h.version != tab.model.version || h.local >= tab.issues.len() { return }
-    let item = tab.issues[h.local]
+    if h.version != tab.model.version || h.local >= tab.diagnostic_count() { return }
+    let item = tab.diagnostic(h.local)
     let lines = item.lines()
     let extra = h.extra.split("\n")
     let shown = std.num.min(lines.len(), 7u64)
@@ -13,11 +13,14 @@ fn draw_issue_hover(s: Workbench, l: Layout, mut p: Surface) {
     let width = 266.0f32
     for i in 0..shown { width = std.f32.max(width, lines[i].width().to_f32() * l.cell + 61.0) }
     for i in 0..added { width = std.f32.max(width, editor.display_width(extra[i], 4).to_f32() * l.cell + 37.0) }
+    let source: Vec<str> = if s.reading.link.other == h.other && !s.preview_text().is_empty() { s.preview_text().split("\n") } else { [] }
+    let sourced = std.num.min(source.len(), PREVIEW_LINES + 1)
+    for i in 0..sourced { width = std.f32.max(width, editor.display_width(source[i], 4).to_f32() * l.cell + 37.0) }
     let gap = if !item.related.is_empty() { 9.0f32 } else { 0.0f32 }
     let extra_h = if added != 0 { 8.0f32 } else { 0.0f32 }
-    let height = (shown + added).to_f32() * l.line_h + gap + extra_h + 33.0
+    let height = (shown + added + sourced).to_f32() * l.line_h + gap + extra_h + (if sourced != 0 { 8.0f32 } else { 0.0f32 }) + 33.0
     let at = tab.model.buffer.offset(item.pos)
-    let r = cursor_popup(s, l, at, std.f32.min(width, 755.0), height, true)
+    let r = cursor_popup(s, l, at, std.f32.min(width, 755.0), height, true, h.other)
     r.x += 2.0
     r.y += 2.0
     let t = p.t
@@ -40,14 +43,25 @@ fn draw_issue_hover(s: Workbench, l: Layout, mut p: Surface) {
             y += l.line_h
         }
     }
+    if sourced > 0 {
+        p.box(rect(r.x, y + 3.0, r.w, 1.0), t.border)
+        y += 8.0
+        for i in 0..sourced {
+            draw_signature_line(mut p, rect(r.x + 9.0, y, r.w - 18.0, l.line_h), tab.language_file(), source[i], l.font)
+            y += l.line_h
+        }
+    }
     let bar = rect(r.x + 1.0, r.y + r.h - 24.0, r.w - 2.0, 23.0)
     p.box(bar, t.current, 4.0)
     let view = rect(bar.x + 8.0, bar.y, 122.0, bar.h)
     let fix = rect(bar.x + 143.0, bar.y, 102.0, bar.h)
-    p.text(view, "View Problem (Alt+F8)", t.link, 12.0)
-    p.target(view, .ViewProblem(h.local))
+    if item.hint { fix.x = view.x }
+    else {
+        p.text(view, "View Problem (Alt+F8)", t.link, 12.0)
+        p.target(view, if h.other { .OtherProblem(h.local, false) } else { .ViewProblem(h.local) })
+    }
     if !tab.readonly {
         p.text(fix, "Quick Fix... (Ctrl+.)", t.link, 12.0)
-        p.target(fix, .FixProblem(h.local))
+        p.target(fix, if h.other { .OtherProblem(h.local, true) } else { .FixProblem(h.local) })
     }
 }
