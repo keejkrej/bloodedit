@@ -1,0 +1,179 @@
+namespace bloodedit
+
+// Servers such as rust-analyzer also report files that are not open. Their
+// diagnostics are kept by path. An open editor shows its own copy instead, so
+// the entry only comes back once that editor closes. In the Problems rows an
+// entry is numbered after the last tab.
+const MAX_PROBLEM_FILES: u64 = 500
+const MAX_FILE_PROBLEMS: u64 = 500
+const MAX_CLOSED_PROBLEMS: u64 = 5000
+
+struct ProblemFile {
+    key: str
+    path: str
+    owner: str
+    issues: Vec<Issue> = []
+    collapsed: bool = false
+    label_width: f32 = 0.0
+}
+
+struct ProblemHead {
+    name: str
+    path: str
+    collapsed: bool
+    label_width: f32
+}
+
+fn Workbench.problem_slot(s: Workbench, key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = s.unopened.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match s.unopened[mid].key.cmp(key) { .Less => lo = mid + 1, .Greater => hi = mid, .Equal => return (mid, true) }
+    }
+    (lo, false)
+}
+
+fn reported_issues(list: std.json.Value) -> Vec<Issue> {
+    let items: Vec<Issue> = []
+    for i in 0..std.num.min(MAX_FILE_PROBLEMS, list.len()) {
+        let .Some(wire) = list.at_view(i) else { continue }
+        let severity = number_field(wire, "severity") ?? 1
+        if severity > 3 { continue }
+        let range = field(wire, "range")
+        let pos = parse_wire_position(field(range, "start")) ?? continue
+        let end = parse_wire_position(field(range, "end")) ?? pos
+        if end.before(pos) { continue }
+        let issue = Issue { text: limited(string_field(wire, "message"), 1024), pos, end, warning: severity == 2, info: severity == 3,
+            diagnostic: limited_diagnostic(wire) }
+        issue.load_details(wire)
+        items.push(move issue)
+    }
+    move items
+}
+
+fn Workbench.store_problems(mut s: Workbench, path: str, list: std.json.Value) -> bool {
+    let key = git_key(path)
+    let owner = language_key(s.ls.language, s.ls.root)
+    let (at, found) = s.problem_slot(key)
+    let items = reported_issues(list)
+    if items.is_empty() {
+        if !found || s.unopened[at].owner != owner { return false }
+        let _ = s.unopened.try_remove(at)
+        return true
+    }
+    let total = items.len()
+    for i in 0..s.unopened.len() { if !found || i != at { total += s.unopened[i].issues.len() } }
+    if total > MAX_CLOSED_PROBLEMS || (!found && s.unopened.len() >= MAX_PROBLEM_FILES) {
+        // An old list for this file would be wrong, a missing one is not.
+        if found { let _ = s.unopened.try_remove(at) }
+        return found
+    }
+    if found {
+        s.unopened[at].owner = move owner
+        s.unopened[at].issues = move items
+    } else { s.unopened.insert(at, ProblemFile { key: move key, path: path.clone(), owner: move owner, issues: move items }) ?? () }
+    true
+}
+
+fn Workbench.store_unopened(mut s: Workbench, path: str, list: std.json.Value) -> bool {
+    // A report for an older version of an open document is out of date.
+    for doc in s.ls.documents { if same_path(doc.path, path) { return false } }
+    s.store_problems(path, list)
+}
+
+fn Workbench.forget_problems(mut s: Workbench, c: LanguageClient) {
+    let owner = language_key(c.language, c.root)
+    let old = std.mem.replace(mut s.unopened, [])
+    for file in old { if file.owner != owner { s.unopened.push(file.clone()) } }
+}
+
+fn Workbench.unopened_files(s: Workbench) -> Vec<u64> {
+    let open = Vec.filled(s.unopened.len(), false)
+    for tab in s.tabs {
+        if tab.path.is_empty() || s.unopened.is_empty() { continue }
+        let (at, found) = s.problem_slot(git_key(tab.path))
+        if found && !tab.readonly { open[at] = true }
+    }
+    let list: Vec<u64> = []
+    for i in 0..open.len() { if !open[i] { list.push(i) } }
+    move list
+}
+
+// A server doesn't repeat a report just because its file is opened, so an
+// untouched editor starts with the stored one.
+fn Workbench.adopt_problems(mut s: Workbench) {
+    if s.unopened.is_empty() { return }
+    for i in 0..s.tabs.len() {
+        let tab = s.tabs[i]
+        if tab.server_version != 0 || tab.model.version != 1 || tab.readonly || tab.path.is_empty() { continue }
+        let (at, found) = s.problem_slot(git_key(tab.path))
+        if !found { continue }
+        let b = tab.model.buffer
+        let items: Vec<Issue> = []
+        for item in s.unopened[at].issues {
+            if b.position(b.offset(item.pos)) == item.pos && b.position(b.offset(item.end)) == item.end { items.push(item.clone()) }
+        }
+        s.tabs[i].issues = move items
+        s.tabs[i].server_version = 1
+    }
+}
+
+fn Workbench.problem_head(s: Workbench, n: u64) -> ProblemHead {
+    if n < s.tabs.len() {
+        let tab = s.tabs[n]
+        return ProblemHead { name: tab.name.clone(), path: tab.path.clone(), collapsed: tab.issues_collapsed, label_width: tab.label_width }
+    }
+    let file = s.unopened[n - s.tabs.len()]
+    ProblemHead { name: base(file.path), path: file.path.clone(), collapsed: file.collapsed, label_width: file.label_width }
+}
+
+fn Workbench.problem_issue(s: Workbench, n: u64, local: u64) -> Option<Issue> {
+    if n < s.tabs.len() { return if local < s.tabs[n].issues.len() { .Some(s.tabs[n].issues[local].clone()) } else { .None } }
+    let i = n - s.tabs.len()
+    if i >= s.unopened.len() || local >= s.unopened[i].issues.len() { return .None }
+    .Some(s.unopened[i].issues[local].clone())
+}
+
+fn Workbench.collapse_problems(mut s: Workbench, n: u64, collapsed: bool) {
+    if n < s.tabs.len() { s.tabs[n].issues_collapsed = collapsed }
+    else if n - s.tabs.len() < s.unopened.len() { s.unopened[n - s.tabs.len()].collapsed = collapsed }
+}
+
+fn Workbench.flip_related(mut s: Workbench, n: u64, local: u64) {
+    if n < s.tabs.len() { s.tabs[n].issues[local].hide_related = !s.tabs[n].issues[local].hide_related; return }
+    let i = n - s.tabs.len()
+    s.unopened[i].issues[local].hide_related = !s.unopened[i].issues[local].hide_related
+}
+
+fn Workbench.measure_problem(mut s: Workbench, row: IssueRow, mut meter: TextMeter) -> bool needs { ui.WindowHost } {
+    if row.related != 0 { return false }
+    let n = s.tabs.len()
+    if row.count != 0 {
+        if row.tab < n || s.unopened[row.tab - n].label_width > 0.0 { return false }
+        let name = base(s.unopened[row.tab - n].path)
+        s.unopened[row.tab - n].label_width = std.f32.max(1.0, meter.measure(name, 13.0, ui.FACE_REGULAR))
+        return true
+    }
+    let item = s.problem_issue(row.tab, row.local) ?? return false
+    if item.message_width > 0.0 { return false }
+    let width = std.f32.max(1.0, meter.measure(single_line(item.text), 13.0, ui.FACE_REGULAR))
+    if row.tab < n { s.tabs[row.tab].issues[row.local].message_width = width }
+    else { s.unopened[row.tab - n].issues[row.local].message_width = width }
+    true
+}
+
+// Opens the file of a stored diagnostic and finds that diagnostic in its editor.
+fn Workbench.open_problem(mut s: Workbench, n: u64, local: u64) -> Option<u64> needs { std.sys.Fs } {
+    let item = s.problem_issue(n, local) ?? return .None
+    let path = s.unopened[n - s.tabs.len()].path.clone()
+    if !s.open_file(path, true) { return .None }
+    s.adopt_problems()
+    let i = s.active
+    s.tabs[i].model.goto(item.pos)
+    s.reveal_with(.Center)
+    for j in 0..s.tabs[i].issues.len() {
+        if s.tabs[i].issues[j].pos == item.pos && s.tabs[i].issues[j].text == item.text { return .Some(j) }
+    }
+    .None
+}

@@ -1,0 +1,87 @@
+namespace bloodedit
+
+fn joined_name(parts: str) -> str { parts.replace("/", path_mark()) }
+
+test "a chain of single folders shares one row that acts on the innermost folder" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-compact")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant(root, ["src/vs/base/one.ts", "src/vs/base/two.ts", "docs/guide.md", "top.txt"])
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert row_names(s.tree) == "docs src top.txt"
+        let chain = joined_name("src/vs/base")
+        let base_dir = join(join(join(root, "src"), "vs"), "base")
+        s.command(.FocusExplorer)
+        s.tree.select_one(join(root, "src"))
+        s.on_key(.Right, ui.Mods {})
+        assert row_names(s.tree) == "docs $chain one.ts two.ts top.txt"
+        assert same_path(s.tree.rows[1].path, base_dir) && s.tree.rows[1].open && s.tree.rows[2].depth == 1
+        // Commands act on the current folder of the row. Arrows and clicks change it.
+        assert same_path(s.tree.selected, base_dir)
+        s.on_key(.Left, ui.Mods {})
+        assert base(s.tree.selected) == "vs" && base(s.tree.destination()) == "vs"
+        s.on_key(.End, ui.Mods {})
+        assert same_path(s.tree.selected, base_dir) && same_path(s.tree.rows[1].path, base_dir)
+        s.on_key(.Home, ui.Mods {})
+        assert base(s.tree.selected) == "src"
+        for i in 0..3u64 { s.tree.rows[1].parts[i].x = 40.0 * i.to_f32(); s.tree.rows[1].parts[i].width = 30.0 }
+        let left = row_label_x(s.dimensions(), s.tree.rows[1])
+        s.tree_click(1, left + 50.0, 100.0, 1, ui.Mods {})
+        assert base(s.tree.selected) == "vs" && s.tree_drag.path == s.tree.selected
+        s.tree_click(1, left + 200.0, 100.0, 1, ui.Mods {})
+        assert base(s.tree.selected) == "vs"
+        s.drag = .None
+        s.on_key(.Left, ui.Mods {})
+        assert base(s.tree.selected) == "src" && s.tree.rows[1].open
+        // Left goes to the outer folder first, then closes the row, which stays together.
+        s.on_key(.Left, ui.Mods {})
+        assert row_names(s.tree) == "docs $chain top.txt" && !s.tree.rows[1].open
+        assert base(s.tree.selected) == "src"
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tree.rows.len() == 5 && base(s.tree.selected) == "src"
+        // A file next to a middle folder takes the chain apart, like a refresh from disk.
+        plant(root, ["src/vs/side.ts"])
+        s.tree.refresh()
+        assert row_names(s.tree) == "docs ${joined_name("src/vs")} base one.ts two.ts side.ts top.txt"
+        std.sys.Fs.remove(join(root, "src/vs/side.ts"))?
+        s.tree.select_one(join(join(root, "src"), "vs"))
+        s.tree.refresh()
+        assert base(s.tree.selected) == "vs" && base(s.tree.rows[1].path) == "vs" && s.tree.rows[1].name == chain
+        // Renaming a middle folder keeps the row open.
+        s.command(.Rename)
+        s.prompt.select_all()
+        s.on_text("code")
+        s.on_key(.Enter, ui.Mods {})
+        assert row_names(s.tree) == "docs ${joined_name("src/code/base")} one.ts two.ts top.txt"
+    }
+}
+
+test "compact rows follow reveal, stay apart during a search and can be turned off" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-compact-find")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant(root, ["src/deep/core/one.ts", "top.txt"])
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "src/deep/core/one.ts"))
+        s.tree.reveal(s.tabs[0].path.clone())
+        let chain = joined_name("src/deep/core")
+        assert row_names(s.tree) == "$chain one.ts top.txt" && base(s.tree.selected) == "one.ts"
+        s.command(.FindInTree)
+        s.on_text("deep")
+        settle_index(mut s)
+        assert row_names(s.tree) == "src deep core one.ts top.txt" && base(s.tree.selected) == "deep"
+        s.command(.CloseTreeFind)
+        assert row_names(s.tree) == "$chain one.ts top.txt" && base(s.tree.selected) == "deep"
+        // Rename edits the current name in place of the row.
+        s.command(.Rename)
+        assert s.prompt.buffer.text() == "deep" && s.name_row().index == 0
+        s.cancel()
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        std.sys.Fs.write(join(join(root, ".vscode"), "settings.json"), b"{\"explorer.compactFolders\":false}")?
+        s.folder(root)
+        s.tree.reveal(s.tabs[0].path.clone())
+        assert row_names(s.tree) == ".vscode src deep core one.ts top.txt"
+    }
+}

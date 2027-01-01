@@ -1,0 +1,378 @@
+namespace bloodedit
+
+fn sample_tab(name: str, text: str) -> Tab {
+    let tab = Tab.fresh(name, "")
+    tab.model = editor.Model.new(text)
+    move tab
+}
+
+priv fn reading_bench(root: str, name: str, text: str) -> Workbench needs { std.sys.Fs } {
+    let s = Workbench { width: 1400.0, height: 800.0 }
+    s.tabs.push(sample_tab(name, text))
+    s.tabs[0].path = join(root, name)
+    s.activate(0)
+    s.ls = LanguageClient { root: root.clone(), running: true, ready: true, language: language_id(name),
+        capabilities: (try std.json.Value.parse("{\"definitionProvider\":true,\"hoverProvider\":true,\"documentLinkProvider\":{\"resolveProvider\":true}}")).ok() ?? .Null }
+    s.ls.sync(s.tabs.view_of())
+    s.ls.transport.out.clear()
+    move s
+}
+
+// The middle of the character at a byte offset, in either group.
+priv fn char_point(s: Workbench, other: bool, at: u64) -> (f32, f32) {
+    let i = s.group_tab(other) ?? return (0.0, 0.0)
+    let l = s.group_layout(s.dimensions(), other)
+    let m = s.tabs[i].model
+    let row = m.buffer.line_at(at) - s.group_view(i, other).top
+    (l.content.x + (m.visual(at).to_f32() + 0.5) * l.cell, l.content.y + (row.to_f32() + 0.5) * l.line_h)
+}
+
+priv fn point_at(mut s: Workbench, other: bool, at: u64, mods: ui.Mods) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let (x, y) = char_point(s, other, at)
+    handle(mut s, .Track { x, y, action: if other { .OtherEdit } else { .Edit }, mods })
+}
+
+priv fn requests(s: Workbench, method: str) -> u64 {
+    let n = 0u64
+    for line in s.ls.transport.out { if line.contains("\"$method\"") { n += 1 } }
+    n
+}
+
+priv fn answer(mut s: Workbench, id: u64, result: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    s.receive_language((try std.json.Value.parse("{\"id\":$id,\"result\":$result}")).ok() ?? .Null)
+}
+
+priv fn underlined(s: Workbench, text: str) -> bool {
+    let p = render(s, s.dimensions())
+    for layer in p.layers { for run in layer.runs {
+        if run.text != text || run.mark.color != ui.Color.from_rgb(theme(false).reading.link, 1.0) { continue }
+        for other in p.layers { for box in other.boxes {
+            if box.at.h == 1.0 && std.f32.abs(box.at.x - run.mark.at.x) < 0.5 && box.fill == run.mark.color { return true }
+        } }
+    } }
+    false
+}
+
+test "holding Ctrl over a symbol links it, previews the definition and asks once per word" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-ctrl")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let text = "function target(a: number) {\n    if (a) {\n        return 1\n    }\n}\n\nconst value = target(2)\n"
+        let s = reading_bench(root, "a.ts", text)
+        let use_at = (try text.find("target(2)")).ok() ?? 0
+        let held = ui.Mods { cmd: true }
+        point_at(mut s, false, use_at + 1, ui.Mods {})
+        s.reading_step()
+        assert requests(s, "textDocument/definition") == 0 && s.pointer_cursor() == .Text
+        // The key alone is enough, and moving inside the word stays quiet.
+        handle(mut s, .Modifiers(held))
+        for _ in 0..5u64 { s.reading_step() }
+        for k in 0..6u64 { point_at(mut s, false, use_at + k, held); s.reading_step() }
+        assert requests(s, "textDocument/definition") == 1
+        let id = s.reading.definition.id
+        let uri = std.json.encode(file_uri(s.tabs[0].path))
+        let range = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":1}}"
+        let name = "{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":15}}"
+        let link = "[{\"targetUri\":$uri,\"targetRange\":$range,\"targetSelectionRange\":$name,\"originSelectionRange\":{\"start\":{\"line\":6,\"character\":14},\"end\":{\"line\":6,\"character\":20}}}]"
+        assert answer(mut s, id, link)
+        assert s.pointer_cursor() == .Pointer && underlined(s, "target")
+        assert s.reading.link.preview == "function target(a: number) {\n    if (a) {\n        return 1\n    }\n}"
+        assert s.tooltip.is_empty()
+        s.show_tip()
+        assert s.showing_documentation() && s.measure_documentation() && s.tooltip.contains("return 1")
+        // Server documentation comes first; the definition follows a rule.
+        s.document_hover(std.json.Value.parse("{\"kind\":\"markdown\",\"value\":\"Adds.\"}")?, false)
+        assert s.documentation.blocks.len() == 3 && s.documentation.blocks[1].kind == .Rule && s.documentation.blocks[2].kind == .Code
+        // The pointer may enter the hover. Releasing the key leaves only the documentation.
+        handle(mut s, .Track { x: 5.0, y: 5.0, action: .DocumentationBody, mods: held })
+        assert s.reading.link.active
+        handle(mut s, .Modifiers(ui.Mods {}))
+        assert !s.reading.link.active && s.documentation.blocks.len() == 1 && s.tooltip == "Adds." && !underlined(s, "target")
+        // Another word cancels what is still in flight.
+        point_at(mut s, false, use_at - 5, held)
+        s.reading_step()
+        point_at(mut s, false, use_at + 2, held)
+        assert requests(s, "\x24/cancelRequest") == 1
+        s.reading_step()
+        assert requests(s, "textDocument/definition") == 3
+        // A stale answer does nothing.
+        let late = s.reading.definition.id
+        s.on_text("x")
+        assert !answer(mut s, late, link) && !s.reading.link.active
+    }
+}
+
+test "the link key follows the multi-cursor modifier and several definitions are counted" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-alt")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = reading_bench(root, "a.ts", "call()\n")
+        s.editor_options.ctrl_cursors = true
+        point_at(mut s, false, 1, ui.Mods { cmd: true })
+        s.reading_step()
+        assert requests(s, "textDocument/definition") == 0
+        point_at(mut s, false, 1, ui.Mods { opt: true })
+        s.reading_step()
+        assert requests(s, "textDocument/definition") == 1
+        let uri = std.json.encode(file_uri(s.tabs[0].path))
+        let one = "{\"uri\":$uri,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":4}}}"
+        let id = s.reading.definition.id
+        assert answer(mut s, id, "[$one,$one,{\"uri\":\"https://a.b\"}]")
+        assert s.preview_text() == "Click to show 2 definitions."
+        // Beside the text there is nothing to link.
+        let (x, y) = char_point(s, false, 1)
+        handle(mut s, .Track { x: x + 300.0, y, action: .Edit, mods: ui.Mods { opt: true } })
+        assert !s.reading.link.active && s.pointer_cursor() == .Text
+        // An empty answer leaves plain text.
+        point_at(mut s, false, 1, ui.Mods { opt: true })
+        s.reading_step()
+        let next = s.reading.definition.id
+        assert !answer(mut s, next, "[]") && !s.reading.link.active
+    }
+}
+
+test "definition previews follow the range, the indentation rule and hostile positions" {
+    let m = editor.Model.new("class A:\n    def run(self):\n        a = 1\n\n        return a\n\n    def next(self):\n        pass\nx = 1\ny = 2\n")
+    assert definition_preview(m, editor.Position { line: 2, column: 9 }, editor.Position { line: 2, column: 12 }, false) ==
+        "def run(self):\n    a = 1\n\n    return a\n\ndef next(self):"
+    assert definition_preview(m, editor.Position { line: 9, column: 1 }, editor.Position { line: 9, column: 2 }, false) == "x = 1"
+    assert definition_preview(m, editor.Position { line: 9, column: 1 }, editor.Position { line: 9, column: 2 }, true) == "x"
+    assert definition_preview(m, editor.Position { line: 1, column: 1 }, editor.Position { line: 8, column: 13 }, true).starts_with("class A:\n    def run(self):")
+    assert definition_preview(m, editor.Position { line: 900, column: 1 }, editor.Position { line: 901, column: 2 }, true).is_empty()
+}
+
+test "detected and server links underline, explain themselves and open safely" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-links")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "b.ts"), b"b")?
+        let text = "// see https://example.invalid/a_(b).\nimport './b'\nimport './c'\n"
+        let s = reading_bench(root, "a.ts", text)
+        s.folder(root)
+        point_at(mut s, false, 10, ui.Mods {})
+        s.show_tip()
+        assert s.tooltip == "Follow link (ctrl + click)" && s.showing_documentation() && s.measure_documentation()
+        assert s.pointer_cursor() == .Text
+        handle(mut s, .Modifiers(ui.Mods { cmd: true }))
+        s.reading_step()
+        assert s.pointer_cursor() == .Pointer && requests(s, "textDocument/definition") == 0
+        let (x, y) = char_point(s, false, 10)
+        handle(mut s, .Down { action: .Edit, x, y, clicks: 1, mods: ui.Mods {}, button: .Left })
+        handle(mut s, .Up)
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().is_empty()
+        handle(mut s, .Down { action: .Edit, x, y, clicks: 1, mods: ui.Mods { cmd: true }, button: .Left })
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 1
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls()[0] == "https://example.invalid/a_(b)"
+        assert s.tabs[0].model.caret() == 10 && s.ls.pending == .None
+        for _ in 0..3u64 { s.reading_step() }
+        assert requests(s, "textDocument/documentLink") == 1
+        let id = s.tabs[0].links.id
+        let good = std.json.encode(file_uri(join(root, "b.ts")))
+        let reply = "[{\"range\":{\"start\":{\"line\":1,\"character\":8},\"end\":{\"line\":1,\"character\":11}},\"target\":$good,\"tooltip\":\"Open b\"},"
+        reply.push("{\"range\":{\"start\":{\"line\":2,\"character\":8},\"end\":{\"line\":2,\"character\":11}},\"data\":7},")
+        reply.push("{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":6}},\"target\":\"command:evil\"},")
+        reply.push("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":2}},\"target\":\"https://a.b\"},")
+        reply.push("{\"range\":{\"start\":{\"line\":70,\"character\":0},\"end\":{\"line\":70,\"character\":2}},\"target\":\"https://a.b\"}]")
+        assert answer(mut s, id, reply)
+        assert s.tabs[0].links.links.len() == 2 && s.link_at(0, 38).is_none()
+        let quoted = (try text.find("./b")).ok() ?? 0
+        point_at(mut s, false, quoted + 1, ui.Mods {})
+        s.show_tip()
+        assert s.tooltip == "Open b (ctrl + click)"
+        // A link without a target is resolved, and a command never runs.
+        s.tabs[0].model.select(editor.Selection.at(quoted + 14))
+        s.command(.OpenLink)
+        assert requests(s, "documentLink/resolve") == 1
+        let ask = s.reading.resolve
+        assert answer(mut s, ask, "{\"target\":\"command:evil\"}") && s.follow_resolved()
+        assert s.message == FILE_LINK_NOTICE && s.tabs.len() == 1
+        s.tabs[0].model.select(editor.Selection.at(quoted + 3))
+        s.command(.OpenLink)
+        assert s.tabs.len() == 2 && base(s.tabs[s.active].path) == "b.ts"
+        s.activate(0)
+        s.editor_options.links = false
+        assert s.link_at(0, 10).is_none()
+    }
+}
+
+test "links in hover documentation open pages but never commands" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-doclink")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = reading_bench(root, "a.ts", "value\n")
+        s.hover = .Edit
+        s.ls.at = 1
+        s.document_hover(std.json.Value.parse("{\"kind\":\"markdown\",\"value\":\"[page](https://example.invalid/p) and [run](command:evil)\"}")?, false)
+        assert s.measure_documentation()
+        let p = render(s, s.dimensions())
+        let spots: Vec<Target> = []
+        for spot in p.targets { if spot.action is .DocumentationLink(_) { spots.push(Target { at: spot.at, action: spot.action }) } }
+        assert spots.len() == 1
+        let (x, y) = (spots[0].at.x + 3.0, spots[0].at.y + 5.0)
+        assert p.hit(x, y) == spots[0].action
+        handle(mut s, .Track { x, y, action: spots[0].action, mods: ui.Mods {} })
+        assert s.pointer_cursor() == .Pointer && s.showing_documentation()
+        handle(mut s, .Down { action: spots[0].action, x, y, clicks: 1, mods: ui.Mods {}, button: .Left })
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 1
+    }
+}
+
+test "hover and Ctrl+click work in the unfocused group without focusing it first" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-side")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = reading_bench(root, "a.ts", "first\n")
+        s.tabs.push(sample_tab("b.ts", "\nlet other = 1\n"))
+        s.tabs[1].path = join(root, "b.ts")
+        s.create_group(1, true)
+        s.ls.sync(s.tabs.view_of())
+        assert s.active == 0 && s.split == .Some(1)
+        point_at(mut s, true, 6, ui.Mods {})
+        s.show_tip()
+        s.reading_step()
+        assert requests(s, "textDocument/hover") == 1 && s.active == 0
+        let id = s.reading.hover.id
+        assert answer(mut s, id, "{\"contents\":\"let other: number\"}")
+        assert s.showing_documentation() && s.documentation.other && s.measure_documentation()
+        let l = s.dimensions()
+        let box = s.documentation_box(l)
+        assert box.x >= l.other.x
+        handle(mut s, .Modifiers(ui.Mods { cmd: true }))
+        s.reading_step()
+        let ask = s.reading.definition.id
+        let uri = std.json.encode(file_uri(s.tabs[1].path))
+        assert answer(mut s, ask, "{\"uri\":$uri,\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":9}}}")
+        assert s.pointer_cursor() == .Pointer && underlined(s, "other") && s.documentation.blocks.len() == 3 && s.active == 0
+        let (x, y) = char_point(s, true, 6)
+        handle(mut s, .Down { action: .OtherEdit, x, y, clicks: 1, mods: ui.Mods { cmd: true }, button: .Left })
+        assert s.active == 1 && s.ls.pending == .GoDefinition && s.tabs[1].model.caret() == 7
+        // A diagnostic there offers its actions for the group it belongs to.
+        s.ls.pending = .None
+        s.tabs[0].server_version = s.tabs[0].model.version
+        s.tabs[0].issues = [Issue { text: "Broken", pos: editor.Position { line: 1, column: 1 }, end: editor.Position { line: 1, column: 6 } }]
+        point_at(mut s, true, 2, ui.Mods {})
+        s.show_tip()
+        assert s.issue_hover.visible && s.issue_hover.other && s.issue_hover.tab == 0
+        let p = render(s, s.dimensions())
+        let found = for spot in p.targets { if spot.action == .OtherProblem(0, false) { break true } } else { false }
+        assert found
+        s.command(.OtherProblem(0, false))
+        assert s.active == 0 && s.mode == .Marker
+    }
+}
+
+test "a Ctrl+click whose server is parked waits for that server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-parked")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = reading_bench(root, "a.rs", "fn a() {}\n")
+        s.services.parked.push(std.mem.replace(mut s.ls, LanguageClient { root: root.clone(), running: true, ready: true, language: "typescript" }))
+        s.tabs[0].model.select(editor.Selection.at(3))
+        s.command(.GoDefinition)
+        assert s.reading.deferred == .GoDefinition && s.ls.pending == .None
+        s.reading_step()
+        assert s.reading.deferred == .GoDefinition
+        s.ls = s.services.parked.remove(0) ?? LanguageClient {}
+        s.reading_step()
+        assert s.reading.deferred == .None && s.ls.pending == .GoDefinition
+    }
+}
+
+test "unused code fades, deprecated code is struck, and hints stay out of Problems" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-tags")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = reading_bench(root, "a.ts", "const unused = old()\nplain\n")
+        let uri = std.json.encode(file_uri(s.tabs[0].path))
+        let sent = s.ls.synced(s.tabs[0])
+        let list = "{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":12}},\"message\":\"'unused' is never read.\",\"severity\":4,\"tags\":[1],\"code\":6133}"
+        list.push(",{\"range\":{\"start\":{\"line\":0,\"character\":15},\"end\":{\"line\":0,\"character\":18}},\"message\":\"'old' is deprecated.\",\"severity\":4,\"tags\":[2]}")
+        list.push(",{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":5}},\"message\":\"A suggestion.\",\"severity\":4}")
+        list.push(",{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":5}},\"message\":\"Bad.\",\"severity\":1}")
+        let _ = s.receive_language(std.json.Value.parse("{\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":$uri,\"version\":$sent,\"diagnostics\":[$list]}}")?)
+        assert s.tabs[0].issues.len() == 1 && s.tabs[0].hints.len() == 3 && s.count_issues() == (1, 0) && s.markers(true).len() == 1
+        assert s.problem_rows().len() == 2
+        let styles: Vec<TextStyle> = []
+        s.tabs[0].tag_styles(s.editor_options, theme(false), 1, 2, mut styles)
+        assert styles.len() == 2 && styles[0].fade == 0xaa && !styles[0].strike && styles[1].strike && styles[1].fade == 255
+        // Drawn: the faded ink, and a line through the deprecated call.
+        let p = render(s, s.dimensions())
+        let faded = false
+        for layer in p.layers { for run in layer.runs { if run.text == "unused" {
+            let plain = Theme {}
+            for tone_name in [syntax.Tone.Variable, syntax.Tone.Constant] { if run.mark.color == ui.Color.from_rgb(mix_rgb(tone(plain, tone_name), plain.editor, 0xaa), 1.0) { faded = true } }
+        } } }
+        assert faded
+        s.editor_options.show_unused = false
+        s.editor_options.show_deprecated = false
+        styles.clear()
+        s.tabs[0].tag_styles(s.editor_options, theme(false), 1, 2, mut styles)
+        assert styles.is_empty()
+        // The hover explains a hint and offers its fix, without View Problem.
+        point_at(mut s, false, 7, ui.Mods {})
+        s.show_tip()
+        assert s.issue_hover.visible && s.tooltip.contains("never read")
+        let hover = render(s, s.dimensions())
+        let fix = false
+        for spot in hover.targets { assert spot.action != .ViewProblem(1); if spot.action == .FixProblem(1) { fix = true } }
+        assert fix
+        s.tabs[0].model.select(editor.Selection.at(7))
+        assert s.tabs[0].can_fix() && action_request(s.tabs[0], uri, .QuickFix).contains("6133")
+        s.on_text("x")
+        assert s.tabs[0].hints.is_empty()
+    }
+}
+
+test "live TypeScript links a symbol under Ctrl, previews it and tags unused and deprecated code" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(cli) = std.sys.Env.var("BLOODEDIT_TEST_TS") else { std.r#test.skip("Set BLOODEDIT_TEST_TS to typescript-language-server/lib/cli.mjs"); return }
+        let node = std.sys.Env.var("BLOODEDIT_TEST_NODE") ?? "node"
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-reading-ts")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let config = "{\"typescript\":{\"command\":${std.json.encode(node)},\"args\":[${std.json.encode(cli)},\"--stdio\"]}}"
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        std.sys.Fs.write(join(root, "tsconfig.json"), b"{\"compilerOptions\":{\"strict\":true},\"include\":[\"*.ts\"]}")?
+        let library = "/** Says hello.\n * @deprecated use greet\n */\nexport function hello(name: string) {\n    return 'hello ' + name;\n}\n\nexport const spare = 1;\n"
+        std.sys.Fs.write(join(root, "lib.ts"), std.bytes.of_str(library))?
+        let text = "import { hello, spare } from './lib';\n\nexport const text = hello('you');\n"
+        let file = join(root, "main.ts")
+        std.sys.Fs.write(file, std.bytes.of_str(text))?
+        let s = Workbench { home: root.clone(), width: 1400.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready
+        for _ in 0..150u64 {
+            if s.tabs[0].hints.len() >= 2 { break }
+            let _ = s.pump_language(mut server, 80000000)
+        }
+        let unused = for item in s.tabs[0].hints { if item.unused && item.pos.line == 1 { break true } } else { false }
+        let struck = for item in s.tabs[0].hints { if item.deprecated && item.pos.line == 3 { break true } } else { false }
+        assert unused && struck && s.tabs[0].issues.is_empty() && s.count_issues() == (0, 0)
+        let held = ui.Mods { cmd: true }
+        let at = (try text.find("hello('you')")).ok() ?? 0
+        point_at(mut s, false, at + 2, held)
+        for _ in 0..80u64 {
+            if s.reading.link.active { break }
+            let _ = s.pump_language(mut server, 80000000)
+        }
+        assert s.reading.link.active && s.reading.link.span == editor.Selection { anchor: at, caret: at + 5 }
+        assert s.reading.link.preview == "export function hello(name: string) {\n    return 'hello ' + name;\n}"
+        // The specifier is one link, as the server reports its whole range.
+        let specifier = (try text.find("lib")).ok() ?? 0
+        point_at(mut s, false, specifier + 1, held)
+        for _ in 0..80u64 {
+            if s.reading.link.active { break }
+            let _ = s.pump_language(mut server, 80000000)
+        }
+        assert s.reading.link.active && s.reading.link.span.lo() < specifier
+        point_at(mut s, false, at + 2, held)
+        let (x, y) = char_point(s, false, at + 2)
+        handle(mut s, .Down { action: .Edit, x, y, clicks: 1, mods: held, button: .Left })
+        drive_client(mut s, mut server)
+        assert base(s.tabs[s.active].path) == "lib.ts" && s.tabs[s.active].model.position().line == 4
+    }
+}

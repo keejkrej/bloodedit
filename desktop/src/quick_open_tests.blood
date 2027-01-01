@@ -1,0 +1,272 @@
+namespace bloodedit
+
+priv fn titles(choices: Vec<Choice>) -> Vec<str> {
+    let names: Vec<str> = []
+    for item in choices { names.push(item.title.clone()) }
+    move names
+}
+
+test "Quick Open lists editors by last use and separates history from files while typing" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-recent-order")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let names = ["zeta.ts", "main.ts", "model.ts", "closed.ts", "amodel.ts", "modelView.ts"]
+        for name in names { std.sys.Fs.write(join(root, name), b"text\n")? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        for name in ["zeta.ts", "main.ts", "closed.ts", "model.ts"] { assert s.open_file(join(root, name), false, true) }
+        assert s.tabs[2].name == "closed.ts"
+        s.command(.CloseTab(2))
+        s.new_file()
+        s.activate(0)
+        s.command(.QuickOpen)
+        assert titles(s.choices) == ["zeta.ts", "Untitled-1", "model.ts", "closed.ts", "main.ts"]
+        assert s.choices[0].group == "recently opened" && s.selected == 0
+        s.on_text("model")
+        for _ in 0..15u64 { if s.index_busy() { s.advance_index() } }
+        assert titles(s.choices) == ["model.ts", "modelView.ts", "amodel.ts"]
+        assert s.choices[0].group == "recently opened" && s.choices[1].group == "file results" && s.choices[2].group.is_empty()
+        s.on_key(.Char { ch: 97 }, ui.Mods { cmd: true })
+        s.on_text("mts")
+        // Letters may be apart in a file result, never in the editor history.
+        assert !s.choices.is_empty() && s.choices[0].group == "file results"
+        for item in s.choices { assert item.title != "main.ts" || item.action == .None }
+    }
+}
+
+test "repeating Ctrl+P or Ctrl+E walks the file picker and only then does letting go of Ctrl accept" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        for _ in 0..4u64 { s.new_file() }
+        let ctrl = ui.Mods { cmd: true }
+        let back = ui.Mods { cmd: true, shift: true }
+        let p = ui.KeyIn.Char { ch: 112 }
+        let e = ui.KeyIn.Char { ch: 101 }
+        s.on_key(p, ctrl)
+        handle(mut s, .ReleaseCtrl)
+        assert s.mode == .QuickOpen && s.selected == 0
+        s.on_key(.Escape, ui.Mods {})
+        s.on_key(p, ctrl)
+        s.on_key(p, ctrl)
+        s.on_key(e, ctrl)
+        assert s.mode == .QuickOpen && s.selected == 2
+        s.on_key(p, back)
+        s.on_key(e, back)
+        assert s.selected == 0
+        s.on_key(e, back)
+        assert s.selected == 3
+        s.on_key(p, ctrl)
+        s.on_key(p, ctrl)
+        handle(mut s, .ReleaseCtrl)
+        assert s.mode == .Normal && s.tabs[s.active].name == "Untitled-3"
+        s.on_key(p, ctrl)
+        s.on_key(p, ctrl)
+        s.on_key(.Escape, ctrl)
+        s.on_key(p, ctrl)
+        handle(mut s, .ReleaseCtrl)
+        assert s.mode == .QuickOpen
+        s.on_key(p, back)
+        s.cancel()
+        s.on_key(p, back)
+        assert s.mode == .Commands
+    }
+}
+
+test "the command palette keeps recently used commands first across windows and can forget one" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-used-commands")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let s = Workbench { home: home.clone(), width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.command(.Commands)
+        assert s.choices[0].group.is_empty()
+        for i in 1..s.choices.len() { assert compare_names(s.choices[i - 1].title, s.choices[i].title) != .Greater }
+        s.on_text("toggle minimap")
+        s.on_key(.Enter, ui.Mods {})
+        assert !s.minimap
+        s.command(.Commands)
+        s.on_text("toggle word wrap")
+        s.on_key(.Enter, ui.Mods {})
+        assert s.wrap && s.command_history == ["editor.action.toggleWordWrap", "editor.action.toggleMinimap"]
+        assert s.write_profile()
+        let again = Workbench { width: 1280.0, height: 800.0 }
+        again.command_history = load_profile(home).commands.clone()
+        again.new_file()
+        again.command(.Commands)
+        assert again.choices[0].action == .ToggleWrap && again.choices[0].group == "recently used"
+        assert again.choices[1].action == .ToggleMinimap && again.choices[1].group.is_empty()
+        assert again.choices[2].group == "other commands"
+        again.on_text("tmi")
+        assert again.choices[0].action == .ToggleMinimap && again.choices[0].group == "recently used"
+        again.command(.ForgetRecent(0))
+        assert again.mode == .Commands && again.command_history.len() == 1 && again.choices[0].group.is_empty()
+    }
+}
+
+test "command titles match by substring and by the start of words" {
+    // Recorded from VS Code's filters.ts.
+    assert matches_command("gp", "Git: Pull") && matches_command("toggle min", "View: Toggle Minimap")
+    assert matches_command("tmi", "View: Toggle Minimap") && matches_command("imap", "View: Toggle Minimap")
+    assert matches_command("foc exp", "File: Focus on Files Explorer")
+    assert !matches_command("tgmin", "View: Toggle Minimap")
+}
+
+fn finish_index(mut s: Workbench) needs { std.sys.Fs } {
+    for _ in 0..200u64 { if !s.index_busy() { return }; s.advance_index() }
+}
+
+fn plant_files(root: str, files: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        let path = join(root, file)
+        std.sys.Fs.make_dir_all(parent(path))?
+        std.sys.Fs.write(path, b"one\ntwo\n")?
+    }
+}
+
+test "Quick Open and search notice files that changed outside while their folder is collapsed" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-stale")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant_files(root, ["src/deep/kept.ts", "src/deep/old.ts"])?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        s.command(.QuickOpen)
+        finish_index(mut s)
+        s.cancel()
+        std.sys.Fs.write(join(root, "src/deep/created.ts"), b"needle\n")?
+        std.sys.Fs.remove(join(root, "src/deep/old.ts"))?
+        for _ in 0..30u64 { let _ = s.poll_files() }
+        s.command(.QuickOpen)
+        // The known files stay in the list while the folders are read again.
+        assert s.work.walker.is_some() && s.work.files.len() == 2
+        s.on_text("created")
+        finish_index(mut s)
+        assert titles(s.choices) == ["created.ts"]
+        s.on_key(.Char { ch: 97 }, ui.Mods { cmd: true })
+        s.on_text("old")
+        assert s.choices.is_empty() && s.work.files.len() == 2 && !s.work.walker.is_some()
+        s.cancel()
+        s.now_ns = 10 * INDEX_AGE
+        std.sys.Fs.write(join(root, "src/deep/later.ts"), b"needle\n")?
+        std.sys.Fs.remove(join(root, "src/deep/created.ts"))?
+        s.pick(.WorkspaceSearch, "need")
+        finish_index(mut s)
+        assert s.work.results.len() == 1 && base(s.work.results[0].path) == "later.ts"
+        // The keys that follow use the same list.
+        s.on_text("le")
+        assert !s.work.walker.is_some()
+        finish_index(mut s)
+        assert s.work.results.len() == 1
+        // A picker that opens during a walk asks for another one.
+        s.cancel()
+        s.now_ns += 10 * INDEX_AGE
+        s.command(.QuickOpen)
+        s.cancel()
+        s.command(.QuickOpen)
+        assert s.work.again
+        s.work.walk_batch(s.tree)
+        std.sys.Fs.write(join(root, "src/deep/late.ts"), b"needle\n")?
+        s.work.walker = .Some(walk.Walk.new(walk.Options.from_strs([])))
+        finish_index(mut s)
+        s.on_text("late.ts")
+        assert titles(s.choices)[0] == "late.ts"
+    }
+}
+
+test "the Quick Open history leaves out files of other folders" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let one = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history-a")?)
+        let two = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-history-b")?)
+        defer { std.sys.Fs.remove_tree(one) ?? () }
+        defer { std.sys.Fs.remove_tree(two) ?? () }
+        for root in [one.clone(), two.clone()] { plant_files(root, ["a.ts"])? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(one)
+        assert s.open_file(join(one, "a.ts"))
+        s.command(.Close)
+        s.folder(two)
+        s.command(.QuickOpen)
+        s.on_text("a.ts")
+        finish_index(mut s)
+        assert s.choices.len() == 1 && in_folder(s.choices[0].path, two)
+        s.cancel()
+        // It stays while it is open, and in the list of recent files.
+        assert s.open_file(join(one, "a.ts"))
+        s.command(.QuickOpen)
+        assert s.choices.len() == 1 && in_folder(s.choices[0].path, one)
+    }
+}
+
+test "Ctrl+Enter in Quick Open and the symbol picker uses the side group and leaves the first one alone" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-aside")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant_files(root, ["a.ts", "b.ts", "c.ts", "d.ts"])?
+        std.sys.Fs.write(join(root, "d.ts"), b"\nfunction distant() {}\n")?
+        let ctrl = ui.Mods { cmd: true }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.ts"))
+        s.command(.QuickOpen)
+        s.on_text("b.ts:2")
+        finish_index(mut s)
+        s.on_key(.Enter, ctrl)
+        assert s.right && s.tabs[s.active].name == "b.ts" && s.tabs[s.active].model.position().line == 2
+        assert s.group_members(true) == [1u64] && s.group_members(false) == [0u64]
+        s.other_group()
+        s.command(.QuickOpen)
+        s.on_text("c.ts")
+        finish_index(mut s)
+        s.on_key(.Enter, ctrl)
+        assert s.right && s.tabs[s.active].name == "c.ts" && s.group_members(false) == [0u64]
+        // A file that is already open stays in its group too.
+        s.command(.HideSplit)
+        s.activate(0)
+        s.command(.QuickOpen)
+        s.on_text("b.ts")
+        finish_index(mut s)
+        s.on_key(.Enter, ctrl)
+        assert s.right && s.active == 1 && s.group_members(true) == [1u64] && s.group_members(false) == [0u64, 1, 2]
+        s.command(.HideSplit)
+        s.activate(0)
+        s.command(.AllSymbols)
+        s.on_text("distant")
+        finish_index(mut s)
+        s.on_key(.Enter, ctrl)
+        assert s.right && s.tabs[s.active].name == "d.ts" && s.tabs[s.active].model.position().line == 2
+        assert s.group_members(true) == [3u64]
+    }
+}
+
+test "Quick Open resolves absolute and dot paths, also of excluded files" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-paths")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        plant_files(root, ["src/deep/z.ts", "node_modules/lib/index.js"])?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        s.command(.QuickOpen)
+        finish_index(mut s)
+        let full = clean(join(root, "src/deep/z.ts"))
+        if std.os.target() is .Windows {
+            for text in ["SRC/Deep/Z.ts", clean(join(root, "SRC/Deep/Z.ts"))] {
+                s.prompt = editor.Model.new("")
+                s.on_text(text)
+                assert s.choices.len() == 1 && s.choices[0].title == "z.ts" && s.choices[0].path == full
+            }
+        }
+        for text in ["src/deep/z.ts", "./src/deep/z.ts", full.clone(), "$full:2"] {
+            s.prompt = editor.Model.new("")
+            s.on_text(text)
+            assert s.choices.len() == 1 && same_path(s.choices[0].path, full) && s.choices[0].group == "file results"
+        }
+        s.on_key(.Enter, ui.Mods {})
+        assert s.tabs[s.active].name == "z.ts" && s.tabs[s.active].model.position().line == 2
+        s.command(.QuickOpen)
+        s.on_text("node_modules/lib/index.js")
+        assert titles(s.choices) == ["index.js"]
+        s.prompt = editor.Model.new("")
+        s.on_text("./src/deep")
+        assert s.named.is_empty()
+    }
+}

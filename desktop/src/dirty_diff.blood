@@ -108,7 +108,7 @@ fn Workbench.show_hunk(mut s: Workbench, index: u64, peek: bool) {
     s.focus_tree = false
     s.console.focus = false
     s.tabs[i].model.goto(editor.Position { line })
-    s.reveal()
+    s.reveal_with(.Outside)
     if peek {
         s.mode = .Change
         s.selected = index
@@ -157,6 +157,17 @@ fn Workbench.revert_hunk(mut s: Workbench) needs { std.sys.Fs } {
     }
 }
 
+// git.activeResourceHasUnstagedChanges in extensions/git.
+fn Workbench.changed_file(s: Workbench, tab: Tab) -> bool {
+    if tab.readonly || tab.path.is_empty() || tab.lines.baseline.is_none() || tab.comparison.is_some() || tab.merge.is_some() ||
+        !tab.conflicts.conflicts.is_empty() || !s.repo.ready { return false }
+    let key = git_key(clean(tab.path))
+    for change in s.repo.changes {
+        if !change.staged && change.code != "U" && git_key(clean(join(s.repo.root, change.rel))) == key { return true }
+    }
+    false
+}
+
 fn Workbench.open_index_diff(mut s: Workbench) needs { std.sys.Fs } {
     if !s.has_file() { return }
     let tab = s.tabs[s.active]
@@ -176,9 +187,8 @@ fn Workbench.open_index_diff(mut s: Workbench) needs { std.sys.Fs } {
 }
 
 fn change_ink(t: Theme, h: Hunk) -> u32 {
-    if h.added == 0 { return if t.light { 0xad0707 } else { 0xf85149 } }
-    if h.removed == 0 { return if t.light { 0x2ea043 } else { 0x3fb950 } }
-    if t.light { 0x005fb8 } else { 0x0078d4 }
+    if h.added == 0 { return t.marks.gutter_deleted }
+    if h.removed == 0 { t.marks.gutter_added } else { t.marks.gutter_modified }
 }
 
 fn paint_changes(tab: Tab, row: ViewRow, l: Layout, y: f32, focused: bool, mut p: Surface) {
@@ -186,31 +196,29 @@ fn paint_changes(tab: Tab, row: ViewRow, l: Layout, y: f32, focused: bool, mut p
     let .Some(index) = tab.lines.hit(row.line) else { return }
     let h = tab.lines.hunks[index]
     let ink = change_ink(p.t, h)
-    let x = l.content.x - 24.0
+    let x = l.content.x - 21.0
     let hit = rect(std.f32.max(x - 3.0, l.area.x + 1.0), y, 9.0, l.line_h)
     if h.added == 0 {
         if row.sub > 0 { return }
-        let mark_y = if h.start == tab.model.buffer.len() { y + l.line_h - 5.0 } else { y }
-        p.box(rect(hit.x + 1.0, mark_y, 3.0, 6.0), ink)
-        p.box(rect(hit.x + 4.0, mark_y + 1.0, 2.0, 4.0), ink)
-        p.box(rect(hit.x + 6.0, mark_y + 2.0, 2.0, 2.0), ink)
+        // A triangle between the lines next to the deletion.
+        let edge = if h.start == tab.model.buffer.len() { y + l.line_h } else { y }
+        for i in 0..4u64 {
+            let half = 4.0 - i.to_f32()
+            p.box(rect(hit.x + 3.0 + i.to_f32(), std.f32.max(l.content.y, edge - half), 1.0, half * 2.0), ink)
+        }
     } else {
         let width = if p.hover == .Hunk(index) { 5.0f32 } else { 3.0f32 }
-        p.box(rect(hit.x + 3.0, y, width, l.line_h), ink)
+        if h.removed == 0 || width > 3.0 { p.box(rect(hit.x + 3.0, y, width, l.line_h), ink) }
+        else {
+            // Code OSS marks modified lines with diagonal stripes.
+            for i in 0..l.line_h.to_u64() {
+                let step = i % 3
+                p.box(rect(hit.x + 3.0 + if step == 2 { 1.0f32 } else { 0.0f32 }, y + i.to_f32(), if step == 1 { 1.0f32 } else { 2.0f32 }, 1.0), ink)
+                if step == 1 { p.box(rect(hit.x + 5.0, y + i.to_f32(), 1.0, 1.0), ink) }
+            }
+        }
     }
     if focused { p.target(hit, .Hunk(index)) }
-}
-
-fn paint_change_ruler(tab: Tab, l: Layout, map: RowProjection, mut p: Surface) {
-    if tab.lines.version != tab.model.version { return }
-    let max = map.total(tab.model.buffer.lines())
-    let scale = l.content.h / max.to_f32()
-    for change in tab.lines.hunks {
-        let start = map.row(change.line)
-        let y = l.content.y + scale * (start - 1).to_f32()
-        let h = std.f32.max(2.0, scale * (map.row(change.line + change.added) - start).to_f32())
-        p.box(rect(l.area.x + l.area.w - 14.0, y, 3.0, std.f32.min(h, l.content.y + l.content.h - y)), change_ink(p.t, change))
-    }
 }
 
 test "index change groups add, replace and delete including a missing newline and can be reverted independently" {

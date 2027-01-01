@@ -1,0 +1,226 @@
+namespace bloodedit
+
+// Requests behind the References view and the call hierarchy. They belong to
+// a search rather than to the cursor, so they survive moving around, switching
+// editors and parking the server. A ticket identifies the search or tree that
+// asked, and an answer for anything older is dropped.
+const FIRST_TREE_REQUEST: u64 = 800000000
+const TREE_TICKS: u64 = 1600
+
+@derive(Copy, Eq)
+enum TreeTask { References, Implementations, Prepare, Callers, Callees }
+
+struct TreeRequest {
+    task: TreeTask
+    peek: bool = false
+    ticket: u64
+    node: u64 = 0
+    anchor: SymbolAnchor = SymbolAnchor {}
+    wire: str = ""
+    root: str = ""
+    language: str
+    id: u64 = 0
+    version: u64 = 0
+    moved: u64 = 0
+    ticks: u64 = 0
+    retries: u64 = 0
+    delay: u64 = 0
+    canceled: bool = false
+}
+
+fn TreeTask.action(task: TreeTask) -> Action {
+    match task {
+        .References => .References, .Implementations => .GoImplementation
+        .Prepare | .Callers | .Callees => .CallHierarchy
+    }
+}
+
+fn LanguageClient.owns(c: LanguageClient, r: TreeRequest) -> bool {
+    if !c.running || !shares_server(r.language, c.language) { return false }
+    if r.root.is_empty() { in_folder(r.anchor.path, c.root) } else { same_path(c.root, r.root) }
+}
+
+fn Workbench.path_language(s: Workbench, path: str) -> str {
+    if s.peek_tab(path) is .Some(i) { language_id(s.tabs[i].language_file()) } else { language_id(path) }
+}
+
+// None without a server. A starting server may still turn out to be able.
+fn Workbench.tree_service(s: Workbench, path: str, a: Action) -> Option<bool> {
+    let probe = TreeRequest { task: .Prepare, ticket: 0, root: s.search_root(path), language: s.path_language(path), anchor: SymbolAnchor { path: path.clone() } }
+    if s.ls.owns(probe) { return .Some(!s.ls.ready || s.ls.supports(a)) }
+    for c in s.services.parked { if c.owns(probe) { return .Some(!c.ready || c.supports(a)) } }
+    .None
+}
+
+// Zero when no editor holds the file, otherwise distinct for every edit.
+fn Workbench.text_version(s: Workbench, path: str) -> u64 {
+    if path.is_empty() { return 0 }
+    if s.peek_tab(path) is .Some(i) { s.tabs[i].model.version + 1 } else { 0u64 }
+}
+
+fn Workbench.next_ticket(mut s: Workbench) -> u64 {
+    s.tree_ticket += 1
+    s.tree_ticket
+}
+
+fn Workbench.drop_trees(mut s: Workbench, peek: bool) {
+    for i in 0..s.trees.len() { if s.trees[i].peek == peek { s.trees[i].canceled = true } }
+    let n = s.trees.len()
+    for j in 0..n {
+        let i = n - 1 - j
+        if s.trees[i].canceled && s.trees[i].id == 0 { let _ = s.trees.try_remove(i) }
+    }
+}
+
+fn Workbench.wanted(s: Workbench, r: TreeRequest) -> bool {
+    if r.canceled { return false }
+    r.ticket == if r.task == .References || r.task == .Implementations { s.refs.ticket }
+        else if r.peek { s.peek.calls.ticket } else { s.refs.calls.ticket }
+}
+
+fn Workbench.tree_params(mut s: Workbench, r: TreeRequest) -> Option<str> needs { std.sys.Fs } {
+    if r.task == .Callers || r.task == .Callees { return .Some("{\"item\":${r.wire}}") }
+    let path = r.anchor.path
+    let text = if s.peek_tab(path) is .Some(i) { s.tabs[i].model.buffer.text() } else { reference_text(path, s.tabs) ?? return .None }
+    let buffer = editor.Buffer.new(text)
+    let at = r.anchor.locate(buffer) ?? return .None
+    let pos = wire_position(buffer.position(at))
+    let uri = std.json.encode(file_uri(path))
+    s.ls.visit_document(path, text)
+    let context = if r.task == .References { ",\"context\":{\"includeDeclaration\":true}" } else { "" }
+    .Some("{\"textDocument\":{\"uri\":$uri},\"position\":$pos$context}")
+}
+
+// A search can be repeated after its editor was closed. Show the server that
+// file for the length of the request, without taking over an open document.
+fn LanguageClient.visit_document(mut c: LanguageClient, path: str, text: str) {
+    for doc in c.documents { if same_path(doc.path, path) { return } }
+    if same_path(c.visit, path) { return }
+    c.leave_document()
+    c.serial += 1
+    let uri = std.json.encode(file_uri(path))
+    let id = std.json.encode(language_id(path))
+    c.notify("textDocument/didOpen", "{\"textDocument\":{\"uri\":$uri,\"languageId\":$id,\"version\":${c.serial},\"text\":${std.json.encode(text)}}}")
+    c.visit = path.clone()
+}
+
+fn LanguageClient.leave_document(mut c: LanguageClient) {
+    if c.visit.is_empty() { return }
+    let uri = std.json.encode(file_uri(c.visit))
+    c.notify("textDocument/didClose", "{\"textDocument\":{\"uri\":$uri}}")
+    c.visit = ""
+}
+
+fn Workbench.tree_step(mut s: Workbench) -> bool needs { std.sys.Fs } {
+    let changed = false
+    let i: u64 = 0
+    while i < s.trees.len() {
+        if !s.ls.owns(s.trees[i]) { i += 1; continue }
+        let r = s.trees[i].clone()
+        let expired = r.id != 0 && r.ticks > TREE_TICKS
+        if r.canceled || expired {
+            if r.id != 0 { s.ls.notify("\x24/cancelRequest", "{\"id\":${r.id}}") }
+            let _ = s.trees.try_remove(i)
+            if expired && s.wanted(r) { s.tree_failed(r, "The language server did not respond in time."); changed = true }
+            continue
+        }
+        if !s.ls.ready { i += 1; continue }
+        if r.id != 0 { s.trees[i].ticks += 1; i += 1; continue }
+        if r.delay > 0 { s.trees[i].delay -= 1; i += 1; continue }
+        if !s.ls.supports(r.task.action()) {
+            let _ = s.trees.try_remove(i)
+            s.tree_unsupported(r)
+            changed = true
+            continue
+        }
+        let params = s.tree_params(r) ?? {
+            let _ = s.trees.try_remove(i)
+            s.tree_failed(r, "The symbol is no longer in this file.")
+            changed = true
+            continue
+        }
+        s.tree_serial += 1
+        let id = FIRST_TREE_REQUEST + s.tree_serial % 90000000
+        s.trees[i].id = id
+        s.trees[i].ticks = 0
+        s.trees[i].root = s.ls.root.clone()
+        s.trees[i].version = s.text_version(r.anchor.path)
+        let method = match r.task {
+            .References => "textDocument/references", .Implementations => "textDocument/implementation"
+            .Prepare => "textDocument/prepareCallHierarchy"
+            .Callers => "callHierarchy/incomingCalls", .Callees => "callHierarchy/outgoingCalls"
+        }
+        s.ls.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+        i += 1
+    }
+    if !s.ls.visit.is_empty() {
+        let busy = for r in s.trees { if same_path(r.anchor.path, s.ls.visit) && s.ls.owns(r) { break true } } else { false }
+        if !busy { s.ls.leave_document() }
+    }
+    changed
+}
+
+fn Workbench.receive_tree(mut s: Workbench, id: u64, message: std.json.Value) -> bool needs { std.sys.Fs } {
+    let i = for j in 0..s.trees.len() { if s.trees[j].id == id && s.ls.owns(s.trees[j]) { break j } } else { return false }
+    let r = s.trees.remove(i) ?? return false
+    if !s.wanted(r) { return false }
+    let again = r.retries < 64 && s.ls.indexing_reply(message, r.retries)
+    // The answer describes text that has been edited since. Ask once more at
+    // the place where the symbol is now.
+    let edited = (r.task == .References || r.task == .Implementations || r.task == .Prepare) &&
+        r.moved < 3 && s.text_version(r.anchor.path) != r.version
+    if again || edited {
+        if again { r.retries += 1; r.delay = std.num.min(10u64, r.retries * 2) } else { r.moved += 1 }
+        r.id = 0
+        s.trees.push(move r)
+        return false
+    }
+    if message.get_view("error") is .Some(error) {
+        let reason = limited(single_line(string_field(error, "message")), 250)
+        s.tree_failed(r, if reason.is_empty() { "The language server could not answer." } else { move reason })
+        return true
+    }
+    let result = field(message, "result")
+    match r.task {
+        .References | .Implementations => s.reference_results(result)
+        .Prepare => { s.calls_prepared(r.peek, result); s.adopt_calls(r.peek, .None) }
+        .Callers | .Callees => { s.calls_received(r.peek, r.node, result); s.adopt_calls(r.peek, .Some(r.node)) }
+    }
+    true
+}
+
+// Callers and callees in std or a dependency keep this server when opened.
+fn Workbench.adopt_calls(mut s: Workbench, peek: bool, parent: Option<u64>) {
+    let paths: Vec<str> = []
+    for node in (if peek { s.peek.calls.nodes } else { s.refs.calls.nodes }) { if node.parent == parent { paths.push(node.path.clone()) } }
+    for path in paths { s.adopt_library(path) }
+}
+
+fn Workbench.tree_failed(mut s: Workbench, r: TreeRequest, reason: str) {
+    if !s.wanted(r) { return }
+    match r.task {
+        .References | .Implementations => { s.refs.waiting = false; s.refs.error = reason.clone() }
+        .Prepare => if r.peek { s.peek.calls.waiting = false; s.peek.calls.note = "Failed to show call hierarchy" }
+            else { s.refs.waiting = false; s.refs.error = reason.clone() }
+        .Callers | .Callees => {
+            if r.peek { s.peek.calls.fail(r.node) } else { s.refs.calls.fail(r.node) }
+            s.notice(reason)
+        }
+    }
+}
+
+fn Workbench.tree_unsupported(mut s: Workbench, r: TreeRequest) needs { std.sys.Fs } {
+    if !s.wanted(r) { return }
+    if r.task == .References { s.local_search() }
+    else { s.tree_failed(r, if r.task == .Implementations { "The language server does not find implementations." } else { "The language server does not provide call hierarchies." }) }
+}
+
+fn Workbench.discard_trees(mut s: Workbench, c: LanguageClient) {
+    let n = s.trees.len()
+    for j in 0..n {
+        let i = n - 1 - j
+        if !c.owns(s.trees[i]) { continue }
+        let r = s.trees.remove(i) ?? continue
+        s.tree_failed(r, "The language server stopped before it answered.")
+    }
+}

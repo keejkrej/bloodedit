@@ -1,0 +1,64 @@
+namespace bloodedit
+
+priv fn shown(s: Workbench, line: u64, word: str) -> InkSpan {
+    let c = ColorState.new(s.tabs[0].language_file())
+    let runs: Vec<InkSpan> = []
+    let text = s.tabs[0].model.buffer.line(line)
+    let t = s.custom_theme ?? theme(s.light)
+    if s.grammars.colored(s.tabs[0], line, text, t, true, mut c, mut runs) { s.overlay_semantic(s.tabs[0], line, t, mut runs) }
+    for run in runs { if text[run.lo..run.hi] == word { return run } }
+    InkSpan { lo: 0, hi: 0, ink: UNSET_RGB, kind: .Plain }
+}
+
+test "script tokens use the colors of every theme, from the grammar and then from the server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { assets: absolute("desktop/assets"), width: 1280.0, height: 800.0 }
+        s.discover()
+        let tab = Tab.fresh("a.ts", "/p/a.ts")
+        tab.model = editor.Model.new("const groups = new Map();\nfunction outline(notes) { return groups.get(notes); }\n")
+        s.tabs.push(move tab)
+        s.welcome = false
+        assert s.use_theme("Monokai") && s.refresh_tokens()
+        assert shown(s, 1, "groups").ink == 0xf8f8f2 && shown(s, 1, "const").ink == 0x66d9ef && shown(s, 1, "const").italic
+        assert shown(s, 2, "outline").ink == 0xa6e22e && shown(s, 2, "get").ink == 0xa6e22e
+        assert shown(s, 2, "notes").ink == 0xfd971f && shown(s, 2, "notes").italic
+        s.ls.semantic.names = ["variable", "class", "function", "parameter", "keyword", "unknown"]
+        s.ls.semantic.mods = ["readonly", "defaultLibrary"]
+        s.ls.semantic.jobs.push(SemanticJob { path: "/p/a.ts", version: s.tabs[0].model.version, synced: 1, finished: true, spans: [
+            SemanticSpan { line: 1, lo: 0, hi: 5, kind: 4, modifiers: 0 }, SemanticSpan { line: 1, lo: 6, hi: 12, kind: 0, modifiers: 1 },
+            SemanticSpan { line: 1, lo: 19, hi: 22, kind: 1, modifiers: 2 }, SemanticSpan { line: 2, lo: 0, hi: 8, kind: 5, modifiers: 0 },
+            SemanticSpan { line: 2, lo: 9, hi: 16, kind: 1, modifiers: 0 }
+        ] })
+        assert shown(s, 1, "groups").ink == 0xf8f8f2 && shown(s, 1, "const").ink == 0x66d9ef
+        assert shown(s, 1, "Map").ink == 0x66d9ef && shown(s, 1, "Map").italic
+        assert shown(s, 2, "function").ink == 0x66d9ef
+        // The class rule also sets a font style.
+        assert shown(s, 2, "outline").ink == 0xa6e22e && shown(s, 2, "outline").underline
+        assert s.use_theme("Dark Modern") && s.refresh_tokens()
+        assert shown(s, 1, "groups").ink == 0x4fc1ff && shown(s, 1, "Map").ink == 0x4ec9b0
+        // This theme does not turn semantic highlighting on.
+        assert s.use_theme("Light High Contrast") && s.refresh_tokens() && !s.grammars.styles.semantic
+        let grammar = shown(s, 2, "outline").ink
+        s.grammars.styles.semantic = true
+        assert shown(s, 2, "outline").ink != grammar
+        assert s.use_theme("Dark 2026") && s.refresh_tokens() && shown(s, 1, "groups").ink == 0x79c0ff
+    }
+}
+
+test "semantic theme rules match types, modifiers and languages by score" {
+    let styles = ScopeTheme { semantic: true }
+    styles.rule("variable", ScopeInk { color: 1 }, false)
+    let doc = std.json.Value.parse("{\"semanticHighlighting\":true,\"semanticTokenColors\":{\"variable\":\"#000002\",\"*.readonly\":{\"foreground\":\"#000003\",\"bold\":true},\"variable:rust\":{\"foreground\":\"#000004\",\"fontStyle\":\"italic\"},\"method\":\"#000005\",\"bad\":7}}")?
+    styles.read_semantic(doc, 0)
+    styles.complete_semantic()
+    let session = SemanticSession { names: ["variable", "member", "parameter"], mods: ["readonly"] }
+    assert session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 0, modifiers: 0 }, "typescript").color == 2
+    let constant = session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 0, modifiers: 1 }, "typescript")
+    assert constant.color == 3 && constant.bold == .Some(true) && constant.italic.is_none()
+    let rust = session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 0, modifiers: 0 }, "rust")
+    assert rust.color == 4 && rust.italic == .Some(true)
+    assert session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 1, modifiers: 0 }, "rust").color == 5
+    // Without a rule the first scope that the theme colors is used.
+    assert session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 2, modifiers: 0 }, "rust").color == 1
+    assert session.style(styles, SemanticSpan { line: 1, lo: 0, hi: 1, kind: 9, modifiers: 0 }, "rust").color == UNSET_RGB
+}

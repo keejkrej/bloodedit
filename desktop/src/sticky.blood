@@ -114,7 +114,7 @@ fn draw_sticky(s: Workbench, tab: Tab, l: Layout, view: ViewState, focused: bool
         color_runs(text, spans, t, mut colors, mut runs)
         let col = if cfg.editor.sticky_scroll { view.left } else { 0u64 }
         let row = ViewRow { line, sub: 0, band: editor.Band { left: col, right: col + l.columns, final_row: true } }
-        paint_line(mut p, l, tab, text, runs, row, y, l.font, cfg.whitespace)
+        paint_line(mut p, l, tab, text, runs, row, y, l.font, cfg.editor.render_whitespace == ALL_WHITESPACE)
         if focused && (s.hover == action || s.hover == .Fold(line)) {
             p.button(rect(x - 20.0, y, 17.0, l.line_h), "chevron-down", .Fold(line), 14.0)
         }

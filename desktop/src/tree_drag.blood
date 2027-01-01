@@ -10,6 +10,7 @@ struct TreeDrag {
 fn Workbench.tree_click(mut s: Workbench, index: u64, x: f32, y: f32, clicks: u32, mods: ui.Mods) needs { std.sys.Fs } {
     if index >= s.tree.rows.len() { return }
     s.cancel()
+    s.point_part(index, x)
     let entry = s.tree.rows[index].clone()
     let range = (mods.cmd || mods.shift) && !s.tree.guards_root(entry.path)
     if range { s.tree.choose(index, mods.shift, mods.cmd) }

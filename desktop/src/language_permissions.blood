@@ -10,6 +10,9 @@ struct LanguageServices {
     stopped: Set<str> = Set.new()
     previous: str = ""
     parked: Vec<LanguageClient> = []
+    libraries: Map<str, str> = Map.new()
+    files: FileWatch = FileWatch {}
+    crashes: ServerCrashes = ServerCrashes {}
 }
 
 fn Workbench.language_root(s: Workbench) -> str {
@@ -17,13 +20,15 @@ fn Workbench.language_root(s: Workbench) -> str {
     let file = s.tabs[s.active].path
     if file.is_empty() { return "" }
     if s.tree.in_workspace(file) { return s.tree.root_for(file) }
+    let library = s.tabs[s.active].library
+    if s.library_served(library) { return library.clone() }
     parent(file)
 }
 
 fn Workbench.retain_language(s: Workbench, c: LanguageClient) -> bool {
     if s.restricted() || c.automatic && !s.language_allowed(c.root) { return false }
     if !c.standalone { return s.tree.is_root(c.root) }
-    for tab in s.tabs { if !tab.path.is_empty() && same_path(parent(tab.path), c.root) { return true } }
+    for tab in s.tabs { if !tab.path.is_empty() && (same_path(parent(tab.path), c.root) || tab.reached_from(c.root)) { return true } }
     false
 }
 

@@ -1,0 +1,165 @@
+namespace bloodedit
+
+// Commands without a title in Code OSS. They are missing from the palette but
+// keybindings.json and the Keyboard Shortcuts editor know them by their id.
+fn key_commands() -> Vec<Choice> {
+    let list: Vec<Choice> = [
+        item("", .ScrollLineUp, "Ctrl+Up"), item("", .ScrollLineDown, "Ctrl+Down"),
+        item("", .ScrollPageUp, "Alt+PageUp"), item("", .ScrollPageDown, "Alt+PageDown"),
+        item("", .CloseFind, "Escape"), item("", .InSelection, "Alt+L"),
+        item("", .FindOption(0), "Alt+C"), item("", .FindOption(1), "Alt+W"),
+        item("", .FindOption(2), "Alt+R"), item("", .FindOption(3), "Alt+P"),
+        item("", .SelectFindMatches, "Alt+Enter"),
+        item("", .ReplaceOne, "Ctrl+Shift+1"), item("", .ReplaceAll, "Ctrl+Alt+Enter")
+    ]
+    for i in 0..list.len() { list[i].title = command_id(list[i].action) }
+    move list
+}
+
+fn known_commands() -> Vec<Choice> {
+    let list = commands(false)
+    for choice in key_commands() { list.push(choice.clone()) }
+    move list
+}
+
+fn scroll_key(key: ui.KeyIn, mods: ui.Mods) -> Action {
+    if mods.shift || mods.cmd == mods.opt { return .None }
+    match key {
+        .Up => if mods.cmd { .ScrollLineUp } else { .None }
+        .Down => if mods.cmd { .ScrollLineDown } else { .None }
+        .PageUp => if mods.opt { .ScrollPageUp } else { .None }
+        .PageDown => if mods.opt { .ScrollPageDown } else { .None }
+        _ => .None
+    }
+}
+
+/// Scroll without moving the caret. A page is two lines less than the
+/// viewport, as in cursorConfiguration.pageSize.
+fn Workbench.scroll_command(mut s: Workbench, action: Action) {
+    if !s.has_file() || s.focus_tree || s.welcome { return }
+    let l = s.dimensions()
+    let page = std.num.max(1u64, l.rows.saturating_sub(2)).to_f32()
+    let amount = match action {
+        .ScrollLineUp => -1.0f32, .ScrollLineDown => 1.0f32
+        .ScrollPageUp => -page, _ => page
+    }
+    let i = s.active
+    if s.tabs[i].extension.is_some() { s.scroll_extension(i, amount, l.area); return }
+    if s.tabs[i].markdown.is_some() { s.scroll_markdown(i, amount * l.line_h); return }
+    if s.tabs[i].picture.is_some() || s.tabs[i].preferences.is_some() { return }
+    if s.in_diff() { s.diff_scroll(amount, 0.0); return }
+    s.scroll_editor(amount, false)
+}
+
+/// Without scrollBeyondLastLine the last line stops at the bottom edge.
+fn last_page(tab: Tab, view: ViewState, l: Layout, wrap: bool) -> ViewState {
+    if l.beyond { return view }
+    let limit = page_limit(tab, view, l, wrap)
+    if view_before(limit, view) { limit } else { view }
+}
+
+fn page_limit(tab: Tab, view: ViewState, l: Layout, wrap: bool) -> ViewState {
+    let end = view
+    end.top = tab.visible_line(tab.model.buffer.lines(), false)
+    end.sub = tab.lines_at(end.top, l, wrap, view.left).len() - 1
+    let limit = scroll_view(tab, end, l, wrap, l.rows - 1, false)
+    if !tab.has_lenses(l) { return limit }
+    // Lenses take space, so fewer text rows fit on the last page.
+    for _ in 0..l.rows {
+        let rows = viewport(tab, limit, l, wrap)
+        if rows.is_empty() { break }
+        let last = rows[rows.len() - 1]
+        if last.line == end.top && last.sub == end.sub { break }
+        limit = scroll_view(tab, limit, l, wrap, 1, true)
+    }
+    limit
+}
+
+fn Workbench.keep_last_page(mut s: Workbench) {
+    if !s.has_file() { return }
+    let i = s.active
+    let l = s.dimensions()
+    if !l.beyond {
+        let next = last_page(s.tabs[i], s.tabs[i].view(), l, s.wrapped(s.tabs[i]))
+        s.tabs[i].top = next.top
+        s.tabs[i].sub = next.sub
+    }
+    let .Some(j) = s.split else { return }
+    if j >= s.tabs.len() { return }
+    let other = s.inactive_layout(l)
+    if !other.beyond { s.other = last_page(s.tabs[j], s.other, other, s.wrapped(s.tabs[j])) }
+}
+
+test "Ctrl+arrows and Alt+Page keys scroll without moving the caret" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(100))
+        s.tabs[0].model.navigate(.Top, false)
+        s.tabs[0].top = 1
+        let rows = s.dimensions().rows
+        s.on_key(.Down, ui.Mods { cmd: true })
+        s.on_key(.Down, ui.Mods { cmd: true })
+        s.on_key(.Up, ui.Mods { cmd: true })
+        assert s.tabs[0].top == 2 && s.tabs[0].model.caret() == 0
+        s.on_key(.PageDown, ui.Mods { opt: true })
+        assert s.tabs[0].top == rows && s.tabs[0].model.caret() == 0
+        s.on_key(.PageUp, ui.Mods { opt: true })
+        assert s.tabs[0].top == 2 && s.tabs[0].model.caret() == 0
+        assert shortcut(.Up, ui.Mods { opt: true }) == .LineUp && shortcut(.Up, ui.Mods { opt: true, cmd: true }) == .CursorUp
+    }
+}
+
+test "the wheel zooms only with mouseWheelZoom and Alt scrolls five times as far" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(100))
+        s.tabs[0].model.navigate(.Top, false)
+        s.tabs[0].top = 1
+        let l = s.dimensions()
+        let (x, y) = (l.content.x + 20.0, l.content.y + 20.0)
+        s.scroll(x, y, 0.0, l.line_h, ui.Mods { cmd: true })
+        assert s.font == 14.0 && s.tabs[0].top == 2
+        s.scroll(x, y, 0.0, l.line_h, ui.Mods { opt: true })
+        assert s.tabs[0].top == 7
+        s.editor_options.read(std.json.Value.parse("{\"editor.mouseWheelZoom\": true, \"editor.fastScrollSensitivity\": 2}")?)
+        s.scroll(x, y, 0.0, l.line_h, ui.Mods { opt: true })
+        assert s.tabs[0].top == 9
+        s.scroll(x, y, 0.0, -l.line_h, ui.Mods { cmd: true })
+        assert s.font == 15.0 && s.tabs[0].top == 9
+    }
+}
+
+test "scrollBeyondLastLine off keeps the last line at the bottom edge" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(99))
+        let l = s.dimensions()
+        let wheel: Msg = .Wheel { x: l.content.x + 20.0, y: l.content.y + 20.0, dx: 0.0, dy: l.line_h * 90.0, mods: ui.Mods {} }
+        handle(mut s, wheel.clone())
+        assert s.tabs[0].top == 100
+        s.editor_options.read(std.json.Value.parse("{\"editor.scrollBeyondLastLine\": false}")?)
+        handle(mut s, wheel.clone())
+        assert s.tabs[0].top == 101 - l.rows
+        let _ = s.refresh_rows()
+        assert s.scrollbar_for(false).limit == 100 - l.rows
+    }
+}
+
+test "keybindings.json can move and remove the keys of commands without a title" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(100))
+        s.tabs[0].top = 1
+        let known = known_commands()
+        s.keymap.register(known, "scrollLineDown", "ctrl+j", "", false)
+        s.keymap.register(known, "-scrollLineDown", "ctrl+down", "", false)
+        s.on_key(.Char { ch: 106 }, ui.Mods { cmd: true })
+        s.on_key(.Down, ui.Mods { cmd: true })
+        assert s.tabs[0].top == 2 && !s.panel_visible
+        for choice in s.command_list(false) { assert !choice.title.is_empty() && choice.action != .ScrollLineDown }
+    }
+}

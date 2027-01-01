@@ -25,6 +25,9 @@ struct ScopeTheme {
     key: str = ""
     base: ScopeInk = ScopeInk { color: 0xbbbebf }
     selectors: Vec<ScopeSelector> = []
+    semantic: bool = false
+    rules: Vec<SemanticRule> = []
+    defaults: Vec<SemanticRule> = []
 }
 
 fn scope_prefix(name: str, prefix: str) -> bool {
@@ -53,6 +56,7 @@ fn ScopeTheme.read(mut t: ScopeTheme, file: str, root: str, bg: u32, depth: u64)
     if !include.is_empty() && contribution_path(root, parent(file), include) is .Some(other) {
         t.read(other, root, bg, depth + 1)
     }
+    t.read_semantic(doc, bg)
     let .Some(tokens) = doc.get_view("tokenColors") else { return }
     for i in 0..std.num.min(10000u64, tokens.len()) {
         let .Some(item) = tokens.at_view(i) else { continue }

@@ -118,6 +118,7 @@ const scenarios = {
   replace: [file,'--view','replace','--query','import'],
   find: [file,'--view','find','--query','note'],
   'find-next': [file,'--view','find-next','--query','note'],
+  'find-editor': [file,'--view','find-editor','--query','note'],
   search: [file,'--view','search','--query','note'],
   'search-first': [file,'--view','search-first','--query','note'],
   'search-next': [file,'--view','search-next','--query','note'],
@@ -548,8 +549,9 @@ for(const [name,args] of Object.entries(scenarios)) {
   }
   if (name==='editor-font') {
     // At 14 px Courier New advances by 8.4 px. The caret after 20
-    // characters must be at 589, not the default Consolas position.
-    const caret = [588,589,590].map(x=>Number.parseInt(rgb(png,x,177).slice(0,2),16));
+    // characters must be at 593: the margin is five digits wide, so it is 4 px
+    // wider than with Consolas.
+    const caret = [592,593,594].map(x=>Number.parseInt(rgb(png,x,177).slice(0,2),16));
     assert(Math.max(...caret)>135,'custom editor font advance or 28px line height');
     assert.equal(rgb(png,720,181),'242526');
     assert.equal(rgb(png,720,169),'121314');

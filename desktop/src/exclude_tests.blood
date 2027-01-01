@@ -1,0 +1,93 @@
+namespace bloodedit
+
+fn row_names(tree: Explorer) -> str {
+    let names: Vec<str> = []
+    for row in tree.rows { names.push(row.name.clone()) }
+    std.text.join(names, " ")
+}
+
+fn index_names(mut s: Workbench) -> str needs { std.sys.Fs } {
+    s.refresh_index()
+    s.index_files()
+    for _ in 0..50u64 { if s.work.walker.is_some() { s.work.walk_batch(s.tree) } }
+    let names: Vec<str> = []
+    for file in s.work.files { names.push(file.replace("\\", "/")) }
+    names.sort_by(|a: str, b: str| -> Ordering { compare_names(a, b) })
+    std.text.join(names, " ")
+}
+
+test "files.exclude and search.exclude keep VS Code's defaults and merge by pattern" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-exclude")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for dir in [".git", ".vscode", "node_modules", "out", "src", "src/out"] { std.sys.Fs.create_dir(join(root, dir))? }
+        for file in [".git/HEAD", "node_modules/lib.js", "out/a.js", "src/out/b.js", "src/main.ts", "src/main.js", "src/other.js", "Thumbs.db", "log.txt", "file10.ts", "file2.ts"] {
+            std.sys.Fs.write(join(root, file), b"x")?
+        }
+        std.sys.Fs.write(join(root, ".gitignore"), b"log.txt\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        // Ignored files and node_modules show in the Explorer; only Quick Open and Search leave them out.
+        assert row_names(s.tree) == ".vscode node_modules out src .gitignore file2.ts file10.ts log.txt"
+        assert index_names(mut s) == ".gitignore file2.ts file10.ts out/a.js src/main.js src/main.ts src/other.js src/out/b.js"
+        let settings = join(root, ".vscode/settings.json")
+        std.sys.Fs.write(settings, b"{\"files.exclude\": {\"out/**\": true, \"**/*.js\": {\"when\": \"$(basename).ts\"}, \"**/Thumbs.db\": false}, \"search.exclude\": {\"**/node_modules\": false, \"file2.ts\": true, \"!log.txt\": true}}")?
+        s.reapply_settings()
+        let _ = s.tree.expanded.insert(join(s.tree.root, "src"))
+        s.tree.refresh()
+        assert row_names(s.tree) == ".vscode node_modules src out main.ts other.js .gitignore file2.ts file10.ts log.txt Thumbs.db"
+        assert index_names(mut s) == ".gitignore .vscode/settings.json file10.ts node_modules/lib.js src/main.ts src/other.js src/out/b.js Thumbs.db"
+        // The editor being shown keeps its place even when a rule hides it.
+        assert s.open_file(join(root, "out/a.js"))
+        assert row_names(s.tree).starts_with(".vscode node_modules out a.js src")
+        assert s.open_file(join(root, "src/main.ts"))
+        assert !row_names(s.tree).contains("a.js")
+        s.work.use_ignore = false
+        assert index_names(mut s).contains("src/main.js") && index_names(mut s).contains("log.txt")
+        s.work.use_ignore = true
+        std.sys.Fs.write(settings, b"{\"explorer.excludeGitIgnore\": true}")?
+        s.reapply_settings()
+        assert !row_names(s.tree).contains("log.txt") && row_names(s.tree).contains("node_modules")
+        std.sys.Fs.write(join(root, ".gitignore"), b"/node_modules\nmain.*\n!main.ts\n")?
+        s.tree.refresh()
+        assert row_names(s.tree) == ".vscode out a.js src out main.ts other.js .gitignore file2.ts file10.ts log.txt"
+    }
+}
+
+fn read_excludes(text: str) -> Excludes {
+    let layer = SettingsLayer { excludes: ExcludeLayer.read(jsonc(text) ?? std.json.Value.Null) }
+    ResourceSettings { workspace: move layer }.excludes("C:/work")
+}
+
+test "exclude patterns are anchored and tolerate broken values" {
+    let rules = read_excludes("{\"files.exclude\": {\"{build,**/dist}\": true, \"a/b/\": true, \"\": true, \"**/bad\": 3, \"**/.git\": false}}")
+    provide { std.sys.Host } {
+        for path in ["build", "x/dist", "dist/deep/x.js", "a/b", "a/b/c.ts", "x/.svn/y"] { assert hidden_path(rules.files, "C:/work", "C:/work/$path") }
+        for path in ["x/build", "a/bc", "x/a/b", "bad", ".git/config", "node_modules/x"] { assert !hidden_path(rules.files, "C:/work", "C:/work/$path") }
+        assert hidden_path(rules.search, "C:/work", "C:/work/node_modules/x") && rules.compact && !rules.git_ignored
+    }
+    assert read_excludes("[1]").files.len() == FILE_EXCLUDES.len() && read_excludes("{\"files.exclude\": true}").rules.len() == 9
+    assert stem("main.test.js") == "main.test" && stem(".env") == ".env" && stem("LICENSE") == "LICENSE"
+}
+
+test "each workspace folder applies its own excludes to one shared index" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-exclude-roots")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for name in ["one", "two"] {
+            let folder = join(root, name)
+            std.sys.Fs.create_dir(folder)?
+            for dir in [".vscode", "gen", "node_modules"] { std.sys.Fs.create_dir(join(folder, dir))? }
+            std.sys.Fs.write(join(folder, "gen/x.ts"), b"x")?
+            std.sys.Fs.write(join(folder, "node_modules/y.ts"), b"x")?
+        }
+        std.sys.Fs.write(join(root, "one/.vscode/settings.json"), b"{\"files.exclude\": {\"gen\": true, \".vscode\": true}}")?
+        std.sys.Fs.write(join(root, "two/.vscode/settings.json"), b"{\"search.exclude\": {\"**/node_modules\": false}}")?
+        let file = join(root, "both.code-workspace")
+        std.sys.Fs.write(file, b"{\"folders\": [{\"path\": \"one\"}, {\"path\": \"two\"}]}")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        assert s.open_workspace(file)
+        assert row_names(s.tree) == "one node_modules two .vscode gen node_modules"
+        assert index_names(mut s) == "two/.vscode/settings.json two/gen/x.ts two/node_modules/y.ts"
+    }
+}

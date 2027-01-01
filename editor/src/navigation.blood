@@ -32,31 +32,6 @@ pub fn Buffer.word_at(b: Buffer, offset: u64) -> Selection {
     Selection { anchor: start + at, caret: start + hi }
 }
 
-pub fn Buffer.word_left(b: Buffer, at: u64) -> u64 {
-    let row = b.line_at(at)
-    let start = b.start(row)
-    if at == start { return if at == 0 { 0 } else { at - 1 } }
-    let text = b.line(row)
-    let i = at - start
-    while i > 0 && word_class(text.byte(i - 1)) == 0 { i -= 1 }
-    if i == 0 { return start }
-    let kind = word_class(text.byte(i - 1))
-    while i > 0 && word_class(text.byte(i - 1)) == kind { i -= 1 }
-    start + i
-}
-
-pub fn Buffer.word_right(b: Buffer, at: u64) -> u64 {
-    let row = b.line_at(at)
-    let start = b.start(row)
-    if at >= b.end(row) { return std.num.min(at + 1, b.len()) }
-    let text = b.line(row)
-    let i = at - start
-    let kind = word_class(text.byte(i))
-    while i < text.len() && word_class(text.byte(i)) == kind { i += 1 }
-    while i < text.len() && word_class(text.byte(i)) == 0 { i += 1 }
-    start + i
-}
-
 pub fn Model.visual(m: Model, at: u64) -> u64 {
     let start = m.buffer.start(m.buffer.line_at(at))
     m.buffer.visual_column(start, at, m.tab_size)
@@ -73,7 +48,7 @@ priv fn destination(m: Model, s: Selection, dir: Motion, extend: bool, goal: u64
     match dir {
         .Left => if !extend && !s.empty() { s.lo() } else { m.buffer.previous(s.caret) }
         .Right => if !extend && !s.empty() { s.hi() } else { m.buffer.next(s.caret) }
-        .WordLeft => m.buffer.word_left(s.caret)
+        .WordLeft => m.buffer.word_left(s.caret, m.selections.len() > 1)
         .WordRight => m.buffer.word_right(s.caret)
         .Top => 0
         .Bottom => m.buffer.len()
@@ -123,20 +98,40 @@ pub fn Model.add_vertical(mut m: Model, down: bool) -> bool {
     m.add_cursor(Selection.at(at))
 }
 
-pub fn Model.next_occurrence(mut m: Model) -> bool {
-    if m.primary().empty() { m.select_word(); return !m.primary().empty() }
+fn Model.occurrence_query(mut m: Model, options: FindOptions) -> Option<Query> {
+    let word = !m.words.is_empty() && m.words == m.selections
+    if !word { m.words.clear() }
+    Query.compile(m.selected(), if word { FindOptions { sensitive: true, word: true } } else { options })
+}
+
+fn Model.start_occurrences(mut m: Model) -> bool {
+    m.select_word()
+    let text = m.selected()
+    // A symbol such as + also matches next to a word.
+    m.words = if text.is_empty() || word_class(text.byte(0)) != 1 { [] } else { m.selections.clone() }
+    !text.is_empty()
+}
+
+fn Model.add_occurrence(mut m: Model, hit: Selection) -> bool {
+    if !m.add_cursor(hit) { return false }
+    if !m.words.is_empty() { m.words = m.selections.clone() }
+    true
+}
+
+pub fn Model.next_occurrence(mut m: Model, options: FindOptions = FindOptions { sensitive: true }) -> bool {
+    if m.primary().empty() { return m.start_occurrences() }
+    if m.selections.len() >= CURSOR_LIMIT { return false }
     let text = m.buffer.text()
-    let needle = m.selected()
+    let q = m.occurrence_query(options) ?? return false
     let start = m.selections[m.selections.len() - 1].hi()
     for pass in 0..2u64 {
         let at = if pass == 0 { start } else { 0u64 }
         let limit = if pass == 0 { text.len() } else { start }
         while at < limit {
-            let found = text.find_from(needle, at) ?? break
-            if found >= limit { break }
-            let end = found + needle.len()
-            if m.add_cursor(Selection { anchor: found, caret: end }) { return true }
-            at = end
+            let hits = q.collect(text, 1, .Some(Selection { anchor: at, caret: limit }))
+            if hits.is_empty() { break }
+            if m.add_occurrence(hits[0]) { return true }
+            at = hits[0].hi()
         }
     }
     false
@@ -144,6 +139,12 @@ pub fn Model.next_occurrence(mut m: Model) -> bool {
 
 /// The viewport supplies the target offsets for folded and soft-wrapped rows.
 pub fn Model.vertical_goal(m: Model) -> Option<u64> { m.goal }
+
+/// Move every caret to an offset that the viewport found.
+pub fn Model.select_carets(mut m: Model, move next: Vec<Selection>) {
+    m.move_vertical(move next, 0)
+    m.goal = .None
+}
 
 pub fn Model.move_vertical(mut m: Model, move next: Vec<Selection>, column: u64) {
     if next.is_empty() { return }

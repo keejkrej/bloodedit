@@ -1,0 +1,119 @@
+namespace bloodedit
+
+priv fn row(s: Workbench, name: str) -> Entry {
+    for e in s.tree.rows { if e.name == name { return e.clone() } }
+    Entry { path: "", name: "", dir: false, depth: 0 }
+}
+
+priv fn problem(warning: bool, info: bool = false) -> Issue { Issue { text: "bad", pos: editor.Position {}, warning, info } }
+
+test "Explorer and tabs show problems before Git, and folders show the state of their contents" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-marks")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for folder in ["src", "src/deep", "test", "gone"] { std.sys.Fs.create_dir(join(root, folder))? }
+        for file in ["src/a.ts", "src/deep/b.ts", "test/c.ts", "gone/kept.ts"] { std.sys.Fs.write(join(root, file), std.bytes.of_str("let x;\n"))? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        for folder in ["src", "src/deep", "test"] { let _ = s.tree.expanded.insert(clean(join(s.tree.root, folder))) }
+        s.tree.refresh()
+        s.repo.root = s.tree.root.clone()
+        s.repo.parse("## main\x00 M src/a.ts\x00?? src/deep/b.ts\x00 D gone/old.ts\x00?? test/c.ts\x00")
+        s.repo.ready = true
+        let t = theme(false)
+        let none = s.issue_marks()
+        assert s.decorate(none, row(s, "a.ts"), t).badge == "M" && s.decorate(none, row(s, "a.ts"), t).ink == t.marks.git_modified
+        assert s.decorate(none, row(s, "c.ts"), t).ink == t.marks.git_untracked
+        let src = s.decorate(none, row(s, "src"), t)
+        assert src.dot && src.badge.is_empty() && src.ink == t.marks.git_modified
+        assert s.decorate(none, row(s, "deep"), t).ink == t.marks.git_untracked
+        assert !s.decorate(none, row(s, "gone"), t).dot
+        assert s.open_file(join(root, "src/deep/b.ts"))
+        s.tabs[0].issues = [problem(true), problem(false, true)]
+        assert s.open_file(join(root, "src/a.ts"))
+        s.tabs[1].issues = []
+        for _ in 0..12u64 { s.tabs[1].issues.push(problem(false)) }
+        let marks = s.issue_marks()
+        let a = s.decorate(marks, row(s, "a.ts"), t)
+        assert a.badge == "9+, M" && a.ink == t.marks.list_error && a.mark == badge_ink(a.ink, t.chrome)
+        let b = s.decorate(marks, row(s, "b.ts"), t)
+        assert b.badge == "1, U" && b.ink == t.marks.list_warning
+        // The error in a sibling colors only the common parent.
+        assert s.decorate(marks, row(s, "src"), t).ink == t.marks.list_error
+        assert s.decorate(marks, row(s, "deep"), t).ink == t.marks.list_warning
+        assert s.decorate_tab(s.tabs[1], t, t.editor).badge == "9+, M"
+        let plain = tab_width(s.tabs[0])
+        assert s.tab_size_for(0) > plain + 25.0
+        assert s.path_hint(s.tabs[0].path, false).ends_with(" • 1 problem in this file • Untracked")
+        assert s.path_hint(join(s.tree.root, "src"), true).ends_with(" • Contains emphasized items")
+        s.tabs[1].ignored = true
+        s.tabs[1].issues.clear()
+        s.repo.parse("## main\x00")
+        assert s.decorate_tab(s.tabs[1], t, t.editor).ink == t.marks.git_ignored
+    }
+}
+
+test "opening a file selects and reveals it in the Explorer for any path spelling unless autoReveal is off" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-follow")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for folder in ["Alpha", "Zeta", "Zeta/Inner"] { std.sys.Fs.create_dir(join(root, folder))? }
+        for i in 10..60u64 { std.sys.Fs.write(join(root, "Alpha/f$i.ts"), std.bytes.of_str("x\n"))? }
+        std.sys.Fs.write(join(root, "Zeta/Inner/Target.ts"), std.bytes.of_str("x\n"))?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        let _ = s.tree.expanded.insert(clean(join(s.tree.root, "Alpha")))
+        s.tree.refresh()
+        // Servers answer with a lowercase drive and forward slashes.
+        let path = join(root, "Zeta/Inner/Target.ts")
+        let wire = if std.os.target() is .Windows { std.text.lower(path).replace("\\", "/") } else { path.clone() }
+        assert s.open_file(wire)
+        let .Some(at) = s.tree.row_of(path) else { assert false; return }
+        assert s.tree.rows[at].name == "Target.ts" && s.tree.is_chosen(s.tree.rows[at].path)
+        assert at >= s.tree.top && at < s.tree.top + s.tree_page()
+        s.editor_options.read(std.json.Value.parse("{\"explorer.autoReveal\":false}")?)
+        assert s.open_file(join(root, "Alpha/f10.ts"))
+        assert s.tree.is_chosen(s.tree.rows[at].path)
+        s.editor_options.auto_reveal = true
+        assert s.open_file(join(root, "Alpha/f11.ts"))
+        assert s.tree.is_chosen(clean(join(root, "Alpha/f11.ts"))) && s.tree.top <= 2
+    }
+}
+
+test "file icons prefer the longest extension and use the light Seti colors" {
+    assert seti("outline.test.ts") == (0xE099, 0xe37933)
+    assert seti("a.b.spec.tsx") == seti("x.test.jsx") && seti("a.b.spec.tsx") != seti("a.tsx")
+    assert seti("outline.ts") == (0xE099, 0x519aba) && seti("a.unknown.ts") == seti("a.ts")
+    assert seti("bundle.js.map") == seti("a.js") && seti("README.md") != seti("a.md")
+    assert seti("noextension") == seti("a.nothing")
+    let p = Surface { t: theme(true), hover: .None }
+    p.file(0.0, 0.0, 22.0, "outline.ts")
+    assert p.layers[0].runs[0].mark.color == ui.Color.from_rgb(0x498ba7, 1.0)
+}
+
+test "explorer.autoRevealExclude keeps the Explorer where it is when a library file opens" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-noreveal")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for folder in ["node_modules/pkg", "gen", ".vscode", ".git"] { std.sys.Fs.make_dir_all(join(root, folder))? }
+        for file in ["a.ts", "gen/x.ts", "node_modules/pkg/index.d.ts"] { std.sys.Fs.write(join(root, file), b"one\n")? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "a.ts"))
+        let before = s.tree.rows.len()
+        for i in 0..s.tree.rows.len() { if s.tree.rows[i].name == "node_modules" { s.tree.rows[i].ignored = true } }
+        assert s.open_file(join(root, "node_modules/pkg/index.d.ts"))
+        assert s.tree.rows.len() == before && base(s.tree.selected) == "a.ts"
+        // The tab still has the color of the ignored folder.
+        assert s.tabs[s.active].ignored
+        s.command(.RevealExplorer)
+        assert base(s.tree.selected) == "index.d.ts" && s.tree.rows.len() > before
+        std.sys.Fs.write(join(root, ".vscode/settings.json"), b"{\"explorer.autoRevealExclude\":{\"**/node_modules\":false,\"gen/**\":true}}")?
+        s.reapply_settings()
+        assert s.open_file(join(root, "gen/x.ts"))
+        assert base(s.tree.selected) == "index.d.ts"
+        assert s.open_file(join(root, "a.ts"))
+        assert s.open_file(join(root, "node_modules/pkg/index.d.ts"))
+        assert base(s.tree.selected) == "index.d.ts"
+    }
+}

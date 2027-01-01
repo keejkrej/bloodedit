@@ -283,10 +283,7 @@ fn Workbench.markdown_link(mut s: Workbench, i: u64, k: u64) needs { std.sys.Fs,
     let .Some(m) = s.tabs[i].markdown else { return }
     if k >= m.page.items.len() { return }
     let link = m.page.items[k].link.clone()
-    if link.starts_with("https://") || link.starts_with("http://") {
-        if !s.render { ui.desktop.open_url(link) ?? s.notice("Cannot open this link in the browser.") }
-        return
-    }
+    if web_link(link) { s.open_web(link); return }
     let parts = link.split("#")
     let anchor = ""
     if parts.len() > 1 { std.enc.push_percent_decode(mut anchor, parts[1]) ?? return }
@@ -298,7 +295,7 @@ fn Workbench.markdown_link(mut s: Workbench, i: u64, k: u64) needs { std.sys.Fs,
         else { s.notice("No heading matches this link.") }
         return
     }
-    let path = markdown_path(m.file, parts[0], s.tree) ?? { s.notice("This link does not point to a local workspace file."); return }
+    let path = markdown_path(m.file, parts[0], s.tree) ?? { s.notice(FILE_LINK_NOTICE); return }
     if m.side && i == s.active && s.split.is_some() { s.other_group() }
     s.remember()
     if !s.open_file(path) || anchor.is_empty() { return }

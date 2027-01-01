@@ -1,0 +1,142 @@
+namespace bloodedit
+
+// A measured piece of a picker label. Matched pieces are bold.
+@derive(Copy)
+struct LabelRun { lo: u64, hi: u64, x: f32 = 0.0, width: f32 = 0.0, hit: bool = false }
+
+struct LabelMarks { title: Vec<LabelRun> = [], detail: Vec<LabelRun> = [] }
+
+fn marks_matches(mode: Mode) -> bool {
+    mode == .QuickOpen || mode == .Commands || mode == .Symbols || mode == .AllSymbols || mode == .OpenRecent || mode == .Theme
+        || mode == .HistoryFiles || mode == .HistoryEntries || language_picker(mode) || mode == .EditorKind || mode == .Profiles
+        || mode == .Tasks || mode == .DebugConfig || mode == .TerminalProfiles || mode == .TerminalSessions
+}
+
+fn Workbench.match_term(s: Workbench) -> str {
+    let term = s.prompt.buffer.text().replace("\\", "/")
+    if term.len() > 512 { return "" }
+    if s.mode == .QuickOpen {
+        let (label, _, _) = file_symbol(term)
+        let (file, _) = goto_target(label)
+        return file
+    }
+    if s.mode == .Symbols { return (if term.starts_with(":") { term[1..] } else { term[0..] }).trim().clone() }
+    move term
+}
+
+// Functions carry their parentheses in the workspace symbol list.
+fn shown_title(mode: Mode, c: Choice) -> str {
+    if mode == .AllSymbols && (c.detail == "function" || c.detail == "method") && !c.title.ends_with(")") { return "${c.title}()" }
+    c.title.clone()
+}
+
+// Every term marks the title on its own. A term that needs the folder marks
+// both, as VS Code does when a file name alone does not match.
+fn label_hits(mut matcher: fuzzy.Matcher, term: str, title: str, detail: str) -> (Vec<u64>, Vec<u64>) {
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    for word in term.split(" ") {
+        if word.is_empty() { continue }
+        let needle = std.bytes.of_str(word)
+        if matcher.match_indices(needle.view_of(), std.bytes.of_str(title).view_of()) is .Some(found) {
+            for at in found.positions { first.push(at) }
+            continue
+        }
+        if detail.is_empty() { continue }
+        let path = "${detail.replace("\\", "/")}/$title"
+        let .Some(found) = matcher.match_indices(needle.view_of(), std.bytes.of_str(path).view_of()) else { continue }
+        for at in found.positions {
+            if at < detail.len() { second.push(at) } else if at > detail.len() { first.push(at - detail.len() - 1) }
+        }
+    }
+    (move first, move second)
+}
+
+fn label_runs(text: str, move hits: Vec<u64>) -> Vec<LabelRun> {
+    let runs: Vec<LabelRun> = []
+    if hits.is_empty() || text.is_empty() { return move runs }
+    hits.sort()
+    let at: u64 = 0
+    let next: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+        while next < hits.len() && hits[next] < at { next += 1 }
+        let hit = next < hits.len() && hits[next] < end
+        let last = runs.len()
+        if last > 0 && runs[last - 1].hit == hit { runs[last - 1].hi = end }
+        else { runs.push(LabelRun { lo: at, hi: end, hit }) }
+        at = end
+    }
+    move runs
+}
+
+fn Workbench.measure_choice(mut s: Workbench, index: u64, mut meter: TextMeter, mut matcher: fuzzy.Matcher, term: str) needs { ui.WindowHost } {
+    let c = s.choices[index]
+    let title = shown_title(s.mode, c)
+    let detail = if s.mode == .QuickOpen { c.detail.clone() } else { "" }
+    let (first, second) = label_hits(mut matcher, term, c.title, detail)
+    let marks = LabelMarks { title: label_runs(title, move first), detail: label_runs(detail, move second) }
+    let width = place_runs(mut marks.title, mut meter, title, 13.0)
+    let _ = place_runs(mut marks.detail, mut meter, detail, 12.0)
+    if marks.title.is_empty() { width = meter.measure(title, 13.0, ui.FACE_REGULAR) }
+    s.choices[index].title_width = std.f32.max(1.0, width)
+    s.choices[index].marks = move marks
+}
+
+fn place_runs(mut runs: Vec<LabelRun>, mut meter: TextMeter, text: str, size: f32) -> f32 needs { ui.WindowHost } {
+    let x: f32 = 0.0
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let width = meter.measure(text[run.lo..run.hi].clone(), size, if run.hit { ui.FACE_BOLD } else { ui.FACE_REGULAR })
+        runs[i].x = x
+        runs[i].width = width
+        x += width
+    }
+    x
+}
+
+fn Surface.marked_text(mut p: Surface, at: ui.Rect, text: str, runs: [LabelRun], ink: u32, match_ink: u32, size: f32) {
+    if runs.is_empty() { p.text(at, text, ink, size); return }
+    for run in runs {
+        if run.x >= at.w { break }
+        // A little slack keeps rounding from cutting off the last glyph.
+        let width = std.f32.min(at.w - run.x, run.width + 2.0)
+        p.owned_text(rect(at.x + run.x, at.y, width, at.h), text[run.lo..run.hi].clone(), if run.hit { match_ink } else { ink }, size,
+            if run.hit { ui.FACE_BOLD } else { ui.FACE_REGULAR })
+    }
+}
+
+test "pickers mark the characters that matched in names, folders and symbols" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let runs = label_runs("aé🙂b", [1u64, 3])
+        assert runs.len() == 3 && runs[1].hit && runs[1].lo == 1 && runs[1].hi == 7
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tree.root = "C:/work"
+        s.work.files = ["src/outline.ts", "src/deep/types.ts"]
+        s.pick(.QuickOpen, "outl")
+        assert s.measure_labels() && !s.measure_labels()
+        let hit = s.choices[0].marks.title[0]
+        assert hit.hit && hit.lo == 0 && hit.hi == 4 && s.choices[0].marks.title[1].x == hit.width
+        let paint = Surface { t: theme(false), hover: .None }
+        paint.next()
+        draw_choices(s, s.dimensions(), mut paint)
+        let bold = false
+        for layer in paint.layers {
+            for run in layer.runs {
+                if run.text == "outl" && run.mark.font.face == ui.FACE_BOLD { bold = run.mark.color == ui.Color.from_rgb(paint.t.marks.list_match_active, 1.0) }
+            }
+        }
+        assert bold
+        // Only the folder part of a path query is outside the name.
+        s.pick(.QuickOpen, "deep/ty")
+        let _ = s.measure_labels()
+        assert s.choices[0].marks.detail[1].hit && s.choices[0].marks.detail[1].lo == 4 && s.choices[0].marks.detail[1].hi == 8
+        assert s.choices[0].marks.title[0].hit && s.choices[0].marks.title[0].hi == 2
+        s.pick(.Commands, "word wrap")
+        let _ = s.measure_labels()
+        let marked: u64 = 0
+        for run in s.choices[0].marks.title { if run.hit { marked += run.hi - run.lo } }
+        assert s.choices[0].title.contains("Word Wrap") && marked == 8
+    }
+}

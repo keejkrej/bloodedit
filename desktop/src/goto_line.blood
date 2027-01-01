@@ -89,15 +89,7 @@ fn Workbench.preview_position(mut s: Workbench, target: Option<u64>, offset: boo
     let .Some(at) = target else { return }
     let line = s.tabs[i].model.buffer.line_at(at)
     s.preview_jump.line = line
-    s.reveal_at(at)
-    let l = s.dimensions()
-    let tab = s.tabs[i]
-    let wrap = s.wrapped(tab)
-    let view = tab.view()
-    view.top = line
-    view.sub = if wrap { row_for(tab.lines_at(line, l, true, 0), tab.model.visual(at)) } else { 0u64 }
-    let centered = scroll_view(tab, view, l, wrap, l.rows / 2, false)
-    s.tabs[i].set_view(centered)
+    s.reveal_range(editor.Selection.at(at), .Center)
 }
 
 fn Workbench.prompt_for_line(mut s: Workbench, term: str) {

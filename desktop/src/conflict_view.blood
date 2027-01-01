@@ -62,7 +62,7 @@ fn paint_conflict(s: Workbench, tab: Tab, row: ViewRow, text: str, l: Layout, y:
 
 fn paint_conflict_ruler(tab: Tab, l: Layout, map: RowProjection, mut p: Surface) {
     if !tab.has_conflicts() { return }
-    let size = l.content.h / (map.total(tab.model.buffer.lines()) + l.rows - 1).to_f32()
+    let size = l.content.h / l.ruler_rows(map.total(tab.model.buffer.lines())).to_f32()
     for c in tab.conflicts.conflicts {
         let y = l.content.y + (map.row(c.first) - 1).to_f32() * size
         let mid = l.content.y + (map.row(c.divider) - 1).to_f32() * size

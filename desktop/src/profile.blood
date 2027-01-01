@@ -44,6 +44,7 @@ struct Preferences {
 @derive(std.Json)
 struct SavedFile {
     path: str
+    library: str = ""
     line: u64
     column: u64
     top: u64
@@ -68,6 +69,7 @@ struct Profile {
     recent: Vec<str> = []
     projects: Vec<str> = []
     shortcut_searches: Vec<str> = []
+    commands: Vec<str> = []
     breaks: Vec<Breakpoint> = []
     folder: str = ""
     files: Vec<SavedFile> = []
@@ -91,6 +93,8 @@ fn load_profile(dir: str) -> Profile needs { std.sys.Fs } {
 
 fn Workbench.load_preferences(mut s: Workbench, stored: Preferences) {
     s.prefs = stored.clone()
+    // Older state files stored a single on/off value.
+    if s.prefs.whitespace { s.prefs.editor.render_whitespace = ALL_WHITESPACE; s.prefs.whitespace = false }
     s.editor_options = s.prefs.editor
     s.light = s.prefs.light
     s.theme_name = if !stored.color_theme.is_empty() { stored.color_theme.clone() } else if s.light { "Light 2026" } else { "Dark 2026" }
@@ -107,7 +111,6 @@ fn Workbench.load_preferences(mut s: Workbench, stored: Preferences) {
     s.minimap = s.prefs.minimap
     s.numbers = s.prefs.numbers
     s.wrap = s.prefs.wrap
-    s.whitespace = s.prefs.whitespace
     s.auto_close = s.prefs.auto_close
     s.tab_size = std.num.clamp(s.prefs.tab_size, 1u64, 16u64)
     s.spaces = s.prefs.spaces
@@ -115,6 +118,7 @@ fn Workbench.load_preferences(mut s: Workbench, stored: Preferences) {
 
 fn Workbench.read_workspace(mut s: Workbench) needs { std.sys.Fs } {
     s.workspace_layers()
+    s.apply_excludes()
     s.refresh_documents(true, true)
 }
 
@@ -135,8 +139,6 @@ fn Workbench.apply_preferences(mut s: Workbench, settings: std.json.Value) needs
     if !numbers.is_empty() { s.numbers = numbers != "off" }
     let wrap = string_field(settings, "editor.wordWrap")
     if !wrap.is_empty() { s.wrap = wrap != "off" }
-    let whitespace = string_field(settings, "editor.renderWhitespace")
-    if !whitespace.is_empty() { s.whitespace = whitespace == "all" }
     let auto = string_field(settings, "editor.autoClosingBrackets")
     if !auto.is_empty() { s.auto_close = auto != "never" }
     let theme_name = string_field(settings, "workbench.colorTheme")
@@ -153,7 +155,7 @@ fn Workbench.preferences_changed(mut s: Workbench, action: Action) {
         .ToggleWrap => s.prefs.wrap = s.wrap
         .ToggleMinimap => s.prefs.minimap = s.minimap
         .ToggleNumbers => s.prefs.numbers = s.numbers
-        .ToggleWhitespace => s.prefs.whitespace = s.whitespace
+        .ToggleWhitespace => s.prefs.editor.render_whitespace = s.editor_options.render_whitespace
         .ToggleAutoClose => s.prefs.auto_close = s.auto_close
         .FontFamily => s.prefs.font_family = s.font_family.clone()
         .LineHeight => s.prefs.line_height = s.line_height
@@ -185,6 +187,8 @@ fn Workbench.restore(mut s: Workbench, profile: Profile) needs { std.sys.Fs } {
     for saved in profile.files {
         if saved.path.is_empty() || s.tabs.len() >= 24 { continue }
         if !(std.sys.Fs.exists(saved.path) ?? false) { continue }
+        // A library file keeps the server of the folder it was reached from.
+        if s.tree.is_root(saved.library) && !s.tree.in_workspace(saved.path) { s.services.libraries.insert(git_key(clean(saved.path)), saved.library.clone()) }
         if !s.open_file(saved.path) { continue }
         let i = s.active
         let caret = s.tabs[i].model.buffer.offset(editor.Position { line: saved.line, column: saved.column })
@@ -211,6 +215,7 @@ fn Workbench.write_profile(mut s: Workbench) -> bool needs { std.sys.Fs } {
     data.projects = s.recent_projects.clone()
     if s.history.target == .Shortcuts { s.history.flush() }
     data.shortcut_searches = s.history.shortcut_searches()
+    data.commands = s.command_history.clone()
     data.breaks = s.breaks.clone()
     if s.has_file() { data.active = s.tabs[s.active].path.clone() }
     if s.split is .Some(index) && index < s.tabs.len() && s.tabs[index].existed {
@@ -221,7 +226,7 @@ fn Workbench.write_profile(mut s: Workbench) -> bool needs { std.sys.Fs } {
     for tab in s.tabs {
         if !tab.existed || (tab.readonly && tab.picture.is_none()) || tab.path.is_empty() || data.files.len() >= 24 { continue }
         let pos = tab.model.position()
-        let item = SavedFile { path: tab.path.clone(), line: pos.line, column: pos.column, top: tab.top, left: tab.left, pinned: tab.pinned }
+        let item = SavedFile { path: tab.path.clone(), library: tab.library.clone(), line: pos.line, column: pos.column, top: tab.top, left: tab.left, pinned: tab.pinned }
         if !tab.model.primary().empty() { item.anchor = .Some(tab.model.buffer.position(tab.model.primary().anchor)) }
         if s.split.is_some() {
             item.right = tab.views.right
@@ -275,8 +280,10 @@ fn Workbench.init_profile(mut s: Workbench, args: [str]) -> Profile needs { std.
     s.recent_projects = data.projects.clone()
     s.recent_projects.truncate(std.num.min(30u64, s.recent_projects.len()))
     if s.recent_projects.is_empty() && !data.folder.is_empty() { s.remember_project(data.folder) }
+    s.command_history = data.commands.clone()
+    s.command_history.truncate(std.num.min(COMMAND_HISTORY, s.command_history.len()))
     s.recent = data.recent.clone()
-    s.recent.truncate(std.num.min(30u64, s.recent.len()))
+    s.recent.truncate(std.num.min(EDITOR_HISTORY, s.recent.len()))
     move data
 }
 

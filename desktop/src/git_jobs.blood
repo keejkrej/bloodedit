@@ -1,0 +1,163 @@
+namespace bloodedit
+
+// Status and blame can take seconds in a large repository. Two workers read
+// them and the UI keeps the last answer until the next one arrives.
+struct GitRequest {
+    revision: u64 = 0
+    folder: str = ""
+    // Git on PATH, or empty in a restricted folder. A worker cannot read the environment.
+    exe: str = ""
+    explicit: bool = false
+    blame: Option<BlameQuery> = .None
+}
+
+struct GitReply {
+    revision: u64 = 0
+    folder: str = ""
+    explicit: bool = false
+    status: StatusReply = StatusReply {}
+    blame: Option<BlamePage> = .None
+}
+
+struct StatusReply {
+    root: str = ""
+    branch: str = ""
+    head: str = ""
+    index: str = ""
+    commit: str = ""
+    head_stamp: Option<FileMark> = .None
+    index_stamp: Option<FileMark> = .None
+    output: Option<str> = .None
+    error: str = ""
+}
+
+struct GitJobs {
+    reading: bool = false
+    asked: u64 = 0
+    due: u64 = 0
+    folder: str = ""
+    output: str = ""
+    blaming: bool = false
+    pages: Vec<BlamePage> = []
+    moved: u64 = 0
+}
+
+const STATUS_REST: u64 = 5000000000
+
+fn git_worker(requests: std.sync.Channel<GitRequest>, replies: std.sync.Channel<GitReply>)
+    needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let job = requests.recv() ?? break
+        if replies.is_closed() { break }
+        let _ = replies.send(git_answer(move job))
+    }
+}
+
+fn git_answer(move job: GitRequest) -> GitReply needs { std.sys.Fs, std.sys.Process } {
+    if job.blame is .Some(query) { return GitReply { blame: .Some(read_blame(query, job.exe)) } }
+    let r = Repository {}
+    let output = r.status_text(job.folder)
+    if output.is_none() && !job.exe.is_empty() { output = r.system_status(job.folder, job.exe) }
+    GitReply { revision: job.revision, folder: job.folder.clone(), explicit: job.explicit, status: StatusReply {
+        root: r.root, branch: r.branch, head: r.head, index: r.index, commit: r.commit
+        head_stamp: r.head_stamp, index_stamp: r.index_stamp, output: move output, error: r.error
+    } }
+}
+
+// Only for repositories that Blood cannot read, and never in a restricted folder.
+priv fn Repository.system_status(mut r: Repository, folder: str, exe: str) -> Option<str> needs { std.sys.Process } {
+    if r.root.is_empty() {
+        r.root = folder.clone()
+        let .Some(root) = r.run(exe, ["rev-parse", "--show-toplevel"]) else {
+            r.root = ""
+            r.error = "The open folder is not a Git repository."
+            return .None
+        }
+        r.root = clean(root.trim())
+    }
+    r.run(exe, STATUS_ARGS)
+}
+
+fn Workbench.wants_status(s: Workbench) -> bool {
+    if s.tree.root.is_empty() { return false }
+    if s.repo.pending == .Status { return true }
+    // Load a repository when its folder opens. Then repeat the read while the
+    // files can change outside the editor, but rest much longer than it takes.
+    if s.repo.root.is_empty() || s.git_jobs.reading { return false }
+    let known = same_path(s.git_jobs.folder, s.repo.project)
+    if !known { return !s.repo.ready }
+    s.now_ns >= s.git_jobs.due
+}
+
+// Never run Git in a restricted folder.
+fn Workbench.git_exe(s: Workbench) -> str needs { std.sys.Fs, std.sys.Env } {
+    if s.restricted() { "" } else { std.sys.which("git", .BinaryOnly) ?? "" }
+}
+
+fn Workbench.ask_status(mut s: Workbench) -> Option<GitRequest> needs { std.sys.Fs, std.sys.Env } {
+    if s.git_jobs.reading || !s.wants_status() { return .None }
+    let explicit = s.repo.pending == .Status
+    s.repo.pending = .Idle
+    s.git_jobs.reading = true
+    s.git_jobs.asked = s.now_ns
+    let folder = s.resource_root()
+    s.git_jobs.folder = folder.clone()
+    .Some(GitRequest { revision: s.repo.revision, folder: move folder, exe: s.git_exe(), explicit })
+}
+
+fn Workbench.receive_git(mut s: Workbench, move reply: GitReply) -> bool needs { std.sys.Fs } {
+    if reply.blame is .Some(_) {
+        s.git_jobs.blaming = false
+        let page = std.mem.replace(mut reply.blame, .None) ?? return false
+        if s.git_jobs.pages.len() >= 16 { let _ = s.git_jobs.pages.try_remove(0) ?? return false }
+        s.git_jobs.pages.push(move page)
+        return true
+    }
+    s.git_jobs.reading = false
+    s.git_jobs.due = s.now_ns + std.num.max(STATUS_REST, (s.now_ns - s.git_jobs.asked) * 20)
+    let project = s.resource_root()
+    if !same_path(reply.folder, project) { return false }
+    // A Git command changed the state after this read started.
+    if reply.revision != s.repo.revision { s.repo.pending = .Status; return false }
+    let next = move reply.status
+    let .Some(output) = next.output else {
+        if !reply.explicit { return false }
+        s.repo.error = if next.error.is_empty() && !s.restricted() { "Git was not found on PATH." } else { move next.error }
+        s.repo.changes.clear()
+        s.repo.unmerged = 0
+        return true
+    }
+    let same = s.repo.ready && output == s.git_jobs.output && next.commit == s.repo.commit && next.index_stamp == s.repo.index_stamp && next.branch == s.repo.branch
+    if same && !reply.explicit { return false }
+    s.repo.root = move next.root
+    s.repo.head = move next.head
+    s.repo.index = move next.index
+    s.repo.commit = move next.commit
+    s.repo.branch = move next.branch
+    s.repo.head_stamp = next.head_stamp
+    s.repo.index_stamp = next.index_stamp
+    s.repo.apply_status(output)
+    s.git_jobs.output = move output
+    if s.side == .Source { s.repo.read_graph() }
+    s.track_active()
+    true
+}
+
+// The headless renderer has no later frame for an answer.
+fn Workbench.settle_git(mut s: Workbench) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if s.ask_status() is .Some(job) { let _ = s.receive_git(git_answer(job.clone())) }
+    let _ = s.move_blame()
+    if s.ask_blame() is .Some(job) { let _ = s.receive_git(git_answer(job.clone())) }
+}
+
+fn Workbench.git_frame(mut s: Workbench, requests: std.sync.Channel<GitRequest>, replies: std.sync.Channel<GitReply>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let changed = false
+    while s.git_jobs.reading || s.git_jobs.blaming {
+        let .Ok { value } = replies.try_recv() else { break }
+        if s.receive_git(move value) { changed = true }
+    }
+    if s.ask_status() is .Some(job) { let _ = requests.send(job.clone()) }
+    if s.move_blame() { changed = true }
+    if s.ask_blame() is .Some(job) { let _ = requests.send(job.clone()) }
+    changed
+}

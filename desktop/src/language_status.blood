@@ -47,9 +47,9 @@ fn LanguageClient.activity(c: LanguageClient) -> str {
         if reading_action(c.pending) && c.retry_delay > 0 { return "Looking up symbol…" }
         if c.ticks >= 5 && reading_action(c.current) {
             let name = server_name(c.language)
-            return match c.current {
-                .GoDefinition | .PeekDefinition => "Finding definition with $name…"
-                .References | .PeekReferences => "Finding references with $name…"
+            return match base_lookup(c.current) {
+                .GoDefinition => "Finding definition with $name…"
+                .References => "Finding references with $name…"
                 .Symbols => "Loading $name symbols…"
                 _ => "Looking up $name symbol…"
             }
@@ -105,6 +105,7 @@ fn Workbench.server_menu(s: Workbench) -> Vec<Choice> {
         } else if s.ls.language == "blood" { rows.push(item("Find Text Matches", .References, "Shift+F12")) }
         if s.can_request(.Symbols) { rows.push(item("Go to Symbol in Editor...", .Symbols, "Ctrl+Shift+O")) }
     }
+    if current { rows.push(item("Show Output", .ShowServerOutput)) }
     if s.trust.enabled && !s.tree.root.is_empty() { rows.push(item("Manage Workspace Trust...", .ManageTrust)) }
     rows.push(item("Configure Language Servers...", .LanguageConfig))
     move rows

@@ -37,11 +37,20 @@ struct LanguageClient {
     fix_title: str = ""
     fix_payload: str = ""
     reference_file: str = ""
+    visit: str = ""
     original_references: Vec<Choice> = []
     ticks: u64 = 0
     warmup: u64 = 0
     retries: u64 = 0
     retry_delay: u64 = 0
+    alternate: bool = false
+    options: str = "null"
+    settings: str = ""
+    settings_revision: u64 = 0
+    settings_age: u64 = 0
+    sections: Vec<str> = []
+    watchable: bool = false
+    watchers: Vec<FileWatcher> = []
 }
 
 struct SyncedFile {
@@ -57,7 +66,7 @@ fn language_id(name: str) -> str {
         "ts" | "cts" | "mts" => "typescript"
         "js" | "cjs" | "mjs" => "javascript"
         "tsx" => "typescriptreact", "jsx" => "javascriptreact"
-        "py" => "python", "rs" => "rust", "cs" => "csharp"
+        "py" | "pyi" | "pyw" => "python", "rs" => "rust", "cs" => "csharp"
         "cc" | "hpp" | "cxx" => "cpp", "sh" | "bash" => "shellscript"
         "rb" => "ruby", "md" => "markdown", "ps1" => "powershell"
         "yml" => "yaml", "txt" => "plaintext"
@@ -104,13 +113,14 @@ fn LanguageClient.supports(c: LanguageClient, a: Action) -> bool {
     if a == .ResolveSuggestion {
         return field(field(c.capabilities, "completionProvider"), "resolveProvider").as_bool() ?? false
     }
-    let name = match a {
+    let name = match base_lookup(a) {
+        .CallHierarchy => "callHierarchyProvider"
         .InlineTrigger | .InlineAuto => "inlineCompletionProvider"
         .Suggest => "completionProvider", .References | .PeekReferences => "referencesProvider"
         .GoImplementation => "implementationProvider", .GoType => "typeDefinitionProvider", .GoDeclaration => "declarationProvider"
         .GoDefinition | .PeekDefinition => "definitionProvider", .ShowHover | .Inspect => "hoverProvider"
         .Format => "documentFormattingProvider", .RenameSymbol => "renameProvider"
-        .QuickFix | .OrganizeImports => "codeActionProvider"
+        .QuickFix | .OrganizeImports | .Refactor | .SourceAction => "codeActionProvider"
         .Symbols => "documentSymbolProvider", .AllSymbols => "workspaceSymbolProvider", .Signature => "signatureHelpProvider"
         _ => return false
     }
@@ -119,18 +129,20 @@ fn LanguageClient.supports(c: LanguageClient, a: Action) -> bool {
 }
 
 fn LanguageClient.includes(c: LanguageClient, tab: Tab) -> bool {
-    c.running && !tab.readonly && !tab.path.is_empty() && in_folder(tab.path, c.root)
+    c.running && !tab.readonly && !tab.path.is_empty() && (in_folder(tab.path, c.root) || tab.reached_from(c.root))
         && tab.model.buffer.len() <= SEARCH_BYTES && shares_server(language_id(tab.language_file()), c.language)
 }
 
 fn Workbench.can_request(s: Workbench, a: Action) -> bool {
-    s.has_file() && s.ls.ready && s.ls.includes(s.tabs[s.active]) && s.ls.supports(a)
+    s.has_file() && s.ls.ready && s.ls.includes(s.tabs[s.active]) && s.ls.supports(a) &&
+        !(library_edit(a) && !s.tabs[s.active].library.is_empty())
 }
 
 fn Workbench.request_language(mut s: Workbench, a: Action) -> bool {
     let starting = reading_action(a) && !s.ls.ready && s.has_file() && s.ls.includes(s.tabs[s.active])
     if (!starting && !s.can_request(a)) || (a == .Inspect && (s.ls.current != .None || s.ls.pending != .None)) { return false }
     s.ls.original_references.clear()
+    s.ls.alternate = false
     s.ls.retries = 0
     s.ls.retry_delay = 0
     s.ls.pending = a
@@ -159,6 +171,8 @@ fn LanguageClient.initialize(mut c: LanguageClient, options: str = "null") {
         "inlayHint":{"dynamicRegistration":false},
         "codeLens":{"dynamicRegistration":false},
         "documentHighlight":{"dynamicRegistration":false},
+        "definition":{"dynamicRegistration":false,"linkSupport":true},
+        "documentLink":{"dynamicRegistration":false,"tooltipSupport":true},
         "foldingRange":{"dynamicRegistration":false,"lineFoldingOnly":true,"rangeLimit":50000,"foldingRangeKind":{"valueSet":["comment","imports","region"]}},
         "semanticTokens":{"dynamicRegistration":false,"requests":{"full":true},
             "tokenTypes":["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable",
@@ -170,11 +184,14 @@ fn LanguageClient.initialize(mut c: LanguageClient, options: str = "null") {
         "completion":{"completionItem":{"snippetSupport":true,"documentationFormat":["plaintext","markdown"],
             "resolveSupport":{"properties":["documentation","detail","additionalTextEdits"]},"labelDetailsSupport":true}},
         "signatureHelp":{"signatureInformation":{"documentationFormat":["plaintext"]}},
+        "callHierarchy":{"dynamicRegistration":false},
         "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
-        "publishDiagnostics":{"versionSupport":true,"relatedInformation":true},
+        "publishDiagnostics":{"versionSupport":true,"relatedInformation":true,"tagSupport":{"valueSet":[1,2]}},
         "codeAction":{"dataSupport":true,"resolveSupport":{"properties":["edit"]},
             "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","refactor.extract","refactor.inline","refactor.rewrite","source","source.organizeImports","source.fixAll"]}}}
-    },"workspace":{"workspaceFolders":true,"symbol":{"dynamicRegistration":false,"symbolKind":{"valueSet":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26]}},"foldingRange":{"refreshSupport":true},"codeLens":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"semanticTokens":{"refreshSupport":true},"applyEdit":false,"workspaceEdit":{"documentChanges":true}}}
+    },"workspace":{"workspaceFolders":true,"configuration":true,"didChangeConfiguration":{"dynamicRegistration":true},
+        "didChangeWatchedFiles":{"dynamicRegistration":${c.watchable},"relativePatternSupport":${c.watchable}},
+        "symbol":{"dynamicRegistration":false,"symbolKind":{"valueSet":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26]}},"foldingRange":{"refreshSupport":true},"codeLens":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"semanticTokens":{"refreshSupport":true},"applyEdit":false,"workspaceEdit":{"documentChanges":true}}}
     """
     c.request("initialize", "{\"processId\":null,\"clientInfo\":{\"name\":\"Bloodedit\",\"version\":\"$VERSION\"},\"rootUri\":$root,\"workspaceFolders\":[{\"uri\":$root,\"name\":$name}],\"capabilities\":$caps,\"initializationOptions\":$options}")
 }
@@ -239,8 +256,8 @@ fn LanguageClient.dispatch(mut c: LanguageClient, tab: Tab) {
     let file = std.json.encode(file_uri(tab.path))
     let doc = "{\"textDocument\":{\"uri\":$file}"
     let params = "$doc,\"position\":$pos"
-    match action {
-        .QuickFix | .OrganizeImports => c.request("textDocument/codeAction", action_request(tab, file, action))
+    match base_lookup(action) {
+        .QuickFix | .OrganizeImports | .Refactor | .SourceAction => c.request("textDocument/codeAction", action_request(tab, file, action))
         .ResolveSuggestion => c.request("completionItem/resolve", c.resolution.wire)
         .ResolveFix => c.request("codeAction/resolve", c.fix_payload)
         .RunRefactor | .FileReferences => c.request("workspace/executeCommand", c.fix_payload)
@@ -263,7 +280,7 @@ fn LanguageClient.dispatch(mut c: LanguageClient, tab: Tab) {
     }
 }
 
-fn Workbench.start_language(mut s: Workbench, move job: Program, options: str, mut slot: Option<std.sys.PipeChild>)
+fn Workbench.start_language(mut s: Workbench, move job: Program, options: str, mut slot: Option<std.sys.IoChild>)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     if s.restricted() { s.manage_trust(); return }
     if !s.has_file() || s.tabs[s.active].path.is_empty() || job.dir.is_empty() || !s.tabs[s.active].editable_source() {
@@ -275,24 +292,25 @@ fn Workbench.start_language(mut s: Workbench, move job: Program, options: str, m
     let cmd = std.sys.command(exe)
     cmd.cwd = job.dir.clone()
     cmd.args = job.args.clone()
-    let child = std.sys.spawn_stdin(cmd) ?? { s.notice("Cannot start ${job.title} language server."); return }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) ?? { s.notice("Cannot start ${job.title} language server."); return }
     end_child(std.mem.replace(mut slot, .Some(move child)))
     let previous = std.mem.replace(mut s.ls, LanguageClient {})
     s.discard_server_data(previous)
     s.ls = LanguageClient { name: job.title.clone(), root: job.dir.clone(), running: true,
         standalone: !s.tree.is_root(job.dir),
-        language: language_id(s.tabs[s.active].language_file()) }
-    s.ls.initialize(options)
+        language: language_id(s.tabs[s.active].language_file()), options: options.clone(),
+        watchable: s.services.files.available }
+    s.ls.initialize(if s.ls.language == "rust" { s.server_section(job.dir, "rust-analyzer").encode() } else { options.clone() })
 }
 
-fn Workbench.stop_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+fn Workbench.stop_language(mut s: Workbench, mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
     end_child(std.mem.replace(mut slot, .None))
     let previous = std.mem.replace(mut s.ls, LanguageClient {})
     s.discard_server_data(previous)
     if !previous.background && s.assist.origin != 0 { s.assist = Assist {} }
 }
 
-fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>, timeout_ns: u64 = 0) -> bool
+fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.IoChild>, timeout_ns: u64 = 0) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     s.ls.tick = false
     let stale = s.ls.running && !s.retain_language(s.ls)
@@ -310,16 +328,21 @@ fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>
     if !s.ls.reference_file.is_empty() && (s.ls.current != .FileReferences || s.peek_tab(s.ls.reference_file).is_some()) {
         s.ls.close_reference()
     }
+    if !s.ls.visit.is_empty() && s.peek_tab(s.ls.visit).is_some() { s.ls.leave_document() }
     let redraw = false
     if s.ls.ready && s.ls.warmup < 70 { s.ls.warmup += 1 }
+    s.adopt_problems()
+    s.configuration_step()
     s.ls.sync(s.tabs.view_of())
     s.workspace_symbol_step()
+    if s.tree_step() { redraw = true }
     let split_visible = s.split is .Some(other) && other < s.tabs.len() && s.ls.includes(s.tabs[other])
     if !s.ls.background || split_visible {
         s.semantic_step()
         s.inlay_step()
         s.lens_step()
         s.folding_step()
+        s.reading_step()
     }
     if !s.ls.background {
         s.highlight_step()
@@ -332,6 +355,7 @@ fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>
         let .Some(packet) = s.ls.transport.packet() else { break }
         if s.receive_language(packet) { redraw = true }
     }
+    if s.log_server() { redraw = true }
     if !s.ls.ready || s.ls.current != .None {
         s.ls.ticks += 1
         if s.ls.ticks == 5 && reading_action(s.ls.current) { redraw = true }
@@ -350,8 +374,8 @@ fn Workbench.pump_language(mut s: Workbench, mut slot: Option<std.sys.PipeChild>
     if !s.ls.background && s.expire_formats(s.ls.transport.failed) { redraw = true }
     if s.ls.transport.failed {
         child.abort()
+        s.server_failed()
         s.stop_language(mut slot)
-        s.notice("Language server stopped responding.")
         return true
     }
     end_child(std.mem.replace(mut slot, .Some(move child)))

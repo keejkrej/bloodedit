@@ -143,7 +143,7 @@ fn Workbench.receive_debug(mut s: Workbench, packet: std.json.Value) needs { std
     }
 }
 
-fn Workbench.debug_spawn(mut s: Workbench, mut slot: Option<std.sys.PipeChild>)
+fn Workbench.debug_spawn(mut s: Workbench, mut slot: Option<std.sys.IoChild>)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     s.debug.start = false
     let .Some(plan) = s.debug.plan else { return }
@@ -154,14 +154,14 @@ fn Workbench.debug_spawn(mut s: Workbench, mut slot: Option<std.sys.PipeChild>)
     let cmd = std.sys.command(exe)
     cmd.cwd = job.dir.clone()
     cmd.args = job.args.clone()
-    let child = std.sys.spawn_stdin(cmd) ?? { s.notice("Cannot launch the debug adapter."); return }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) ?? { s.notice("Cannot launch the debug adapter."); return }
     end_child(std.mem.replace(mut slot, .Some(move child)))
     for i in 0..s.breaks.len() { s.breaks[i].verified = false }
     s.debug.active = true
     s.debug.initialize(kind)
 }
 
-fn Workbench.pump_stdio_debug(mut s: Workbench, mut slot: Option<std.sys.PipeChild>, timeout_ns: u64 = 0) -> bool
+fn Workbench.pump_stdio_debug(mut s: Workbench, mut slot: Option<std.sys.IoChild>, timeout_ns: u64 = 0) -> bool
     needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     s.debug.tick = false
     if s.debug.start { s.debug_spawn(mut slot) }

@@ -4,6 +4,7 @@ fn Explorer.select_one(mut tree: Explorer, path: str) {
     tree.selection = Set.new()
     tree.anchor = path.clone()
     tree.selected = path.clone()
+    tree.focus_part(path)
 }
 
 fn Explorer.is_chosen(tree: Explorer, path: str) -> bool {

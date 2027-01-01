@@ -77,7 +77,8 @@ fn VsixPlan.stage(plan: VsixPlan, home: str) -> Option<str> needs { std.sys.Fs }
     if !check.register(path, false) || check.items.is_empty() || check.items[0].id != plan.id { return .None }
     for theme in check.themes {
         let colors = Theme {}
-        if !colors.read_theme(theme.file, path, 0) { return .None }
+        let table = ColorTable {}
+        if !colors.read_theme(theme.file, path, 0, mut table) { return .None }
     }
     for grammar in check.grammars {
         let doc = read_config(grammar.file) ?? return .None

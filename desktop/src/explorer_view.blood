@@ -13,6 +13,23 @@ fn Workbench.explorer_bottom(s: Workbench, l: Layout) -> f32 {
     l.sidebar.y + l.sidebar.h - 1.0 - outline - timeline
 }
 
+// explorer.autoReveal selects the file of the active editor.
+fn Workbench.follow_file(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let path = if s.tabs[index].merge is .Some(session) { session.path.clone() } else { s.tabs[index].path.clone() }
+    s.tree.page = s.tree_page()
+    if s.editor_options.auto_reveal && s.tree.reveals(path) { s.tree.reveal(path) }
+    // A file that is not listed is ignored like the closest folder that is.
+    let shown = path.clone()
+    s.tabs[index].ignored = false
+    for _ in 0..64u64 {
+        if shown.is_empty() || !s.tree.in_workspace(shown) { break }
+        if s.tree.row_of(shown) is .Some(i) { s.tabs[index].ignored = s.tree.rows[i].ignored; break }
+        let up = parent(shown)
+        if up == shown { break }
+        shown = move up
+    }
+}
+
 fn Workbench.name_row(s: Workbench) -> NameRow {
     if !is_name(s.mode) { return NameRow {} }
     for i in 0..s.tree.rows.len() {
@@ -27,7 +44,7 @@ fn Workbench.name_row(s: Workbench) -> NameRow {
 fn Workbench.name_field(s: Workbench, l: Layout) -> ui.Rect {
     let row = s.name_row()
     let x = l.sidebar.x + ACTIVITY + 35.0 + row.depth.to_f32() * 8.0
-    let y = l.sidebar.y + 61.0 + (row.index - std.num.min(row.index, s.tree.top)).to_f32() * ROW
+    let y = l.sidebar.y + 61.0 + s.tree.find.space() + (row.index - std.num.min(row.index, s.tree.top)).to_f32() * ROW
     let left = std.f32.min(x, l.sidebar.x + l.sidebar.w - 88.0)
     rect(left, y, l.sidebar.x + l.sidebar.w - left - 11.0, ROW)
 }

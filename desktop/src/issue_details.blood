@@ -38,20 +38,21 @@ fn Issue.includes(item: Issue, pos: editor.Position) -> bool {
 }
 
 fn Issue.ink(item: Issue, t: Theme) -> u32 {
+    if item.hint { return blend(t.reading.hint, t.popup) }
     if item.info { return t.marker_info }
     if item.warning { return t.marker_warning }
     t.marker_error
 }
 
 fn Issue.icon(item: Issue) -> str {
-    if item.info { "info" } else if item.warning { "warning" } else { "error" }
+    if item.info || item.hint { "info" } else if item.warning { "warning" } else { "error" }
 }
 
 fn Issue.rank(item: Issue) -> u64 { if item.info { 3u64 } else if item.warning { 2u64 } else { 1u64 } }
 
 fn Workbench.toggle_related(mut s: Workbench, tab: u64, index: u64) {
-    if tab >= s.tabs.len() || index >= s.tabs[tab].issues.len() { return }
-    s.tabs[tab].issues[index].hide_related = !s.tabs[tab].issues[index].hide_related
+    if s.problem_issue(tab, index).is_none() { return }
+    s.flip_related(tab, index)
     s.mode = .ProblemList
     let rows = s.problem_rows()
     for i in 0..rows.len() {
@@ -61,15 +62,16 @@ fn Workbench.toggle_related(mut s: Workbench, tab: u64, index: u64) {
 }
 
 fn Workbench.follow_related(mut s: Workbench, tab: u64, index: u64, link: u64) needs { std.sys.Fs } {
-    if tab >= s.tabs.len() || index >= s.tabs[tab].issues.len() || link >= s.tabs[tab].issues[index].related.len() { return }
-    let loc = s.tabs[tab].issues[index].related[link]
+    let issue = s.problem_issue(tab, index) ?? return
+    if link >= issue.related.len() { return }
+    let loc = issue.related[link]
     let path = absolute(loc.path)
     let pos = loc.pos
     // A diagnostic is data. Never open an external URI or dispatch a command.
-    if path.is_empty() || (!s.tree.in_workspace(path) && !in_folder(path, s.ls.root) && s.peek_tab(path).is_none()) {
-        s.notice("This related location is outside the open workspace.")
-        return
-    }
+    if path.is_empty() { return }
+    let served = if tab < s.tabs.len() { s.tabs[tab].server_version != 0 && s.ls.includes(s.tabs[tab]) }
+        else { s.unopened[tab - s.tabs.len()].owner == language_key(s.ls.language, s.ls.root) }
+    if served { s.adopt_library(path) }
     s.cancel()
-    s.jump(Choice { title: "", path: move path, pos })
+    s.jump(Choice { title: "", path: move path, pos }, .Center)
 }

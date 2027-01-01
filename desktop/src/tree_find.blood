@@ -1,0 +1,324 @@
+namespace bloodedit
+
+// Find in the Explorer looks through every folder of the workspace, not only
+// the expanded ones. Highlight keeps the tree and counts the matches inside
+// closed folders. Filter shows the matches and their parents alone.
+const TREE_MATCHES: u64 = 512
+const TREE_FIND_BATCH: u64 = 8192
+const TREE_FIND_SPACE: f32 = 30.0
+const TYPE_PAUSE: u64 = 800000000
+
+struct TreeView {
+    expanded: Set<str>
+    selected: str
+    shown: str
+    top: u64
+}
+
+struct TreeSpan { text: str, x: f32, hit: bool }
+
+struct TreeLabel {
+    path: str
+    width: f32
+    spans: Vec<TreeSpan> = []
+}
+
+struct TreeFind {
+    open: bool = false
+    filter: bool = false
+    fuzzy: bool = true
+    query: str = ""
+    previous: str = ""
+    typed: str = ""
+    typed_at: u64 = 0
+    source: Workspace = Workspace {}
+    next: u64 = 0
+    checked: Set<str> = Set.new()
+    found: Set<str> = Set.new()
+    inside: Map<str, u64> = Map.new()
+    folders: Vec<str> = []
+    files: u64 = 0
+    count: u64 = 0
+    limited: bool = false
+    before: Option<TreeView> = .None
+    labels: Vec<TreeLabel> = []
+}
+
+fn TreeFind.active(f: TreeFind) -> bool { f.open && !f.query.is_empty() }
+fn TreeFind.space(f: TreeFind) -> f32 { if f.open { TREE_FIND_SPACE } else { 0.0 } }
+fn TreeFind.shows(f: TreeFind, path: str) -> bool {
+    let key = git_key(path)
+    f.found.contains(key) || f.inside.contains(key)
+}
+
+// Byte ranges of the name that the query covers, or none without a match.
+fn name_ranges(name: str, query: str, fuzzy: bool) -> Vec<(u64, u64)> {
+    let list: Vec<(u64, u64)> = []
+    let low = std.text.lower(name)
+    let term = std.text.lower(query)
+    if term.is_empty() { return move list }
+    if (try low.find(term)).ok() is .Some(at) { list.push((at, at + term.len())); return move list }
+    if !fuzzy { return move list }
+    let at: u64 = 0
+    for i in 0..term.len() {
+        while at < low.len() && low.byte(at) != term.byte(i) { at += 1 }
+        if at == low.len() { return [] }
+        let n = list.len()
+        if n > 0 && list[n - 1].1 == at { list[n - 1] = (list[n - 1].0, at + 1) } else { list.push((at, at + 1)) }
+        at += 1
+    }
+    move list
+}
+
+fn Explorer.finding(tree: Explorer) -> bool {
+    tree.find.active() && (tree.find.source.walker.is_some() || tree.find.next < tree.find.source.files.len())
+}
+
+fn Explorer.search(mut tree: Explorer, query: str) needs { std.sys.Fs } {
+    tree.find.query = query.clone()
+    tree.find.next = 0
+    tree.find.checked = Set.new()
+    tree.find.found = Set.new()
+    tree.find.inside = Map.new()
+    tree.find.folders.clear()
+    tree.find.labels.clear()
+    tree.find.files = 0
+    tree.find.count = 0
+    tree.find.limited = false
+    // Compact rows come apart while their folders can match on their own.
+    let joined = for row in tree.rows { if !row.parts.is_empty() { break true } } else { false }
+    if !tree.find.active() { tree.restore_view(); tree.refresh(); return }
+    if joined { tree.refresh() }
+    if !tree.find.filter { tree.restore_view() }
+    if !tree.find.source.indexed {
+        let source = std.mem.replace(mut tree.find.source, Workspace {})
+        source.ignore_files = for root in tree.roots() { if !tree.excludes_for(root).git_ignored { break false } } else { true }
+        source.index_files(tree)
+        tree.find.source = move source
+    }
+    tree.find_batch()
+}
+
+fn Explorer.find_batch(mut tree: Explorer) needs { std.sys.Fs } {
+    let source = std.mem.replace(mut tree.find.source, Workspace {})
+    if source.walker.is_some() { source.walk_batch(tree) }
+    let stop = std.num.min(source.files.len(), tree.find.next + TREE_FIND_BATCH)
+    let count = tree.find.count
+    for i in tree.find.next..stop { tree.match_path(source.path(i, tree.root)) }
+    tree.find.next = stop
+    tree.find.source = move source
+    let done = !tree.finding()
+    if tree.find.filter && (done || tree.find.count != count && tree.find.source.files.len() < 4096) { tree.apply_filter() }
+    if done { tree.focus_match() }
+}
+
+fn Explorer.match_path(mut tree: Explorer, path: str) {
+    let root = tree.root_for(path)
+    if root.is_empty() { return }
+    let query = tree.find.query.clone()
+    let dir = parent(path)
+    for _ in 0..64u64 {
+        if same_path(dir, root) || !tree.find.checked.insert(git_key(dir)) { break }
+        if !name_ranges(base(dir), query, tree.find.fuzzy).is_empty() { tree.add_match(dir, root) }
+        dir = parent(dir)
+    }
+    if name_ranges(base(path), query, tree.find.fuzzy).is_empty() { return }
+    if tree.find.files >= TREE_MATCHES { tree.find.limited = true; return }
+    tree.find.files += 1
+    tree.add_match(path, root)
+}
+
+fn Explorer.add_match(mut tree: Explorer, path: str, root: str) {
+    let _ = tree.find.found.insert(git_key(path))
+    tree.find.count += 1
+    let dir = parent(path)
+    for _ in 0..64u64 {
+        if same_path(dir, root) && !tree.grouped() { return }
+        let key = git_key(dir)
+        let old = tree.find.inside.lookup(key) ?? 0
+        if old == 0 { tree.find.folders.push(dir.clone()) }
+        tree.find.inside.insert(move key, old + 1)
+        if same_path(dir, root) { return }
+        dir = parent(dir)
+    }
+}
+
+fn Explorer.apply_filter(mut tree: Explorer) needs { std.sys.Fs } {
+    if tree.find.before.is_none() {
+        tree.find.before = .Some(TreeView { expanded: tree.expanded.clone(), selected: tree.selected.clone(), shown: tree.shown.clone(), top: tree.top })
+    }
+    tree.expanded = Set.new()
+    for folder in tree.find.folders { let _ = tree.expanded.insert(folder.clone()) }
+    tree.top = 0
+    tree.refresh()
+}
+
+fn Explorer.restore_view(mut tree: Explorer) needs { std.sys.Fs } {
+    let .Some(view) = std.mem.replace(mut tree.find.before, .None) else { return }
+    let shown = tree.shown.clone()
+    tree.expanded = view.expanded.clone()
+    tree.refresh()
+    tree.top = std.num.min(view.top, tree.rows.len().saturating_sub(1))
+    tree.select_one(view.selected)
+    if !same_path(shown, view.shown) { tree.reveal(shown) }
+}
+
+fn Explorer.close_find(mut tree: Explorer) needs { std.sys.Fs } {
+    if !tree.find.open { return }
+    tree.find.open = false
+    tree.restore_view()
+    tree.refresh()
+    tree.find = TreeFind { filter: tree.find.filter, fuzzy: tree.find.fuzzy, previous: tree.find.query.clone() }
+}
+
+fn Explorer.focus_match(mut tree: Explorer) {
+    let n = tree.rows.len()
+    let start = tree.row_of(tree.selected) ?? 0
+    for step in 0..n {
+        let i = (start + step) % n
+        if !tree.find.found.contains(git_key(tree.rows[i].path)) { continue }
+        let path = tree.rows[i].path.clone()
+        tree.select_one(path)
+        tree.center(i)
+        return
+    }
+}
+
+// Arrow keys stop only at matches, or at closed folders that hold some.
+fn Explorer.stops_at(tree: Explorer, index: u64) -> bool {
+    if !tree.find.active() || tree.find.filter { return true }
+    let row = tree.rows[index]
+    tree.find.found.contains(git_key(row.path)) || row.dir && !row.open && tree.find.inside.contains(git_key(row.path))
+}
+
+fn Workbench.open_tree_find(mut s: Workbench) needs { std.sys.Fs } {
+    if s.tree.root.is_empty() { return }
+    s.zen = false
+    s.side = .Explorer
+    s.side_visible = true
+    if s.tree.collapsed { s.tree.collapsed = false; s.tree.refresh() }
+    let text = if s.tree.find.open { s.tree.find.query.clone() } else { s.tree.find.previous.clone() }
+    s.pick(.TreeFind, text)
+    s.prompt.select_all()
+    if s.tree.find.open { return }
+    s.tree.find.open = true
+    s.tree.search(text)
+}
+
+fn Workbench.leave_tree_find(mut s: Workbench, close: bool) needs { std.sys.Fs } {
+    if s.mode == .TreeFind { s.cancel() }
+    if close { s.tree.close_find() }
+    s.focus_tree = true
+}
+
+fn Workbench.toggle_tree_find(mut s: Workbench, filter: bool) needs { std.sys.Fs } {
+    if filter { s.tree.find.filter = !s.tree.find.filter } else { s.tree.find.fuzzy = !s.tree.find.fuzzy }
+    if s.tree.find.open { let query = s.tree.find.query.clone(); s.tree.search(query) }
+}
+
+fn Workbench.tree_find_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    let field = s.mode == .TreeFind
+    if !field && !(s.mode == .Normal && s.focus_tree && s.side == .Explorer && s.tree.find.open) { return false }
+    if key == .Escape && !s.chord { s.leave_tree_find(true); return true }
+    if field && !mods.cmd && !mods.opt && !mods.shift && (key == .Enter || key == .Down) { s.leave_tree_find(false); return true }
+    false
+}
+
+fn tree_find_box(l: Layout) -> ui.Rect {
+    let w = std.f32.min(216.0, l.sidebar.w - ACTIVITY - 16.0)
+    rect(l.sidebar.x + l.sidebar.w - w - 10.0, l.sidebar.y + 60.0, w, 31.0)
+}
+
+fn tree_find_field(l: Layout) -> ui.Rect {
+    let r = tree_find_box(l)
+    rect(r.x + 4.0, r.y + 4.0, r.w - 34.0, 23.0)
+}
+
+fn draw_tree_find(s: Workbench, l: Layout, mut p: Surface) {
+    if !s.tree.find.open { return }
+    let t = p.t
+    let r = tree_find_box(l)
+    let field = tree_find_field(l)
+    let focused = s.mode == .TreeFind
+    let missing = s.tree.find.active() && !s.tree.finding() && s.tree.find.count == 0
+    p.next()
+    p.box(r, t.popup, 4.0, t.border)
+    p.target(r, .Separator)
+    let model = if focused { s.prompt.clone() } else { editor.Model.new(s.tree.find.query) }
+    draw_field(mut p, field, model, if s.tree.find.filter { "Type to filter" } else { "Type to search" }, "", focused, missing, 0, 47.0)
+    if !focused { p.target(field, .FindInTree) }
+    let tools: [(str, Action, bool); 2] = [("list-filter", .ToggleTreeFilter, s.tree.find.filter), ("search-fuzzy", .ToggleTreeFuzzy, s.tree.find.fuzzy)]
+    for i in 0..2u64 {
+        let (icon, action, on) = tools[i].clone()
+        let at = rect(field.x + field.w - 45.0 + i.to_f32() * 22.0, field.y + 1.0, 21.0, 21.0)
+        if on { p.box(at, t.selection, 4.0, t.focus) }
+        p.button(at, icon, action, 15.0)
+    }
+    p.button(rect(field.x + field.w + 4.0, field.y, 22.0, 23.0), "close", .CloseTreeFind)
+    let note = if missing { "No results found." }
+        else if s.tree.find.active() && s.tree.find.limited { "The result set only contains a subset of all matches. Be more specific in your search to narrow down the results." }
+        else { "" }
+    if note.is_empty() || !focused { return }
+    let lines = word_lines(note, (field.w / 6.6).to_u64())
+    let at = rect(field.x, field.y + field.h, field.w, lines.len().to_f32() * 17.0 + 6.0)
+    p.box(at, t.popup, 0.0, t.marker_warning)
+    p.target(at, .Separator)
+    for i in 0..lines.len() { p.text(rect(at.x + 6.0, at.y + 3.0 + i.to_f32() * 17.0, at.w - 8.0, 17.0), lines[i], t.active, 12.0) }
+}
+
+fn word_lines(text: str, columns: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for word in text.split(" ") {
+        let n = lines.len()
+        if n > 0 && lines[n - 1].len() + 1 + word.len() <= columns { lines[n - 1].push(" $word") } else { lines.push(word.clone()) }
+    }
+    move lines
+}
+
+// Matched letters are drawn on their own, so their position has to be known.
+fn Explorer.measure_finds(mut tree: Explorer, mut meter: TextMeter) -> bool needs { ui.WindowHost } {
+    if !tree.find.active() { return false }
+    let changed = false
+    for i in tree.top..std.num.min(tree.rows.len(), tree.top + tree.page + 1) {
+        let row = tree.rows[i]
+        if !tree.find.shows(row.path) || (for item in tree.find.labels { if item.path == row.path { break true } } else { false }) { continue }
+        let label = TreeLabel { path: row.path.clone(), width: meter.measure(row.name, 13.0, ui.FACE_REGULAR) }
+        let ranges = name_ranges(row.name, tree.find.query, tree.find.fuzzy)
+        let at: u64 = 0
+        if std.text.lower(row.name).len() == row.name.len() {
+            for (from, to) in ranges {
+                if !row.name.is_char_boundary(from) || !row.name.is_char_boundary(to) { continue }
+                if from > at { label.spans.push(TreeSpan { text: row.name[at..from].clone(), x: meter.measure(row.name[0..at].clone(), 13.0, ui.FACE_REGULAR), hit: false }) }
+                label.spans.push(TreeSpan { text: row.name[from..to].clone(), x: meter.measure(row.name[0..from].clone(), 13.0, ui.FACE_REGULAR), hit: true })
+                at = to
+            }
+            if at > 0 && at < row.name.len() { label.spans.push(TreeSpan { text: row.name[at..].clone(), x: meter.measure(row.name[0..at].clone(), 13.0, ui.FACE_REGULAR), hit: false }) }
+        }
+        tree.find.labels.push(move label)
+        changed = true
+    }
+    changed
+}
+
+// Draw the name of a match. Other rows are left to the caller.
+fn draw_tree_match(s: Workbench, row: Entry, at: ui.Rect, ink: u32, mut p: Surface) -> bool {
+    if !s.tree.find.active() { return false }
+    let t = p.t
+    for label in s.tree.find.labels {
+        if label.path != row.path { continue }
+        let count = if row.dir && !s.tree.find.filter { s.tree.find.inside.lookup(git_key(row.path)) ?? 0 } else { 0u64 }
+        if count > 0 {
+            let text = if count > 999 { "999+" } else { "$count" }
+            let w = std.f32.max(18.0, text.len().to_f32() * 6.5 + 8.0)
+            let x = std.f32.min(at.x + label.width + 8.0, at.x + at.w - w)
+            p.box(rect(x, at.y + 2.0, w, 18.0), t.selection, 9.0)
+            p.text(rect(x, at.y + 2.0, w, 18.0), text, t.active, 11.0, ui.FACE_REGULAR, .Center)
+        }
+        for span in label.spans {
+            let color = if span.hit { t.marks.list_match } else { ink }
+            p.text(rect(at.x + span.x, at.y, at.w - span.x, at.h), span.text, color)
+        }
+        return !label.spans.is_empty()
+    }
+    false
+}

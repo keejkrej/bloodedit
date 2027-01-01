@@ -53,6 +53,7 @@ fn Workbench.replace_disk(mut s: Workbench, index: u64, move fresh: Tab) {
     fresh.used_left = old.used_left
     fresh.used_right = old.used_right
     fresh.document_id = old.document_id
+    fresh.library = old.library.clone()
     fresh.markdown = std.mem.replace(mut s.tabs[index].markdown, .None)
     fresh.diagnose()
     s.tabs[index] = move fresh
@@ -127,7 +128,7 @@ fn Workbench.poll_files(mut s: Workbench) -> bool needs { std.sys.Fs } {
     if changed {
         s.track_active()
         if s.side == .Search && s.side_visible { s.begin_search() }
-        if s.repo.ready && s.side == .Source { s.repo.pending = .Status }
+        if s.repo.ready { s.repo.pending = .Status }
     }
     changed
 }

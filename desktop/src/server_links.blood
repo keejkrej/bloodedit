@@ -1,0 +1,169 @@
+namespace bloodedit
+
+// textDocument/documentLink for the visible editors. Links are kept only when
+// they point at a web page or a file; a server cannot offer a command.
+struct LinkPage {
+    version: u64 = 0
+    id: u64 = 0
+    ticks: u64 = 0
+    complete: bool = false
+    links: Vec<SourceLink> = []
+    // The original objects of links that still need a target, for resolve.
+    wires: Vec<str> = []
+}
+
+const MAX_SERVER_LINKS: u64 = 5000
+
+fn LanguageClient.offers_links(c: LanguageClient) -> bool { field(c.capabilities, "documentLinkProvider").is_object() }
+
+fn Workbench.next_read(mut s: Workbench) -> u64 {
+    let id = s.reading.next
+    s.reading.next = if id + 1 >= FIRST_TREE_REQUEST { FIRST_LINK_REQUEST } else { id + 1 }
+    id
+}
+
+fn Workbench.link_step(mut s: Workbench) {
+    if !s.ls.ready || !s.ls.offers_links() { return }
+    let visible: Vec<u64> = []
+    if s.has_file() && !s.welcome { visible.push(s.active) }
+    if s.split is .Some(i) && i != s.active && i < s.tabs.len() { visible.push(i) }
+    for i in visible {
+        if !s.ls.includes(s.tabs[i]) || !s.document_options(s.tabs[i]).editor.links { continue }
+        let version = s.tabs[i].model.version
+        if s.tabs[i].links.version != version {
+            let first = s.tabs[i].links.version == 0
+            // Wait for a pause in typing. A file that just opened is read at once.
+            s.tabs[i].links = LinkPage { version, ticks: if first { 16 } else { 0 } }
+        }
+        if s.tabs[i].links.complete { continue }
+        s.tabs[i].links.ticks += 1
+        if s.tabs[i].links.id != 0 {
+            if s.tabs[i].links.ticks > 600 { s.tabs[i].links.complete = true }
+            continue
+        }
+        if s.tabs[i].links.ticks < 18 || s.ls.synced(s.tabs[i]) == 0 { continue }
+        let id = s.next_read()
+        s.tabs[i].links.id = id
+        s.tabs[i].links.ticks = 0
+        let uri = std.json.encode(file_uri(s.tabs[i].path))
+        s.ls.send_read(id, "textDocument/documentLink", "{\"textDocument\":{\"uri\":$uri}}")
+    }
+}
+
+fn LanguageClient.send_read(mut c: LanguageClient, id: u64, method: str, params: str) {
+    c.transport.out.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+}
+
+fn Tab.read_links(mut tab: Tab, list: std.json.Value, resolve: bool) {
+    tab.links.links.clear()
+    tab.links.wires.clear()
+    if !list.is_array() { return }
+    for i in 0..std.num.min(MAX_SERVER_LINKS, list.len()) {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(span) = wire_range(tab.model, field(item, "range")) else { continue }
+        if span.empty() || tab.model.buffer.line_at(span.lo()) != tab.model.buffer.line_at(span.hi()) { continue }
+        let target = string_field(item, "target")
+        if target.len() > 8192 || (!target.is_empty() && !openable(target)) { continue }
+        let link = SourceLink { lo: span.lo(), hi: span.hi(), tooltip: single_line(limited(string_field(item, "tooltip"), 512)), target: move target }
+        if link.target.is_empty() {
+            if !resolve { continue }
+            let wire = item.encode()
+            if wire.len() > 16384 { continue }
+            link.server = .Some(tab.links.wires.len())
+            tab.links.wires.push(move wire)
+        }
+        tab.links.links.push(move link)
+    }
+    tab.links.links.sort_by(|a: SourceLink, b: SourceLink| -> Ordering { a.lo.cmp(b.lo) })
+}
+
+fn Workbench.receive_links(mut s: Workbench, id: u64, message: std.json.Value) -> bool {
+    if id == s.reading.resolve {
+        s.reading.resolve = 0
+        let target = string_field(field(message, "result"), "target")
+        if target.is_empty() { s.notice(MISSING_LINK) }
+        else { s.reading.resolved = move target }
+        return true
+    }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].links.id != id || s.tabs[i].links.complete { continue }
+        s.tabs[i].links.complete = true
+        if s.tabs[i].links.version != s.tabs[i].model.version || message.get_view("error").is_some() { return false }
+        s.tabs[i].read_links(field(message, "result"), read_bool(field(s.ls.capabilities, "documentLinkProvider"), "resolveProvider", false))
+        return true
+    }
+    false
+}
+
+const MISSING_LINK: str = "Failed to open this link because its target is missing."
+
+// Links on one line, in absolute bytes. A server link replaces a detected one
+// it touches, as when VS Code merges link providers.
+fn Tab.line_links(tab: Tab, start: u64, text: str) -> Vec<SourceLink> {
+    let result: Vec<SourceLink> = []
+    let end = start + text.len()
+    if tab.links.version == tab.model.version {
+        for link in tab.links.links {
+            if link.lo > end { break }
+            if link.lo >= start && link.hi <= end { result.push(link.clone()) }
+        }
+    }
+    let known = result.len()
+    for found in text_links(text) {
+        let link = found.clone()
+        link.lo += start
+        link.hi += start
+        let taken = for i in 0..known { if result[i].lo <= link.hi && link.lo <= result[i].hi { break true } } else { false }
+        if !taken { result.push(move link) }
+    }
+    move result
+}
+
+fn Workbench.link_at(s: Workbench, i: u64, at: u64) -> Option<SourceLink> {
+    let tab = s.tabs[i]
+    if !s.document_options(tab).editor.links { return .None }
+    let line = tab.model.buffer.line_at(at)
+    let start = tab.model.buffer.start(line)
+    if tab.model.buffer.end(line) - start > editor.LONG_LINE { return .None }
+    for link in tab.line_links(start, tab.model.buffer.line(line)) { if link.lo <= at && at < link.hi { return .Some(link.clone()) } }
+    .None
+}
+
+fn Workbench.open_source_link(mut s: Workbench, i: u64, link: SourceLink) needs { std.sys.Fs, ui.desktop.Host } {
+    let file = s.tabs[i].path.clone()
+    if link.server is .Some(k) && link.target.is_empty() {
+        if !s.ls.ready || !s.ls.includes(s.tabs[i]) || k >= s.tabs[i].links.wires.len() { s.notice(MISSING_LINK); return }
+        let id = s.next_read()
+        s.reading.resolve = id
+        s.reading.resolve_file = move file
+        let wire = s.tabs[i].links.wires[k].clone()
+        s.ls.send_read(id, "documentLink/resolve", wire)
+        return
+    }
+    s.follow_link(link.target, file)
+}
+
+// The server's reply arrives while its pipe is being read. The window loop
+// follows it afterwards.
+fn Workbench.follow_resolved(mut s: Workbench) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    if s.reading.resolved.is_empty() { return false }
+    let target = std.mem.replace(mut s.reading.resolved, "")
+    let file = std.mem.replace(mut s.reading.resolve_file, "")
+    s.follow_link(target, file)
+    true
+}
+
+// Open Link follows the link at the end of every selection.
+fn Workbench.open_links(mut s: Workbench) needs { std.sys.Fs, ui.desktop.Host } {
+    if !s.has_file() { return }
+    let i = s.active
+    let links: Vec<SourceLink> = []
+    for sel in s.tabs[i].model.selections {
+        if links.len() == 100 { break }
+        let at = sel.hi()
+        // VS Code also accepts the position just after a link.
+        let link = s.link_at(i, at) ?? { if at == 0 { continue }; s.link_at(i, s.tabs[i].model.buffer.previous(at)) ?? continue }
+        links.push(move link)
+    }
+    for link in links { s.open_source_link(i, link) }
+}

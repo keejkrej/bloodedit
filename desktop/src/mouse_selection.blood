@@ -1,0 +1,53 @@
+namespace bloodedit
+
+// A drag that starts with a double or triple click extends by whole words or
+// lines and always keeps the first one, as in cursorMoveCommands.ts.
+@derive(Copy)
+struct DragUnit { clicks: u32 = 1, first: editor.Selection = editor.Selection {} }
+
+fn Workbench.start_selection(mut s: Workbench, clicks: u32) {
+    let i = s.active
+    if clicks >= 4 { s.tabs[i].model.select_all(); return }
+    if clicks == 2 { s.tabs[i].model.select_word() }
+    if clicks == 3 { s.tabs[i].model.select_line() }
+    s.drag_unit = DragUnit { clicks, first: s.tabs[i].model.primary() }
+    s.drag = .Edit
+}
+
+fn Workbench.drag_selection(s: Workbench, at: u64) -> editor.Selection {
+    let b = s.tabs[s.active].model.buffer
+    if s.drag_unit.clicks == 2 { return b.drag_words(s.drag_unit.first, at) }
+    if s.drag_unit.clicks == 3 { return b.drag_lines(s.drag_unit.first, at) }
+    editor.Selection { anchor: s.drag_start, caret: at }
+}
+
+test "dragging after a double or triple click extends by words and lines" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 390.0 }
+        s.new_file()
+        s.on_text("alpha beta gamma\nsecond line\nthird")
+        s.tabs[0].top = 1
+        let l = s.dimensions()
+        let y = l.content.y + 5.0
+        let x = l.content.x + 2.0
+        s.pointer(.Edit, x + 7.0 * l.cell, y, 2, ui.Mods {}, .Left)
+        assert s.tabs[0].model.selected() == "beta"
+        s.drag_to(x + 13.0 * l.cell, y)
+        assert s.tabs[0].model.selected() == "beta gamma"
+        s.drag_to(x + 2.0 * l.cell, y)
+        assert s.tabs[0].model.selected() == "alpha beta" && s.tabs[0].model.caret() == 0
+        handle(mut s, .Up)
+        assert s.drag == .None
+        s.pointer(.Edit, x + 3.0 * l.cell, y + l.line_h, 3, ui.Mods {}, .Left)
+        assert s.tabs[0].model.selected() == "second line\n"
+        s.drag_to(x + 8.0 * l.cell, y)
+        assert s.tabs[0].model.selected() == "alpha beta gamma\nsecond line\n"
+        handle(mut s, .Up)
+        s.pointer(.Edit, x + 3.0 * l.cell, y, 4, ui.Mods {}, .Left)
+        assert s.drag == .None && s.tabs[0].model.primary().hi() == s.tabs[0].model.buffer.len()
+        s.tabs[0].model.navigate(.Top, false)
+        s.pointer(.Edit, x + 1.0 * l.cell, y, 1, ui.Mods {}, .Left)
+        s.drag_to(x + 3.0 * l.cell, y)
+        assert s.tabs[0].model.selected() == "lp"
+    }
+}

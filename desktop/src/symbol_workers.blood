@@ -55,10 +55,10 @@ fn Workbench.refresh_symbols(mut s: Workbench, wait: bool) {
     let shown = s.work.symbols.shown
     if n == shown || (s.index_busy() && (wait || (shown > 0 && n < shown + 128))) { return }
     s.work.symbols.shown = n
-    s.refilter_symbols()
+    s.refilter()
 }
 
-fn Workbench.refilter_symbols(mut s: Workbench) {
+fn Workbench.refilter(mut s: Workbench) {
     let previous: Option<Choice> = if s.selected > 0 && s.selected < s.choices.len() { .Some(s.choices[s.selected].clone()) } else { .None }
     s.filter_choices(false)
     if previous is .Some(entry) {

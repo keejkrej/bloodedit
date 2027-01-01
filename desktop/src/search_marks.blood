@@ -88,10 +88,7 @@ fn Workbench.refresh_edited_results(mut s: Workbench) {
         let key = git_key(path)
         if path.is_empty() || s.tabs[i].readonly || changed.contains(key) { continue }
         let relative = if s.work.from_tabs { join(s.quick_folder(path), base(path)) } else { s.tree.relative(path) }
-        if !s.work.from_tabs {
-            let member = if s.tree.grouped() { s.work.seen.contains(key) } else { s.work.seen.contains(indexed_relative(relative)) }
-            if !member || !s.tree.in_workspace(path) { continue }
-        }
+        if !s.work.from_tabs && (!s.is_indexed(path) || !s.tree.in_workspace(path)) { continue }
         if !s.work.matches_source(s.tree, path, relative) { continue }
         let _ = changed.insert(move key)
         pending.push(PendingSearch { index: i, relative: move relative })
@@ -120,46 +117,31 @@ fn Workbench.refresh_edited_results(mut s: Workbench) {
     for update in pending { s.refresh_marks(update.index) }
 }
 
-fn paint_result_marks(tab: Tab, marks: [SearchMark], l: Layout, map: RowProjection, first: u64, last: u64, mut p: Surface) {
-    if marks.len == 0 { return }
-    let count = map.total(tab.model.buffer.lines())
-    let h = l.content.h / (count + l.rows - 1).to_f32()
-    let color = if p.t.light { 0x87bbdfu32 } else { 0x285065u32 }
-    let previous: u64 = 0
-    for mark in marks {
-        let end = map.row(std.num.max(mark.line, mark.last))
-        if end <= previous { continue }
-        let begin = std.num.max(map.row(mark.line), previous + 1)
-        previous = end
-        let y = l.content.y + (begin - 1).to_f32() * h
-        let size = (end - begin + 1).to_f32() * h
-        p.box(rect(l.area.x + l.area.w - 10.0, y, 5.0, std.f32.max(3.0, size)), color)
-        if l.map_w > 0.0 && end >= first && begin <= last {
-            let from = std.num.max(begin, first)
-            let height = (std.num.min(end, last) - from + 1).to_f32() * 2.0
-            p.box(rect(l.content.x + l.content.w, l.content.y + (from - first).to_f32() * 2.0, l.map_w, height), color, 0.0, 0, 0.5)
-        }
-    }
-}
-
 // Resolve visible text widths in the host loop. Paint remains a pure scene
 // description, and widths do not have to be recomputed on cursor blink.
 fn Workbench.measure_labels(mut s: Workbench) -> bool needs { ui.WindowHost } {
-    let labels = language_picker(s.mode) || s.mode == .QuickOpen || s.mode == .Switcher || s.mode == .OpenRecent || s.mode == .HistoryFiles || s.mode == .HistoryEntries || s.mode == .Symbols || s.mode == .AllSymbols
+    let labels = marks_matches(s.mode) || s.mode == .Switcher
     let matches = s.side_visible && s.side == .Search && !s.work.results.is_empty()
     let refs = s.side_visible && s.side == .References && !s.refs.list.results.is_empty()
     let source = s.side_visible && s.side == .Source && s.repo.ready
     let extensions = s.side_visible && s.side == .Extensions
-    if !labels && !matches && !refs && !source && !s.in_refactor() && !extensions && !s.has_file() { return false }
+    let finds = s.side_visible && s.side == .Explorer && s.tree.find.active()
+    let parts = s.side_visible && s.side == .Explorer
+    if !labels && !matches && !refs && !source && !s.in_refactor() && !extensions && !parts && !s.has_file() { return false }
     let meter = TextMeter { host: s.host }
     let changed = false
+    if finds && s.tree.measure_finds(mut meter) { changed = true }
+    if parts {
+        s.tree.page = s.tree_page()
+        if s.tree.measure_parts(mut meter) { changed = true }
+    }
     if s.mode == .References {
         let visible = std.num.max(4u64, (s.height / ROW).to_u64())
         let last = std.num.min(s.peek.rows.len(), s.peek.scroll + visible)
         for i in s.peek.scroll..last {
             let g = s.peek.rows[i].group
             if g >= s.peek.groups.len() || s.peek.groups[g].name_width > 0.0 { continue }
-            let file = s.peek.groups[g].file
+            let file = s.peek_file(s.peek.groups[g].file)
             let title = meter.measure(base(file), 13.0, ui.FACE_REGULAR)
             let folder = meter.measure(parent(file), 11.7, ui.FACE_REGULAR)
             s.peek.groups[g].name_width = std.f32.max(1.0, title)
@@ -167,6 +149,10 @@ fn Workbench.measure_labels(mut s: Workbench) -> bool needs { ui.WindowHost } {
             changed = true
         }
     }
+    let shown = s.call_rows(true)
+    if s.mode == .References && s.peek.calls.measure(mut meter, shown) { changed = true }
+    let side_rows = s.call_rows(false)
+    if s.side_visible && s.side == .References && s.refs.calls.measure(mut meter, side_rows) { changed = true }
     if s.mode == .QuickFix {
         for i in s.fixes.first..std.num.min(s.fixes.first + 12, s.fixes.items.len()) {
             if s.fixes.items[i].width > 0.0 { continue }
@@ -179,28 +165,20 @@ fn Workbench.measure_labels(mut s: Workbench) -> bool needs { ui.WindowHost } {
         let list = s.problem_rows()
         let top = std.num.min(s.problem_top, list.len())
         for at in top..std.num.min(top + 128, list.len()) {
-            let r = list[at]
-            if r.count != 0 || r.related != 0 || s.tabs[r.tab].issues[r.local].message_width > 0.0 { continue }
-            let message = single_line(s.tabs[r.tab].issues[r.local].text)
-            let width = meter.measure(message, 13.0, ui.FACE_REGULAR)
-            s.tabs[r.tab].issues[r.local].message_width = std.f32.max(1.0, width)
-            changed = true
+            if s.measure_problem(list[at], mut meter) { changed = true }
         }
     }
     for i in 0..s.tabs.len() {
         if s.tabs[i].lenses.measure { s.tabs[i].lenses.measure_labels(mut meter); changed = true }
-        if s.tabs[i].measured_label == s.tabs[i].name { continue }
-        let name = s.tabs[i].name.clone()
-        s.tabs[i].label_width = meter.measure(name, 13.0, ui.FACE_REGULAR)
-        s.tabs[i].measured_label = move name
-        changed = true
     }
+    if s.measure_tabs(mut meter) { changed = true }
     if labels {
         let stop = std.num.min(s.choices.len(), s.first + s.max_choices())
+        let term = if marks_matches(s.mode) { s.match_term() } else { "" }
+        let matcher = fuzzy.Matcher.new(if s.mode == .QuickOpen || s.mode == .AllSymbols { .Smart } else { .Insensitive })
         for i in s.first..stop {
             if s.choices[i].title_width > 0.0 { continue }
-            let width = meter.measure(s.choices[i].title, 13.0, ui.FACE_REGULAR)
-            s.choices[i].title_width = std.f32.max(1.0, width)
+            s.measure_choice(i, mut meter, mut matcher, term)
             changed = true
         }
     }

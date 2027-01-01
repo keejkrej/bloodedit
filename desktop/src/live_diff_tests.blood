@@ -130,3 +130,38 @@ test "F7 changes the edit target, reactivation restores it and the final blank l
         assert std.sys.Fs.read(path)? == std.bytes.of_str(current)
     }
 }
+
+fn caret_count(p: Surface) -> u64 {
+    let n = 0u64
+    for layer in p.layers { for box in layer.boxes { if box.at.w == 2.0 && box.fill == ui.Color.from_rgb(p.t.active, 1.0) { n += 1 } } }
+    n
+}
+
+test "a comparison in the other group follows its file and shows no caret" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-side-diff")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = join(root, "a.ts")
+        std.sys.Fs.write(path, b"one\ntwo\nthree\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(path)
+        s.compare("diff", "one\n", "one\ntwo\nthree\n", "a", "b", path, "a.ts")
+        let .Some(d) = std.mem.replace(mut s.tabs[1].comparison, .None) else { assert false; return }
+        d.live = true
+        d.target = s.doc_key(0)
+        d.editor_rows()
+        d.focus_change()
+        s.tabs[1].comparison = .Some(move d)
+        assert s.refresh_comparison() && caret_count(render(s, s.dimensions())) == 1
+        s.create_group(0, true)
+        s.other_group()
+        assert s.active == 0 && s.split == .Some(1)
+        s.on_text("YYY")
+        assert s.refresh_comparison() && !s.refresh_comparison()
+        assert s.active == 0 && s.tabs[1].comparison is .Some(e) && e.new.line(1) == "YYYone"
+        let paint = Surface { t: theme(false), hover: .None }
+        draw_split(s, s.dimensions(), mut paint)
+        assert paint.targets.len() > 0 && caret_count(paint) == 0
+    }
+}

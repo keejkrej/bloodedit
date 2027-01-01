@@ -1,0 +1,73 @@
+namespace bloodedit
+
+// Translucent colors are kept as RGBA and blended where they are painted.
+@derive(Copy)
+struct ReadingPalette {
+    link: u32 = 0x3a94bc
+    bracket: u32 = 0x3994bc55
+    bracket_edge: u32 = 0x2a2b2c
+    whitespace: u32 = 0x8c8c8c4d
+    selection_match: u32 = 0x27678260
+    selection_edge: u32 = 0
+    find_match: u32 = 0x27678280
+    find_match_edge: u32 = 0
+    find_current: u32 = 0x285669ff
+    find_edge: u32 = 0x3994bc
+    unused: u32 = 0xaa
+    hint: u32 = 0xeeeeeeb3
+}
+
+fn ReadingPalette.modern(light: bool) -> ReadingPalette {
+    if !light { return ReadingPalette {} }
+    ReadingPalette { link: 0x0069cc, bracket: 0x0069cc40, bracket_edge: 0xf0f1f2, whitespace: 0x60606040,
+        selection_match: 0x0069cc15, find_match: 0xb9dbefff, find_current: 0xbfd9f2ff, find_edge: 0x0069cc, unused: 0x77, hint: 0x6c6c6cff }
+}
+
+// The registered defaults a contributed theme inherits. ReadingPalette.finish
+// adds the ones that depend on other colors.
+fn ReadingPalette.registered(light: bool) -> ReadingPalette {
+    if light {
+        return ReadingPalette { link: 0x0000ff, bracket: 0x0064001a, bracket_edge: 0xb9b9b9, whitespace: 0x33333333,
+            selection_match: 0, unused: 0x77, hint: 0x6c6c6cff }
+    }
+    ReadingPalette { link: 0x4e94ce, bracket: 0x0064001a, bracket_edge: 0x888888, whitespace: 0xe3e4e229, selection_match: 0 }
+}
+
+priv fn rgba(colors: std.json.Value, key: str, fallback: u32) -> u32 { parse_hex_color(string_field(colors, key)) ?? fallback }
+
+fn ReadingPalette.read(mut r: ReadingPalette, c: std.json.Value, background: u32) {
+    r.link = themed(c, "editorLink.activeForeground", background, r.link)
+    r.bracket = rgba(c, "editorBracketMatch.background", r.bracket)
+    r.bracket_edge = themed(c, "editorBracketMatch.border", background, r.bracket_edge)
+    r.whitespace = rgba(c, "editorWhitespace.foreground", r.whitespace)
+    r.selection_match = rgba(c, "editor.selectionHighlightBackground", r.selection_match)
+    r.unused = rgba(c, "editorUnnecessaryCode.opacity", r.unused) & 255
+    r.hint = rgba(c, "editorHint.foreground", r.hint)
+}
+
+// Selection matches and find results, once all colors of a theme are known.
+// High contrast themes outline them. Only find results have a fill there.
+fn ReadingPalette.finish(mut r: ReadingPalette, c: ColorTable, t: Theme) {
+    let edge = c.active_edge(t.editor)
+    if r.selection_match == 0 && !c.contrast { r.selection_match = t.selection << 8 | 0x99 }
+    r.selection_edge = c.pick("editor.selectionHighlightBorder", t.editor, edge)
+    r.find_match = c.rgba("editor.findMatchHighlightBackground", if c.contrast { edge << 8 | 0x59 } else { 0xea5c0055 })
+    r.find_match_edge = c.pick("editor.findMatchHighlightBorder", t.editor, edge)
+    r.find_current = c.rgba("editor.findMatchBackground",
+        if c.contrast { edge << 8 | if c.light { 0xb0 } else { 0x99 } } else if c.light { 0xa8ac94ff } else { 0x515c6aff })
+    r.find_edge = c.pick("editor.findMatchBorder", t.editor, edge)
+}
+
+// A match in the text of a result list of the side bar.
+fn Surface.match_box(mut p: Surface, at: ui.Rect) {
+    p.box(at, blend(p.t.reading.find_match, p.t.chrome), 2.0, p.t.reading.find_match_edge)
+}
+
+fn blend(color: u32, background: u32) -> u32 { mix_rgb(color >> 8, background, color & 255) }
+
+test "reading colors come from the theme and fall back to registered defaults" {
+    let r = ReadingPalette.registered(false)
+    r.read(std.json.Value.parse("{\"editorLink.activeForeground\":\"#112233\",\"editorUnnecessaryCode.opacity\":\"#00000080\",\"editor.selectionHighlightBackground\":\"#ADD6FF26\"}")?, 0x1e1e1e)
+    assert r.link == 0x112233 && r.unused == 128 && r.selection_match == 0xadd6ff26 && r.bracket_edge == 0x888888
+    assert blend(0xffffff80, 0) == 0x808080 && ReadingPalette.modern(true).unused == 119
+}

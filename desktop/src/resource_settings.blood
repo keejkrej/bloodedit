@@ -14,7 +14,6 @@ struct DocumentOptions {
     eol: editor.Eol = .LF
     wrap: bool = false
     numbers: bool = true
-    whitespace: bool = false
     minimap: bool = true
     auto_close: bool = true
 }
@@ -33,8 +32,6 @@ fn DocumentOptions.read(mut cfg: DocumentOptions, json: std.json.Value) {
     if !wrap.is_empty() { cfg.wrap = wrap != "off" }
     let numbers = string_field(json, "editor.lineNumbers")
     if !numbers.is_empty() { cfg.numbers = numbers != "off" }
-    let whitespace = string_field(json, "editor.renderWhitespace")
-    if !whitespace.is_empty() { cfg.whitespace = whitespace == "all" }
     let closing = string_field(json, "editor.autoClosingBrackets")
     if !closing.is_empty() { cfg.auto_close = closing != "never" }
     let eol = string_field(json, "files.eol")
@@ -43,7 +40,7 @@ fn DocumentOptions.read(mut cfg: DocumentOptions, json: std.json.Value) {
 
 fn Workbench.document_defaults(s: Workbench) -> DocumentOptions {
     DocumentOptions { editor: s.editor_options, font: s.font, height: s.line_height, size: s.tab_size, spaces: s.spaces, trim: s.resources.workspace.trim ?? s.prefs.trim, eol: s.eol,
-        auto_save: s.resources.workspace.auto_save ?? s.prefs.auto_save, wrap: s.wrap, numbers: s.numbers, whitespace: s.whitespace, minimap: s.minimap, auto_close: s.auto_close }
+        auto_save: s.resources.workspace.auto_save ?? s.prefs.auto_save, wrap: s.wrap, numbers: s.numbers, minimap: s.minimap, auto_close: s.auto_close }
 }
 
 fn Workbench.document_options(s: Workbench, tab: Tab) -> DocumentOptions {
@@ -71,6 +68,7 @@ struct FileAssociation {
 }
 
 struct SettingsLayer {
+    source: std.json.Value = .Null
     root: str = ""
     // Only multi-root folders need their own ordinary (non-language) keys.
     general: std.json.Value = .Null
@@ -78,6 +76,7 @@ struct SettingsLayer {
     associations: Vec<FileAssociation> = []
     trim: Option<bool> = .None
     auto_save: Option<bool> = .None
+    excludes: ExcludeLayer = ExcludeLayer {}
 }
 
 struct SettingsWatch {
@@ -92,6 +91,7 @@ struct ResourceSettings {
     user: SettingsLayer = SettingsLayer {}
     workspace: SettingsLayer = SettingsLayer {}
     folders: Vec<SettingsLayer> = []
+    revision: u64 = 0
 }
 
 // Code OSS configurationRegistry.ts and configurationModels.ts (MIT).
@@ -121,7 +121,9 @@ fn language_selector(key: str) -> Option<Vec<str>> {
 fn SettingsLayer.read(json: std.json.Value, root: str = "") -> SettingsLayer {
     let layer = SettingsLayer { root: root.clone() }
     if !json.is_object() { return move layer }
+    layer.source = json.clone()
     if !root.is_empty() { layer.general = json.clone() }
+    layer.excludes = ExcludeLayer.read(json)
     if json.get_view("files.trimTrailingWhitespace") is .Some(v) { layer.trim = v.as_bool() }
     let save = string_field(json, "files.autoSave")
     if save == "afterDelay" || save == "off" { layer.auto_save = .Some(save == "afterDelay") }
@@ -242,6 +244,7 @@ fn Workbench.refresh_documents(mut s: Workbench, indent: bool, reassociate: bool
 
 fn Workbench.workspace_layers(mut s: Workbench) needs { std.sys.Fs } {
     let file = s.workspace_file()
+    s.resources.revision += 1
     s.resources.stamp = if file.is_empty() { .None } else { file_stamp(file) }
     s.resources.watched.clear()
     if !file.is_empty() && s.tree.workspace.is_empty() {

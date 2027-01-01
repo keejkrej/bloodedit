@@ -130,12 +130,7 @@ fn Repository.measure_source(mut r: Repository, mut meter: TextMeter, side: ui.R
 }
 
 fn source_color(t: Theme, code: str) -> u32 {
-    match code {
-        "!" => t.error
-        "A" | "U" => if t.light { 0x228945u32 } else { 0x4d9366u32 }
-        "D" => t.error
-        _ => if t.light { 0x895503u32 } else { 0xb8915eu32 }
-    }
+    badge_ink(git_ink(t, code), t.chrome)
 }
 
 fn source_heading(mut p: Surface, at: ui.Rect, title: str, action: Action, collapsed: bool) {
@@ -161,8 +156,8 @@ fn draw_change_group(s: Workbench, at: ui.Rect, staged: bool, count: u64, mut p:
     }
     let w = if count < 10 { 19.0f32 } else { 26.0f32 }
     let badge = rect(right - 13.0 - w, at.y + 2.0, w, 18.0)
-    p.box(badge, t.accent, 9.0)
-    p.text(badge, "$count", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+    p.box(badge, t.bars.badge, 9.0, t.bars.badge_edge)
+    p.text(badge, "$count", t.bars.badge_text, 11.0, ui.FACE_SEMIBOLD, .Center)
 }
 
 fn draw_change_row(s: Workbench, at: ui.Rect, i: u64, mut p: Surface) {
@@ -238,13 +233,4 @@ fn draw_source(s: Workbench, side: ui.Rect, mut p: Surface) {
         }
     }
     if s.repo.view.graph_visible { draw_graph(s, area, bottom, mut p) }
-}
-
-fn git_label(t: Theme, code: str) -> u32 {
-    match code {
-        "!" => t.error
-        "A" | "U" => if t.light { 0x228945u32 } else { 0x73c991u32 }
-        "M" | "R" => if t.light { 0x895503u32 } else { 0xe2c08du32 }
-        "D" => t.error, _ => t.text
-    }
 }

@@ -1,0 +1,145 @@
+namespace bloodedit
+
+@derive(Copy)
+struct SemanticStyle {
+    color: u32 = UNSET_RGB
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    underline: Option<bool> = .None
+    strike: Option<bool> = .None
+}
+
+struct SemanticRule {
+    kind: str
+    mods: Vec<str> = []
+    language: str = ""
+    style: SemanticStyle = SemanticStyle {}
+}
+
+// The styles VS Code gives token types without a theme rule: the first scope
+// that the theme colors (tokenClassificationRegistry.ts). Server keywords keep
+// their grammar color, because extensions map them to their own scopes.
+const SEMANTIC_SCOPES: [(str, str); 32] = [
+    ("comment", "comment"), ("string", "string"), ("number", "constant.numeric"), ("regexp", "constant.regexp"),
+    ("operator", "keyword.operator"), ("namespace", "entity.name.namespace"), ("type", "entity.name.type support.type"),
+    ("struct", "entity.name.type.struct"), ("class", "entity.name.type.class support.class"),
+    ("interface", "entity.name.type.interface"), ("enum", "entity.name.type.enum"), ("typeParameter", "entity.name.type.parameter"),
+    ("function", "entity.name.function support.function"), ("method", "entity.name.function.member support.function"),
+    ("macro", "entity.name.function.preprocessor"), ("variable", "variable.other.readwrite entity.name.variable"),
+    ("parameter", "variable.parameter"), ("property", "variable.other.property"), ("enumMember", "variable.other.enummember"),
+    ("event", "variable.other.event"), ("decorator", "entity.name.decorator entity.name.function"),
+    ("variable.readonly", "variable.other.constant"), ("property.readonly", "variable.other.constant.property"),
+    ("type.defaultLibrary", "support.type"), ("class.defaultLibrary", "support.class"), ("interface.defaultLibrary", "support.class"),
+    ("variable.defaultLibrary", "support.variable support.other.variable"), ("variable.defaultLibrary.readonly", "support.constant"),
+    ("property.defaultLibrary", "support.variable.property"), ("property.defaultLibrary.readonly", "support.constant.property"),
+    ("function.defaultLibrary", "support.function"), ("member.defaultLibrary", "support.function")
+]
+
+fn SemanticRule.parse(selector: str) -> SemanticRule {
+    let (name, language) = if (try selector.rfind(":")).ok() is .Some(at) { (selector[0..at].clone(), selector[at + 1..].clone()) } else { (selector.clone(), "") }
+    let rule = SemanticRule { kind: "", language }
+    for part in name.split(".") {
+        if rule.kind.is_empty() { rule.kind = part.clone() } else { rule.mods.push(part.clone()) }
+    }
+    rule
+}
+
+fn SemanticStyle.fonts(mut style: SemanticStyle, names: str) {
+    style.bold = .Some(names.contains("bold"))
+    style.italic = .Some(names.contains("italic"))
+    style.underline = .Some(names.contains("underline"))
+    style.strike = .Some(names.contains("strikethrough"))
+}
+
+fn ScopeTheme.read_semantic(mut t: ScopeTheme, doc: std.json.Value, bg: u32) {
+    if field(doc, "semanticHighlighting").as_bool() ?? false { t.semantic = true }
+    let .Some(colors) = doc.get_view("semanticTokenColors") else { return }
+    let .Some(entries) = object_properties(colors.encode()) else { return }
+    for entry in entries.fields {
+        if t.rules.len() >= 1024 { break }
+        if entry.key.len() > 128 { continue }
+        let rule = SemanticRule.parse(entry.key)
+        if rule.kind.is_empty() { continue }
+        let value = field(colors, entry.key)
+        rule.style.color = css_rgb(value.as_str() ?? string_field(value, "foreground"), bg) ?? UNSET_RGB
+        if field(value, "fontStyle").as_str() is .Some(names) { rule.style.fonts(names) }
+        if field(value, "bold").as_bool() is .Some(on) { rule.style.bold = .Some(on) }
+        if field(value, "italic").as_bool() is .Some(on) { rule.style.italic = .Some(on) }
+        if field(value, "underline").as_bool() is .Some(on) { rule.style.underline = .Some(on) }
+        if field(value, "strikethrough").as_bool() is .Some(on) { rule.style.strike = .Some(on) }
+        t.rules.push(rule)
+    }
+}
+
+fn ScopeTheme.probe(t: ScopeTheme, scope: str) -> Option<SemanticStyle> {
+    let style = SemanticStyle {}
+    let foreground: u64 = 0
+    let font: u64 = 0
+    for rule in t.selectors {
+        if !rule.ancestors.is_empty() || !scope_prefix(scope, rule.target) { continue }
+        if rule.style.color != UNSET_RGB && rule.rank >= foreground { style.color = rule.style.color; foreground = rule.rank }
+        if rule.font && rule.rank >= font {
+            style.bold = .Some(rule.style.bold)
+            style.italic = .Some(rule.style.italic)
+            style.underline = .Some(rule.style.underline)
+            style.strike = .Some(rule.style.strike)
+            font = rule.rank
+        }
+    }
+    if foreground == 0 && font == 0 { return .None }
+    .Some(style)
+}
+
+fn ScopeTheme.complete_semantic(mut t: ScopeTheme) {
+    for entry in SEMANTIC_SCOPES {
+        let (selector, scopes) = entry
+        for scope in scopes.split(" ") {
+            let .Some(style) = t.probe(scope) else { continue }
+            let rule = SemanticRule.parse(selector)
+            rule.style = style
+            t.defaults.push(rule)
+            break
+        }
+    }
+}
+
+// Without a semantic theme the existing colors are only an approximation.
+fn ScopeTheme.has_semantic(t: ScopeTheme) -> bool { !t.selectors.is_empty() }
+
+fn SemanticSession.score(s: SemanticSession, rule: SemanticRule, kind: str, flags: u64, language: str) -> Option<u64> {
+    let score: u64 = 1
+    if !rule.language.is_empty() { if rule.language != language { return .None }; score += 10 }
+    if rule.kind == kind { score += 100 }
+    else if kind == "member" && rule.kind == "method" { score += 99 }
+    else if rule.kind != "*" { return .None }
+    for name in rule.mods { if !s.has(flags, name) { return .None } }
+    .Some(score + rule.mods.len() * 100)
+}
+
+// Theme rules win over every default for the properties that they set.
+fn SemanticSession.style(s: SemanticSession, t: ScopeTheme, mark: SemanticSpan, language: str) -> SemanticStyle {
+    let out = SemanticStyle {}
+    if mark.kind >= s.names.len() { return out }
+    let kind = s.names[mark.kind]
+    let best: [u64; 5] = [0, 0, 0, 0, 0]
+    for pass in 0..2u64 {
+        for rule in if pass == 0 { t.rules.view_of() } else { t.defaults.view_of() } {
+            let .Some(score) = s.score(rule, kind, mark.modifiers, language) else { continue }
+            if rule.style.color != UNSET_RGB && score >= best[0] { out.color = rule.style.color; best[0] = score }
+            if rule.style.bold.is_some() && score >= best[1] { out.bold = rule.style.bold; best[1] = score }
+            if rule.style.italic.is_some() && score >= best[2] { out.italic = rule.style.italic; best[2] = score }
+            if rule.style.underline.is_some() && score >= best[3] { out.underline = rule.style.underline; best[3] = score }
+            if rule.style.strike.is_some() && score >= best[4] { out.strike = rule.style.strike; best[4] = score }
+        }
+        for i in 0..best.len { if best[i] > 0 { best[i] = 1000000 } }
+    }
+    out
+}
+
+fn SemanticStyle.apply(style: SemanticStyle, mut run: InkSpan) {
+    if style.color != UNSET_RGB { run.ink = style.color }
+    if style.bold is .Some(on) { run.bold = on }
+    if style.italic is .Some(on) { run.italic = on }
+    if style.underline is .Some(on) { run.underline = on }
+    if style.strike is .Some(on) { run.strike = on }
+}

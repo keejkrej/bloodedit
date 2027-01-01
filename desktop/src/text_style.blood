@@ -1,0 +1,60 @@
+namespace bloodedit
+
+// Extra styling over the token colors of absolute byte range lo..hi.
+@derive(Copy)
+struct TextStyle {
+    lo: u64
+    hi: u64
+    ink: u32 = UNSET_RGB
+    fade: u32 = 255
+    underline: bool = false
+    strike: bool = false
+}
+
+fn restyle(mut runs: Vec<InkSpan>, lo: u64, hi: u64, style: TextStyle, background: u32) {
+    if hi <= lo { return }
+    let result: Vec<InkSpan> = []
+    for run in runs {
+        if run.hi <= lo || run.lo >= hi { result.push(run); continue }
+        let a = std.num.max(run.lo, lo)
+        let z = std.num.min(run.hi, hi)
+        if run.lo < a { let left = run; left.hi = a; result.push(left) }
+        let middle = run
+        middle.lo = a
+        middle.hi = z
+        if style.ink != UNSET_RGB { middle.ink = style.ink }
+        if style.fade != 255 { middle.ink = mix_rgb(middle.ink, background, style.fade) }
+        if style.underline { middle.underline = true }
+        if style.strike { middle.strike = true }
+        // Blank runs are skipped when painting, but a line crosses them.
+        if middle.kind == .Space && (style.underline || style.strike) && run.lo == a && run.hi == z { middle.kind = .Plain }
+        result.push(middle)
+        if z < run.hi { let right = run; right.lo = z; result.push(right) }
+    }
+    runs = move result
+}
+
+fn apply_styles(styles: [TextStyle], start: u64, text: str, background: u32, mut runs: Vec<InkSpan>) {
+    let end = start + text.len()
+    for style in styles {
+        if style.hi <= start || style.lo >= end { continue }
+        let lo = std.num.max(style.lo, start) - start
+        let hi = std.num.min(style.hi, end) - start
+        // A provider range that splits a character is ignored.
+        if !text.is_char_boundary(lo) || !text.is_char_boundary(hi) { continue }
+        restyle(mut runs, lo, hi, style, background)
+    }
+}
+
+test "text styles split token runs without changing the text they cover" {
+    let runs: Vec<InkSpan> = [InkSpan { lo: 0, hi: 5, ink: 0xffffff, kind: .Plain }, InkSpan { lo: 5, hi: 6, ink: 0, kind: .Space },
+        InkSpan { lo: 6, hi: 9, ink: 0xff0000, kind: .Keyword }]
+    let styles: Vec<TextStyle> = [TextStyle { lo: 12, hi: 17, fade: 0, strike: true }]
+    apply_styles(styles, 10, "abcde fgh", 0x000000, mut runs)
+    assert runs.len() == 5 && runs[0].hi == 2 && runs[1].lo == 2 && runs[1].hi == 5 && runs[1].ink == 0
+    assert runs[1].strike && runs[2].strike && runs[2].kind == .Plain && runs[3].hi == 7 && !runs[4].strike && runs[4].ink == 0xff0000
+    let split: Vec<TextStyle> = [TextStyle { lo: 1, hi: 2, underline: true }]
+    let whole: Vec<InkSpan> = [InkSpan { lo: 0, hi: 2, ink: 0, kind: .Plain }]
+    apply_styles(split, 0, "é", 0, mut whole)
+    assert whole.len() == 1 && !whole[0].underline
+}

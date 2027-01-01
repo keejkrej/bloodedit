@@ -1,0 +1,35 @@
+namespace bloodedit
+
+fn python_program(dir: str) -> str needs { std.sys.Fs } {
+    for name in ["Scripts/python.exe", "bin/python3", "bin/python"] {
+        let file = clean(join(dir, name))
+        if (try std.sys.Fs.stat(file)).ok() is .Some(st) && st.kind == .File { return move file }
+    }
+    ""
+}
+
+fn virtual_environment(dir: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(join(dir, "pyvenv.cfg")) ?? false) { return "" }
+    python_program(dir)
+}
+
+// Pyright runs this program to find installed packages. The order follows the
+// Python extension: an explicit setting, an environment in the folder, then
+// the environment Bloodedit was started from. Empty means that Pyright uses
+// its own setting or the `python` on PATH.
+fn Workbench.python_interpreter(s: Workbench, root: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let chosen = s.section_settings(root, "python.pythonPath").as_str() ?? ""
+    if !chosen.is_empty() && chosen != "python" && chosen != "python3" { return "" }
+    let preferred = expand_settings(s.section_settings(root, "python.defaultInterpreterPath"), root).as_str() ?? ""
+    if !preferred.is_empty() && preferred != "python" && preferred != "python3" {
+        let file = if std.path.is_abs_in(std.path.host_flavor(), preferred) { clean(preferred) } else { clean(join(root, preferred)) }
+        if (try std.sys.Fs.stat(file)).ok() is .Some(st) && st.kind == .Dir { return python_program(file) }
+        return move file
+    }
+    for name in [".venv", "venv"] {
+        let program = virtual_environment(join(root, name))
+        if !program.is_empty() { return move program }
+    }
+    let active = std.sys.Env.var("VIRTUAL_ENV") ?? ""
+    if active.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), active) { "" } else { python_program(clean(active)) }
+}

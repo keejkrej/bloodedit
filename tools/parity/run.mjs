@@ -3,6 +3,7 @@
 import { buildSync } from 'esbuild';
 import { foldChecks } from './folds.mjs';
 import { mergeChecks } from './merge-api.mjs';
+import { wordChecks } from './words.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -28,13 +29,17 @@ const result = buildSync({
       "export { computeRanges } from '../contrib/folding/browser/indentRangeProvider.ts';",
       "export { DragAndDropCommand } from '../contrib/dnd/browser/dragAndDropCommand.ts';",
       "export { BlockCommentCommand } from '../contrib/comment/browser/blockCommentCommand.ts';",
+      "export { Position } from './core/position.ts';",
+      "export { WordOperations } from './cursor/cursorWordOperations.ts';",
+      "export { getMapForWordSeparators } from './core/wordCharacterClassifier.ts';",
     ].join('\n'),
   },
   alias: { vscode: path.join(here,'merge-api.mjs') },
   bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22',
   tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
 });
-const { GuidesTextModelPart, computeRanges, MergeConflictParser, PieceTreeTextBufferBuilder, DefaultEndOfLine, Range, Selection, DragAndDropCommand, BlockCommentCommand, guessIndentation, buildReplaceStringWithCasePreserved } =
+const { GuidesTextModelPart, computeRanges, MergeConflictParser, PieceTreeTextBufferBuilder, DefaultEndOfLine, Range, Selection, DragAndDropCommand, BlockCommentCommand, guessIndentation, buildReplaceStringWithCasePreserved,
+  Position, WordOperations, getMapForWordSeparators } =
   await import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64'));
 
 let seed = 0x4e6f7465;
@@ -202,9 +207,10 @@ for(const text of ['ABcd', 'a\nb\nc', '1α🙂\nxy', 'A\n\nB\te', 'a\r\nb\r\ncd'
     }
   }
 }
+const words = wordChecks(WordOperations, {getMapForWordSeparators}, Position, Selection);
 console.log('Code OSS', revision.stdout.trim());
 const checked = spawnSync(exe, [], {
-  input: JSON.stringify({traces,cases,blocks,drags,folds:foldChecks(computeRanges,GuidesTextModelPart),merges:mergeChecks(MergeConflictParser)}), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+  input: JSON.stringify({traces,cases,blocks,drags,words:words.checks,word_drags:words.drags,folds:foldChecks(computeRanges,GuidesTextModelPart),merges:mergeChecks(MergeConflictParser)}), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true,
 });
 if (checked.error) throw checked.error;
 process.stdout.write(checked.stdout);

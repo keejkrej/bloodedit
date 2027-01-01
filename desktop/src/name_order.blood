@@ -1,0 +1,88 @@
+namespace bloodedit
+
+// File names sort the way VS Code's compareFileNamesDefault sorts them: a
+// numeric, case-insensitive collation, then accents, then lower case first,
+// then the shorter spelling of an equal number (comparers.ts, MIT).
+const NAME_PUNCTUATION: str = " _-,;:!?.'\"()[]{}@*/\\&#%\x60^+<=>|~$$"
+const LATIN_BASES: str = "aaaaaaaceeeeiiiidnooooo*ouuuuytsaaaaaaaceeeeiiiidnooooo/ouuuuyty"
+
+@derive(Copy)
+struct NameUnit { rank: u32, accent: u32 = 0, upper: bool = false, bytes: u64 = 1 }
+
+fn name_unit(name: str, at: u64) -> NameUnit {
+    let b = name.byte(at)
+    if std.text.is_ascii_alpha(b) {
+        return NameUnit { rank: 200 + std.text.ascii_lower(b).to_u32(), upper: std.text.is_ascii_upper(b) }
+    }
+    if std.text.is_ascii_digit(b) { return NameUnit { rank: 100 + b.to_u32() } }
+    if b < 128 {
+        for i in 0..NAME_PUNCTUATION.len {
+            if NAME_PUNCTUATION.byte(i) == b { return NameUnit { rank: 1 + i.to_u32() } }
+        }
+        return NameUnit { rank: 0 }
+    }
+    let scalar = std.text.scalar_at(name, at)
+    let bytes = std.text.scalar_len(b)
+    if scalar >= 192 && scalar < 256 {
+        let base = LATIN_BASES.byte((scalar - 192).to_u64())
+        return NameUnit { rank: 200 + base.to_u32(), accent: if scalar < 224 { scalar + 32 } else { scalar }, upper: scalar < 224, bytes }
+    }
+    let lower = std.text.scalar_at(std.text.lower(name[at..at + bytes]), 0)
+    NameUnit { rank: 400 + lower, upper: lower != scalar, bytes }
+}
+
+fn digit_run(name: str, at: u64) -> (u64, u64) {
+    let end = at
+    while end < name.len() && std.text.is_ascii_digit(name.byte(end)) { end += 1 }
+    let start = at
+    while start + 1 < end && name.byte(start) == 48 { start += 1 }
+    (start, end)
+}
+
+fn compare_names(a: str, b: str) -> Ordering {
+    let accent: Ordering = .Equal
+    let case: Ordering = .Equal
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        if std.text.is_ascii_digit(a.byte(i)) && std.text.is_ascii_digit(b.byte(j)) {
+            let (from, end) = digit_run(a, i)
+            let (other, stop) = digit_run(b, j)
+            if end - from != stop - other { return (end - from).cmp(stop - other) }
+            for k in 0..end - from {
+                let order = a.byte(from + k).cmp(b.byte(other + k))
+                if order != .Equal { return order }
+            }
+            i = end
+            j = stop
+            continue
+        }
+        let x = name_unit(a, i)
+        let y = name_unit(b, j)
+        if x.rank != y.rank { return x.rank.cmp(y.rank) }
+        if accent == .Equal { accent = x.accent.cmp(y.accent) }
+        if case == .Equal && x.upper != y.upper { case = if y.upper { .Less } else { .Greater } }
+        i += x.bytes
+        j += y.bytes
+    }
+    if i < a.len() { return .Greater }
+    if j < b.len() { return .Less }
+    if accent != .Equal { return accent }
+    if case != .Equal { return case }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    a.cmp(b)
+}
+
+test "file names sort like VS Code: numbers by value, punctuation first, then case and accents" {
+    let names: Vec<str> = ["file10.ts", "file2.ts", "File2.ts", "file02.ts", "file1.ts", ".gitignore", "_a", "-a", "README.md", "readme.md",
+        "a b", "ab", "a-b", "a_b", "a.b", "A.ts", "a.ts", "B.ts", "b.ts", "émile", "emile", "Emile", "zed", "[id].ts", "(x)", "@types", "#x",
+        "$$x", "~x", "1.txt", "10.txt", "9.txt", "a1b", "a01b", "a01c", "file.test.ts", "file.ts", "file-a.ts", "file_a.ts", "fileA.ts",
+        "+page.svelte", "ñ", "n", "o", "Ω", "я"]
+    names.sort_by(|a: str, b: str| -> Ordering { compare_names(a, b) })
+    // Recorded from Intl.Collator("en", { numeric: true }), shorter names first on a tie.
+    let expected: Vec<str> = ["_a", "-a", ".gitignore", "(x)", "[id].ts", "@types", "#x", "+page.svelte", "~x", "$$x", "1.txt", "9.txt", "10.txt",
+        "a b", "a_b", "a-b", "a.b", "a.ts", "A.ts", "a1b", "a01b", "a01c", "ab", "b.ts", "B.ts", "emile", "Emile", "émile",
+        "file_a.ts", "file-a.ts", "file.test.ts", "file.ts", "file1.ts", "file2.ts", "file02.ts", "File2.ts", "file10.ts", "fileA.ts",
+        "n", "ñ", "o", "readme.md", "README.md", "zed", "Ω", "я"]
+    for i in 0..expected.len() { assert names[i] == expected[i] }
+}

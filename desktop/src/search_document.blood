@@ -258,7 +258,7 @@ fn Workbench.pump_searches(mut s: Workbench) needs { std.sys.Fs } {
     s.tabs[i].top = 1
     s.tabs[i].left = 0
     s.tabs[i].sub = 0
-    if s.active == i { s.hits.clear(); if is_find(s.mode) { s.update_find(false) } }
+    if s.active == i { s.hits.clear(); if s.find_visible() { s.update_find(false) } }
     if job.clipped { s.notice("The search preview reached its size limit.") }
 }
 
@@ -296,6 +296,6 @@ fn Workbench.follow_search_link(mut s: Workbench, at: u64, aside: bool) -> bool 
         s.tabs[i].model.select(editor.Selection.at(cursor))
     }
     if aside && s.split.is_none() && i != origin { s.create_group(origin, true) }
-    s.reveal()
+    s.reveal_with(.Center)
     true
 }

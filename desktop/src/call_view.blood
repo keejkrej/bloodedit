@@ -1,0 +1,323 @@
+namespace bloodedit
+
+// The same call tree in two places. The side view opens every row in the
+// editor. The peek previews the selected calls and only leaves on demand.
+fn Workbench.swap_calls(mut s: Workbench, peek: bool, move tree: CallTree) -> CallTree {
+    if peek { std.mem.replace(mut s.peek.calls, move tree) } else { std.mem.replace(mut s.refs.calls, move tree) }
+}
+
+fn call_capacity(h: f32) -> u64 { std.num.max(1u64, (std.f32.max(1.0, h) / ROW).to_u64()) }
+
+fn Workbench.call_rows(s: Workbench, peek: bool) -> u64 {
+    if peek { call_capacity(s.peek_capacity(s.dimensions()).to_f32() * s.dimensions().line_h) }
+    else { reference_capacity(s.dimensions().sidebar) }
+}
+
+fn Workbench.calls_prepared(mut s: Workbench, peek: bool, result: std.json.Value) needs { std.sys.Fs } {
+    let tree = s.swap_calls(peek, CallTree {})
+    tree.prepare(result)
+    tree.root = s.ls.root.clone()
+    tree.language = s.ls.language.clone()
+    for i in 0..tree.nodes.len() { tree.nodes[i].stamp = s.text_version(tree.nodes[i].path) }
+    let empty = tree.roots.is_empty()
+    if empty { tree.note = "No results" }
+    tree.settle = !empty
+    let _ = s.swap_calls(peek, move tree)
+    if !peek { s.refs.waiting = false }
+    if !empty { s.open_call(peek, 0, true) }
+}
+
+fn Workbench.calls_received(mut s: Workbench, peek: bool, node: u64, result: std.json.Value) needs { std.sys.Fs } {
+    let tree = s.swap_calls(peek, CallTree {})
+    let before = tree.nodes.len()
+    let full = tree.full
+    tree.grow(node, result)
+    for i in before..tree.nodes.len() { tree.nodes[i].stamp = s.text_version(tree.nodes[i].path) }
+    let cut = tree.full && !full
+    let first = tree.settle && node == 0
+    if first {
+        tree.settle = false
+        let children = tree.nodes[0].children
+        if children.is_empty() {
+            let name = tree.nodes[0].name
+            tree.note = if tree.outgoing { "No calls from '$name'" } else { "No callers of '$name'" }
+        } else if peek { let child = children[0]; tree.select(child) }
+    }
+    let quiet = tree.note.is_empty()
+    let row = tree.cursor
+    let _ = s.swap_calls(peek, move tree)
+    if cut { s.notice("The call hierarchy is limited to $CALL_NODES entries.") }
+    if peek && first && quiet { s.preview_call(row) }
+}
+
+// Servers look an item up by its position. Do not send a position that an
+// edit has moved onto something else.
+fn Workbench.call_moved(s: Workbench, node: CallNode) -> bool {
+    let .Some(i) = s.peek_tab(node.path) else { return false }
+    let tab = s.tabs[i]
+    if tab.model.version + 1 == node.stamp || !editor.identifier(node.name) { return false }
+    tab.model.buffer.position(tab.model.buffer.offset(node.pos)) != node.pos || tab.word(tab.model.buffer.offset(node.pos)) != node.name
+}
+
+fn Workbench.open_call(mut s: Workbench, peek: bool, n: u64, open: bool) {
+    let tree = s.swap_calls(peek, CallTree {})
+    if n >= tree.nodes.len() { let _ = s.swap_calls(peek, move tree); return }
+    let moved = open && tree.nodes[n].branch == .Fresh && s.call_moved(tree.nodes[n])
+    let request: Option<TreeRequest> = .None
+    if !moved && tree.set_open(n, open) {
+        request = .Some(TreeRequest { task: if tree.outgoing { .Callees } else { .Callers }, peek, ticket: tree.ticket, node: n,
+            anchor: SymbolAnchor { path: tree.nodes[n].path.clone() }, wire: tree.nodes[n].wire.clone(),
+            root: tree.root.clone(), language: tree.language.clone() })
+    }
+    let _ = s.swap_calls(peek, move tree)
+    if moved { s.notice("The file changed. Refresh the call hierarchy to continue."); return }
+    let .Some(r) = move request else { return }
+    let served = s.ls.owns(r) || (for c in s.services.parked { if c.owns(r) { break true } } else { false })
+    if served { s.trees.push(move r) } else { s.tree_failed(r, "The language server is no longer running.") }
+}
+
+fn Workbench.turn_calls(mut s: Workbench, peek: bool, outgoing: bool) needs { std.sys.Fs } {
+    s.drop_trees(peek)
+    let ticket = s.next_ticket()
+    let tree = s.swap_calls(peek, CallTree {})
+    tree.ticket = ticket
+    tree.turn(outgoing)
+    let ready = !tree.roots.is_empty()
+    tree.settle = ready
+    let _ = s.swap_calls(peek, move tree)
+    if peek {
+        s.peek_outgoing = outgoing
+        s.choices.clear()
+        s.selected = 0
+    } else { s.refs.ticket = ticket }
+    if ready { s.open_call(peek, 0, true) }
+    else if peek { let anchor = s.peek.calls_from.clone(); s.request_calls(anchor) }
+    else { s.refresh_references() }
+}
+
+fn Workbench.request_calls(mut s: Workbench, anchor: SymbolAnchor) {
+    let ticket = s.next_ticket()
+    let language = s.path_language(anchor.path)
+    let root = s.search_root(anchor.path)
+    s.peek.calls = CallTree { active: true, waiting: true, outgoing: s.peek_outgoing, ticket }
+    s.trees.push(TreeRequest { task: .Prepare, peek: true, ticket, root: move root, language: move language, anchor: anchor.clone() })
+}
+
+fn Workbench.start_call_peek(mut s: Workbench) needs { std.sys.Fs } {
+    s.cancel()
+    s.focus_tree = false
+    s.reveal()
+    s.peek = LocationPeek { anchor: s.tabs[s.active].model.caret() }
+    s.peek.calls.active = true
+    s.mode = .References
+    s.selected = 0
+    s.place_peek()
+}
+
+fn Workbench.peek_calls(mut s: Workbench) needs { std.sys.Fs } {
+    let anchor = s.cursor_anchor() ?? { s.notice("Open a saved source file first."); return }
+    if s.tree_service(anchor.path, .CallHierarchy) != .Some(true) {
+        s.notice("Start a language server that supports call hierarchies.")
+        return
+    }
+    s.start_call_peek()
+    s.peek.calls_from = anchor.clone()
+    s.request_calls(anchor)
+}
+
+// Continue from the selected function, in the editor that contains it.
+fn Workbench.refocus_calls(mut s: Workbench) needs { std.sys.Fs } {
+    let tree = std.mem.replace(mut s.peek.calls, CallTree {})
+    if tree.rows.is_empty() { s.peek.calls = move tree; return }
+    let node = tree.nodes[tree.rows[tree.cursor]].clone()
+    s.cancel()
+    s.jump(Choice { title: "", path: node.path.clone(), pos: node.pos })
+    if !s.has_file() || !same_path(s.tabs[s.active].path, node.path) { return }
+    s.start_call_peek()
+    s.peek.calls_from = SymbolAnchor { word: s.tabs[s.active].word(s.tabs[s.active].model.caret()), path: node.path.clone(), pos: node.pos }
+    let ticket = s.next_ticket()
+    node.parent = .None
+    node.depth = 0
+    s.peek.calls = CallTree { active: true, outgoing: tree.outgoing, ticket, root: tree.root.clone(), language: tree.language.clone(), nodes: [node.clone()], roots: [0] }
+    s.turn_calls(true, tree.outgoing)
+}
+
+fn Workbench.preview_call(mut s: Workbench, row: u64) needs { std.sys.Fs } {
+    if row >= s.peek.calls.rows.len() { return }
+    s.peek.calls.cursor = row
+    let list = s.peek.calls.preview(s.peek.calls.rows[row])
+    let first = list[0].pos.line
+    let last = list[list.len() - 1].pos.line
+    s.peek.groups = [PeekGroup { file: list[0].path.clone(), start: 0, count: list.len(), open: true }]
+    s.peek.selected_group = 0
+    s.choices = move list
+    s.show_location(0)
+    let size = s.peek_capacity(s.dimensions())
+    if last - first < size { s.peek.first = std.num.max(1u64, (first + (last - first) / 2).saturating_sub(size / 2)) }
+    let visible = s.call_rows(true)
+    s.peek.calls.keep_visible(visible)
+}
+
+fn Workbench.follow_call(mut s: Workbench, row: u64, aside: bool) needs { std.sys.Fs } {
+    if row >= s.peek.calls.rows.len() { return }
+    let node = s.peek.calls.nodes[s.peek.calls.rows[row]].clone()
+    s.choices = [Choice { title: node.name.clone(), path: node.path.clone(), pos: node.pos, highlight: node.length }]
+    s.selected = 0
+    s.follow_location(aside)
+}
+
+fn Workbench.call_peek_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    if shortcut(key, mods) == .PeekCalls { let next = !s.peek.calls.outgoing; s.turn_calls(true, next); return true }
+    if key == .Enter {
+        if mods.shift { s.refocus_calls() }
+        else { let row = s.peek.calls.cursor; s.follow_call(row, mods.cmd || mods.opt) }
+        return true
+    }
+    if mods.cmd || mods.opt || mods.shift { return false }
+    match s.peek.calls.travel(key, s.call_rows(true)) {
+        .Ignored => return false
+        .Open(n) => s.open_call(true, n, true)
+        .Close(n) => s.open_call(true, n, false)
+        .Moved => { let row = s.peek.calls.cursor; s.preview_call(row) }
+    }
+    true
+}
+
+fn Workbench.call_peek_pointer(mut s: Workbench, action: Action, clicks: u32, mods: ui.Mods) needs { std.sys.Fs } {
+    match action {
+        .CallRow(row) => {
+            s.preview_call(row)
+            if clicks > 1 || mods.cmd || mods.opt { s.follow_call(row, mods.cmd || mods.opt) }
+        }
+        .CallToggle(row) => if row < s.peek.calls.rows.len() {
+            let n = s.peek.calls.rows[row]
+            let open = !s.peek.calls.nodes[n].open
+            s.open_call(true, n, open)
+        }
+        .CallDirection(outgoing) => s.turn_calls(true, outgoing)
+        .PeekSource(line) => if clicks > 1 && s.selected < s.choices.len() { s.follow_location(mods.cmd || mods.opt, line) }
+        .PeekHeight | .PeekDivider => s.drag = action
+        .Dismiss => s.cancel()
+        _ => {}
+    }
+}
+
+fn Workbench.call_command(mut s: Workbench, a: Action) needs { std.sys.Fs } {
+    match a {
+        .PeekCalls => s.peek_calls()
+        .CallDirection(outgoing) => if s.refs.kind == .Calls { s.turn_calls(false, outgoing) }
+        .CallRow(row) => s.visit_call(row, false)
+        .CallToggle(row) => if row < s.refs.calls.rows.len() {
+            let n = s.refs.calls.rows[row]
+            let open = !s.refs.calls.nodes[n].open
+            s.refs.calls.cursor = row
+            s.refs.focus = true
+            s.open_call(false, n, open)
+        }
+        .DismissCall(row) => if row < s.refs.calls.rows.len() { let n = s.refs.calls.rows[row]; s.refs.calls.dismiss(n); s.refs.focus = true }
+        _ => {}
+    }
+}
+
+fn Workbench.visit_call(mut s: Workbench, row: u64, aside: bool) needs { std.sys.Fs } {
+    if row >= s.refs.calls.rows.len() { return }
+    s.refs.calls.cursor = row
+    s.refs.focus = false
+    let place = s.refs.calls.place(s.refs.calls.rows[row])
+    if aside { s.show_beside(place) } else { s.jump(place) }
+}
+
+fn Workbench.call_side_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs } {
+    if !s.refs.focus { return false }
+    if key == .Escape { s.refs.focus = false; return true }
+    if key == .Enter { let row = s.refs.calls.cursor; s.visit_call(row, mods.cmd); return true }
+    if mods.cmd || mods.opt || mods.shift { return false }
+    let visible = s.call_rows(false)
+    match s.refs.calls.travel(key, visible) {
+        .Ignored => return false
+        .Open(n) => s.open_call(false, n, true)
+        .Close(n) => s.open_call(false, n, false)
+        .Moved => {}
+    }
+    s.refs.calls.keep_visible(visible)
+    true
+}
+
+fn CallTree.title(t: CallTree) -> str {
+    if t.waiting { return "Loading..." }
+    if t.roots.is_empty() { return "" }
+    let name = t.nodes[t.roots[0]].name
+    if t.outgoing { "Calls from '$name'" } else { "Callers of '$name'" }
+}
+
+// VS Code's peek shows the direction to switch to, and its References view
+// the current one.
+fn call_switch(t: CallTree, at: ui.Rect, side: bool, mut p: Surface) {
+    p.button(at, if t.outgoing == side { "call-outgoing" } else { "call-incoming" }, .CallDirection(!t.outgoing))
+}
+
+fn draw_calls(tree: CallTree, area: ui.Rect, focus: bool, side: bool, mut p: Surface) {
+    let t = p.t
+    let last = std.num.min(tree.rows.len(), tree.top + call_capacity(area.h))
+    for j in tree.top..last {
+        let node = tree.nodes[tree.rows[j]]
+        let y = area.y + ROW * (j - tree.top).to_f32()
+        let at = rect(area.x, y, area.w, ROW)
+        let over = p.hover == .CallRow(j) || p.hover == .CallToggle(j) || p.hover == .DismissCall(j)
+        if j == tree.cursor {
+            if side { p.box(at, t.selected, 4.0, if focus { t.focus } else { 0 }) }
+            else { p.box(at, if t.light { 0xd9ecff } else { 0x1d2b31 }, 4.0, t.focus) }
+        } else if over { p.box(at, t.hover, 4.0) }
+        p.target(at, .CallRow(j))
+        let x = area.x + 6.0 + std.f32.min(area.w * 0.5, 8.0 * node.depth.to_f32())
+        if node.branch != .Ready || !node.children.is_empty() {
+            p.button(rect(x, y, 17.0, ROW), if node.branch == .Loading { "sync" } else if node.open { "chevron-down" } else { "chevron-right" }, .CallToggle(j), 14.0)
+        }
+        p.icon(rect(x + 19.0, y, 17.0, ROW), symbol_icon(node.kind), symbol_color(t, node.kind))
+        let edge = area.x + area.w - if side && over { 27.0f32 } else { 6.0f32 }
+        let measured = if node.width > 0.0 { node.width } else { editor.display_width(node.name, 4).to_f32() * 6.4 }
+        let width = std.f32.min(measured + 2.0, std.f32.max(0.0, edge - x - 41.0))
+        p.text(rect(x + 41.0, y, width, ROW), node.name, t.text)
+        p.text(rect(x + 47.0 + width, y, edge - x - 47.0 - width, ROW), node.detail, t.secondary, 11.7)
+        if side && over { p.button(rect(edge + 1.0, y, 21.0, ROW), "close", .DismissCall(j), 15.0) }
+    }
+}
+
+fn CallTree.measure(mut tree: CallTree, mut meter: TextMeter, rows: u64) -> bool needs { ui.WindowHost } {
+    let changed = false
+    for i in tree.top..std.num.min(tree.rows.len(), tree.top + rows) {
+        let n = tree.rows[i]
+        if tree.nodes[n].width > 0.0 { continue }
+        tree.nodes[n].width = std.f32.max(1.0, meter.measure(tree.nodes[n].name, 13.0, ui.FACE_REGULAR))
+        changed = true
+    }
+    changed
+}
+
+fn draw_call_peek(s: Workbench, l: Layout, mut p: Surface) {
+    let t = p.t
+    let tree = s.peek.calls
+    let zone = s.location_zone(l)
+    let r = zone.box
+    let hh = zone.header
+    let split = s.peek_divider(r)
+    peek_frame(l, r, hh, mut p)
+    p.text(rect(r.x + 20.0, r.y, r.w - 80.0, hh), tree.title(), t.text)
+    if !tree.waiting && !tree.roots.is_empty() { call_switch(tree, rect(r.x + r.w - 49.0, r.y + 1.0, 22.0, hh - 2.0), false, mut p) }
+    p.button(rect(r.x + r.w - 24.0, r.y + 1.0, 22.0, hh - 2.0), "close", .Dismiss)
+    let area = rect(r.x, r.y + hh, split - r.x, r.h - hh - 1.0)
+    p.target(rect(r.x, r.y + r.h - 3.0, r.w, 7.0), .PeekHeight)
+    if !tree.note.is_empty() {
+        p.text(rect(r.x, area.y, r.w, area.h), tree.note, t.text, 13.0, ui.FACE_REGULAR, .Center)
+        return
+    }
+    if s.selected < s.choices.len() {
+        if s.peek_tab(s.choices[s.selected].path) is .Some(i) { paint_location(s, s.tabs[i], area, l, mut p) }
+        else if s.peek.display is .Some(tab) { paint_location(s, tab, area, l, mut p) }
+        else { p.text(rect(area.x + 15.0, area.y + 8.0, area.w - 30.0, ROW), s.peek.error, t.secondary) }
+    }
+    if tree.waiting { return }
+    draw_calls(tree, rect(split + 1.0, area.y + 1.0, r.x + r.w - split - 2.0, area.h - 2.0), true, false, mut p)
+    p.box(rect(split, area.y, 1.0, area.h), if s.drag == .PeekDivider { t.focus } else { t.edge })
+    p.target(rect(split - 3.0, area.y, 7.0, area.h), .PeekDivider)
+}

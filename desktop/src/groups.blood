@@ -135,7 +135,7 @@ fn Workbench.focus_group(mut s: Workbench, right: bool) needs { std.sys.Fs } {
 }
 
 fn Workbench.transfer_editor(mut s: Workbench, right: bool) {
-    if !s.has_file() || s.welcome || s.in_diff() { return }
+    if !s.has_file() || s.welcome { return }
     let index = s.active
     if s.split.is_none() {
         let other = s.group_neighbor(index, s.right) ?? return

@@ -1,0 +1,196 @@
+namespace bloodedit
+
+const NO_INDENT: u64 = 1000000000
+
+struct PairScan { lexer: syntax.Lexer, stack: Vec<Delimiter> = [], line: u64 = 1 }
+
+fn Tab.scan_pairs(mut tab: Tab, lang: str, report: bool) {
+    let scan = PairScan { lexer: syntax.start(lang) }
+    tab.scan_lines(mut scan.lexer, mut scan.stack, mut scan.line, tab.model.buffer.len(), report)
+    if !report { return }
+    for entry in scan.stack {
+        if tab.issues.len() >= 100 { break }
+        tab.issues.push(Issue {
+            text: "Missing closing '${glyph(entry.close.to_u32())}'."
+            pos: tab.model.buffer.position(entry.at)
+        })
+    }
+}
+
+fn Tab.step_pairs(mut tab: Tab, bytes: u64) {
+    let .Some(scan) = std.mem.replace(mut tab.pair_scan, .None) else { return }
+    tab.scan_lines(mut scan.lexer, mut scan.stack, mut scan.line, bytes, false)
+    if scan.line <= tab.model.buffer.lines() { tab.pair_scan = .Some(move scan) }
+}
+
+/// Continue with the first large document that is not scanned to its end.
+fn Workbench.step_pairs(mut s: Workbench) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].pair_scan.is_some() { s.tabs[i].step_pairs(65536); return }
+    }
+}
+
+// Bracket pairs in closing order, so an inner pair always precedes the pair
+// around it. Unmatched brackets become problems unless the caller reports its own.
+priv fn Tab.scan_lines(mut tab: Tab, mut lexer: syntax.Lexer, mut stack: Vec<Delimiter>, mut next: u64, bytes: u64, report: bool) {
+    let spans: Vec<syntax.Span> = []
+    let limit = tab.model.buffer.start(next) + bytes
+    while next <= tab.model.buffer.lines() {
+        let start = tab.model.buffer.start(next)
+        if start > limit { return }
+        let line = tab.model.buffer.line(next)
+        next += 1
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        if !stack.is_empty() {
+            let prefix = editor.indentation(line)
+            if prefix < line.len() {
+                let last = stack.len() - 1
+                stack[last].indent = std.num.min(stack[last].indent, editor.display_width(line[0..prefix], tab.model.tab_size))
+            }
+        }
+        for span in spans {
+            if span.tone == .Comment || span.tone == .StringLit { continue }
+            for j in span.start..span.end {
+                let b = line.byte(j)
+                if b == 40 || b == 91 || b == 123 {
+                    stack.push(Delimiter { close: if b == 40 { 41 } else { b + 2 }, at: start + j })
+                } else if b == 41 || b == 93 || b == 125 {
+                    if stack.is_empty() || stack[stack.len() - 1].close != b {
+                        if !report { continue }
+                        tab.issues.push(Issue { text: "Unexpected '${glyph(b.to_u32())}'.", pos: tab.model.buffer.position(start + j) })
+                        if tab.issues.len() == 100 { return }
+                    } else if (try stack.pop()).ok() is .Some(open) {
+                        let depth = stack.len()
+                        if depth > 0 { stack[depth - 1].indent = std.num.min(stack[depth - 1].indent, open.indent) }
+                        tab.pairs.push(Pair { open: open.at, close: start + j, depth, indent: open.indent })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Tab.enclosing_pair(tab: Tab, at: u64) -> Option<Pair> {
+    for pair in tab.pairs { if pair.open < at && at <= pair.close { return .Some(pair) } }
+    .None
+}
+
+// One multi-line pair as it is drawn, resolved once per viewport.
+@derive(Copy)
+struct PairGuide {
+    first: u64
+    last: u64
+    col: u64
+    open: u64
+    close: u64
+    level: u64
+    active: bool
+    level_line: bool
+    // Text before the closing bracket puts the line under it.
+    below: bool
+}
+
+fn Tab.pair_guides(tab: Tab, o: Options, caret: u64, first: u64, last: u64) -> Vec<PairGuide> {
+    let result: Vec<PairGuide> = []
+    if o.bracket_guides == 2 { return move result }
+    let b = tab.model.buffer
+    let lo = b.start(first)
+    let hi = b.end(last)
+    let current = tab.enclosing_pair(caret)
+    for pair in tab.pairs {
+        if pair.close < lo || pair.open > hi { continue }
+        let active = if current is .Some(near) { near.open == pair.open } else { false }
+        if !active && o.bracket_guides == 1 { continue }
+        let top = b.line_at(pair.open)
+        let bottom = b.line_at(pair.close)
+        let level_line = o.bracket_lines == 0 || (o.bracket_lines == 1 && active)
+        if top == bottom && !level_line { continue }
+        let open = tab.model.visual(pair.open)
+        let close = tab.model.visual(pair.close)
+        let col = if top == bottom { open + 1 } else { std.num.min(pair.indent, std.num.min(open, close)) }
+        let below = top == bottom || editor.indentation(b.slice(b.start(bottom), pair.close)) < pair.close - b.start(bottom)
+        result.push(PairGuide { first: top, last: bottom, col, open, close, level: pair.depth,
+            active: active && o.active_pair_guide, level_line, below })
+        if result.len() == 2000 { break }
+    }
+    move result
+}
+
+fn guided(guides: [PairGuide], line: u64) -> bool {
+    for g in guides {
+        if line < g.first || line > g.last { continue }
+        if line == g.first && g.first != g.last { if g.level_line && g.open > g.col { return true } }
+        else if line < g.last || g.below || (g.level_line && g.close > g.col) { return true }
+    }
+    false
+}
+
+fn draw_pair_guides(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, guides: [PairGuide]) {
+    let right = l.content.x + l.content.w
+    // Outer pairs come last; painting them first keeps inner guides on top.
+    // A vertical line starts below the line with the opening bracket.
+    for k in 0..guides.len() {
+        let g = guides[guides.len() - k - 1]
+        if row.line < g.first || row.line > g.last { continue }
+        let color = bracket_color(p.t, g.level)
+        let ink = if g.active { color } else { mix_rgb(color, p.t.editor, 77) }
+        if row.line > g.first && (row.line < g.last || g.below) && col_in_band(row.band, g.col, l.columns) {
+            let x = tab.column_x(l, row, g.col)
+            if x < right { p.box(rect(x, y, 1.0, l.line_h), ink) }
+        }
+        if !g.level_line { continue }
+        if row.line == g.first && g.first != g.last { guide_line(mut p, l, tab, row, y + l.line_h - 1.0, g.col, g.open, ink) }
+        if row.line == g.last { guide_line(mut p, l, tab, row, if g.below { y + l.line_h - 1.0 } else { y }, g.col, g.close, ink) }
+    }
+}
+
+priv fn guide_line(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, from: u64, to: u64, ink: u32) {
+    if to <= from || !col_in_band(row.band, to, l.columns) { return }
+    let x = tab.column_x(l, row, std.num.max(from, row.band.left))
+    let end = std.f32.min(tab.column_x(l, row, to), l.content.x + l.content.w)
+    if end > x { p.box(rect(x, y, end - x, 1.0), ink) }
+}
+
+test "bracket guides use the smallest indentation, nesting color and VS Code end lines" {
+    let tab = Tab.fresh("a.ts", "")
+    tab.model = editor.Model.new("function f(\n  a) {\n    if (a) {\n  low()\n    }\n  g({ b: [1] }) }\n")
+    tab.diagnose()
+    let o = Options {}
+    let b = tab.model.buffer
+    assert tab.pair_guides(o, b.start(4) + 3, 1, 6).is_empty()
+    o.bracket_guides = 1
+    let guides = tab.pair_guides(o, b.start(4) + 3, 1, 6)
+    assert guides.len() == 1 && guides[0].first == 3 && guides[0].last == 5 && guides[0].col == 2 && guides[0].level == 1
+    assert guides[0].active && guides[0].level_line && !guides[0].below && guides[0].close == 4
+    // The outer closing bracket has text before it.
+    let outer = tab.pair_guides(o, b.start(6) + 1, 1, 6)
+    assert outer.len() == 1 && outer[0].first == 2 && outer[0].last == 6 && outer[0].below && outer[0].col == 2
+    let single = tab.pair_guides(o, b.start(6) + 11, 1, 6)
+    assert single.len() == 1 && single[0].first == 6 && single[0].last == 6 && single[0].col == 10 && single[0].close == 11
+    o.bracket_guides = 0
+    assert tab.pair_guides(o, b.start(4) + 3, 1, 6).len() == 3
+    o.bracket_lines = 0
+    assert tab.pair_guides(o, b.start(4) + 3, 1, 6).len() == 8
+    assert guided(guides, 4) && !guided(guides, 2) && guided(guides, 3) && !guided(guides, 6)
+}
+
+test "the enclosing pair is highlighted always, near only beside a bracket, never not at all" {
+    let tab = Tab.fresh("a.ts", "")
+    tab.model = editor.Model.new("f({ a: 1 })\n")
+    tab.diagnose()
+    tab.model.select(editor.Selection { anchor: 5, caret: 5 })
+    let pairs = tab.active_pairs(ALWAYS_MATCH)
+    assert pairs.len() == 1 && pairs[0].open == 2 && pairs[0].close == 9
+    assert tab.active_pairs(1).is_empty()
+    tab.model.select(editor.Selection { anchor: 2, caret: 2 })
+    assert tab.active_pairs(1).len() == 1 && tab.active_pairs(NEVER_MATCH).is_empty()
+    tab.model.select(editor.Selection { anchor: 5, caret: 6 })
+    assert tab.active_pairs(ALWAYS_MATCH).is_empty()
+    tab.model.selections = [editor.Selection { anchor: 5, caret: 5 }, editor.Selection { anchor: 1, caret: 1 }]
+    assert tab.active_pairs(ALWAYS_MATCH).len() == 2
+    let json = Tab.fresh("a.json", "")
+    json.model = editor.Model.new("{ \"a\": [1, 2] }")
+    json.diagnose()
+    assert json.pairs.len() == 2 && json.issues.is_empty()
+}

@@ -1,0 +1,88 @@
+namespace bloodedit
+
+// Every minimap row is two pixels high. A long file scrolls inside the map by
+// the ratio in MinimapLayout.create, so a click has to use the rows shown now.
+fn map_start(total: u64, rows: u64, top: u64) -> u64 {
+    if total > rows { 1 + (top - 1) * (total - rows) / total } else { 1u64 }
+}
+
+fn Workbench.map_page(s: Workbench) -> (f32, f32) {
+    let l = s.dimensions()
+    (l.content.y - l.find_space, l.content.h + l.find_space)
+}
+
+priv fn Workbench.map_scroll(mut s: Workbench, row: u64) {
+    let i = s.active
+    let count = s.tabs[i].model.buffer.lines()
+    let at = s.projections[0].location(std.num.clamp(row, 1u64, s.projections[0].total(count)))
+    s.tabs[i].sub = at.sub
+    s.tabs[i].top = std.num.min(count, at.top)
+}
+
+/// A press on the slider starts a drag. Elsewhere it reveals the line drawn
+/// under the pointer in the centre and returns false.
+fn Workbench.press_minimap(mut s: Workbench, y: f32) -> bool {
+    let l = s.dimensions()
+    let (start, height) = s.map_page()
+    let tab = s.tabs[s.active]
+    let total = s.projections[0].total(tab.model.buffer.lines())
+    let top = std.num.min(total, s.projections[0].row(tab.top, tab.sub))
+    let first = map_start(total, (height / 2.0).to_u64(), top)
+    let slider = start + (top - first).to_f32() * 2.0
+    if y >= slider && y < slider + l.rows.to_f32() * 2.0 {
+        s.drag_start = top
+        s.grip = y
+        return true
+    }
+    let row = std.num.min(total, first + (std.f32.max(0.0, y - start) / 2.0).to_u64())
+    s.map_scroll(row - std.num.min(l.rows / 2, row - 1))
+    false
+}
+
+fn Workbench.drag_minimap(mut s: Workbench, y: f32) {
+    let (_, height) = s.map_page()
+    let total = s.projections[0].total(s.tabs[s.active].model.buffer.lines()).to_f32()
+    let rows = (y - s.grip) * std.f32.max(0.5, total / std.f32.max(1.0, height))
+    s.map_scroll(std.f32.max(1.0, std.f32.round(s.drag_start.to_f32() + rows)).to_u64())
+}
+
+test "a minimap click in a long file goes to the line drawn there" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { height: 800.0 }
+        s.new_file()
+        s.on_text("row\n".repeat(4999))
+        s.tabs[0].top = 2001
+        let _ = s.refresh_rows()
+        let l = s.dimensions()
+        let map = (l.content.h / 2.0).to_u64()
+        let first = map_start(5000, map, 2001)
+        assert first == 1 + 2000 * (5000 - map) / 5000
+        let x = l.content.x + l.content.w + 5.0
+        s.pointer(.Minimap, x, l.content.y + 21.0, 1, ui.Mods {}, .Left)
+        assert s.tabs[0].top == first + 10 - l.rows / 2 && s.drag == .None
+        // The slider follows the pointer over the whole height.
+        s.tabs[0].top = 2001
+        let slider = l.content.y + (2001 - first).to_f32() * 2.0
+        s.pointer(.Minimap, x, slider + 9.0, 1, ui.Mods {}, .Left)
+        assert s.tabs[0].top == 2001 && s.drag == .Minimap
+        s.drag_to(x, slider + 9.0 + l.content.h * 0.1)
+        assert s.tabs[0].top == 2501
+        s.drag_to(x, 0.0)
+        assert s.tabs[0].top == 1
+    }
+}
+
+test "the line number margin grows with the digits and the font size" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        assert s.dimensions().gutter == GUTTER
+        s.on_text("\n".repeat(99999))
+        let l = s.dimensions()
+        assert l.gutter == std.f32.round(GUTTER + l.cell)
+        s.font = 28.0
+        assert s.dimensions().gutter > l.gutter + 5.0 * l.cell
+        s.numbers = false
+        assert s.dimensions().gutter == 18.0
+    }
+}

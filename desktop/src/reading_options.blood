@@ -1,0 +1,143 @@
+namespace bloodedit
+
+// Values are indexes into Setting.reading_values, in the order VS Code lists them.
+const ALWAYS_MATCH: u64 = 0
+const NEVER_MATCH: u64 = 2
+const SELECTED_WHITESPACE: u64 = 2
+const ALL_WHITESPACE: u64 = 4
+
+fn Setting.reading_values(key: Setting) -> Vec<str> {
+    match key {
+        .MatchBrackets => ["always", "near", "never"]
+        .BracketGuides | .BracketLines => ["true", "active", "false"]
+        .RenderWhitespace => ["none", "boundary", "selection", "trailing", "all"]
+        _ => []
+    }
+}
+
+fn Setting.reading_hint(key: Setting) -> str {
+    match key {
+        .Links => "Controls whether the editor should detect links and make them clickable."
+        .MatchBrackets => "Highlight matching brackets."
+        .BracketGuides => "Controls whether bracket pair guides are enabled or not."
+        .BracketLines => "Controls whether horizontal bracket pair guides are enabled or not."
+        .SelectionHighlight => "Controls whether the editor should highlight matches similar to the selection."
+        .RenderWhitespace => "Controls how the editor should render whitespace characters."
+        .ShowUnused => "Controls fading out of unused code."
+        .ShowDeprecated => "Controls strikethrough deprecated variables."
+        _ => ""
+    }
+}
+
+fn Setting.reading_id(key: Setting) -> str {
+    match key {
+        .Links => "editor.links"
+        .MatchBrackets => "editor.matchBrackets"
+        .BracketGuides => "editor.guides.bracketPairs"
+        .BracketLines => "editor.guides.bracketPairsHorizontal"
+        .SelectionHighlight => "editor.selectionHighlight"
+        .RenderWhitespace => "editor.renderWhitespace"
+        .ShowUnused => "editor.showUnused"
+        .ShowDeprecated => "editor.showDeprecated"
+        _ => ""
+    }
+}
+
+fn Options.reading_value(o: Options, key: Setting) -> u64 {
+    match key {
+        .MatchBrackets => o.match_brackets
+        .BracketGuides => o.bracket_guides
+        .BracketLines => o.bracket_lines
+        .RenderWhitespace => o.render_whitespace
+        .Links => if o.links { 1 } else { 0 }
+        .SelectionHighlight => if o.selection_highlight { 1 } else { 0 }
+        .ShowUnused => if o.show_unused { 1 } else { 0 }
+        .ShowDeprecated => if o.show_deprecated { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+// A checkbox flips the current value. A dropdown supplies the chosen index.
+fn Options.change_reading(mut o: Options, key: Setting, value: u64) {
+    match key {
+        .MatchBrackets => o.match_brackets = std.num.min(value, NEVER_MATCH)
+        .BracketGuides => o.bracket_guides = std.num.min(value, 2u64)
+        .BracketLines => o.bracket_lines = std.num.min(value, 2u64)
+        .RenderWhitespace => o.render_whitespace = std.num.min(value, ALL_WHITESPACE)
+        .Links => o.links = !o.links
+        .SelectionHighlight => o.selection_highlight = !o.selection_highlight
+        .ShowUnused => o.show_unused = !o.show_unused
+        .ShowDeprecated => o.show_deprecated = !o.show_deprecated
+        _ => {}
+    }
+}
+
+priv fn named_value(settings: std.json.Value, key: Setting, mut value: u64) {
+    let entry = settings.get(key.reading_id()) ?? return
+    let name = if entry.as_bool() is .Some(on) { if on { "true" } else { "false" } } else { entry.as_str() ?? return }
+    let names = key.reading_values()
+    for i in 0..names.len() { if names[i] == name { value = i; return } }
+}
+
+fn Options.read_reading(mut o: Options, settings: std.json.Value) {
+    named_value(settings, .MatchBrackets, mut o.match_brackets)
+    named_value(settings, .BracketGuides, mut o.bracket_guides)
+    named_value(settings, .BracketLines, mut o.bracket_lines)
+    named_value(settings, .RenderWhitespace, mut o.render_whitespace)
+    o.links = read_bool(settings, "editor.links", o.links)
+    o.active_pair_guide = read_bool(settings, "editor.guides.highlightActiveBracketPair", o.active_pair_guide)
+    o.show_unused = read_bool(settings, "editor.showUnused", o.show_unused)
+    o.show_deprecated = read_bool(settings, "editor.showDeprecated", o.show_deprecated)
+    o.selection_highlight = read_bool(settings, "editor.selectionHighlight", o.selection_highlight)
+    o.selection_multiline = read_bool(settings, "editor.selectionHighlightMultiline", o.selection_multiline)
+    if number_field(settings, "editor.selectionHighlightMaxLength") is .Some(n) { o.selection_maximum = n }
+    let mode = string_field(settings, "editor.selectedTextMatchMode")
+    if mode == "findOptions" { o.selection_case = 0 }
+    else if mode == "caseSensitive" { o.selection_case = 1 }
+    else if mode == "caseInsensitive" { o.selection_case = 2 }
+}
+
+priv fn guide_value(key: Setting, value: u64) -> str {
+    let name = key.reading_values()[std.num.min(value, 2u64)].clone()
+    if name == "active" { "\"active\"" } else { move name }
+}
+
+// The body of a JSON object with every setting owned by this file.
+fn Options.reading_json(o: Options) -> str {
+    let mode = if o.selection_case == 1 { "caseSensitive" } else if o.selection_case == 2 { "caseInsensitive" } else { "findOptions" }
+    """
+    "editor.links": ${o.links},
+        "editor.matchBrackets": "${Setting.MatchBrackets.reading_values()[std.num.min(o.match_brackets, NEVER_MATCH)]}",
+        "editor.guides.bracketPairs": ${guide_value(.BracketGuides, o.bracket_guides)},
+        "editor.guides.bracketPairsHorizontal": ${guide_value(.BracketLines, o.bracket_lines)},
+        "editor.guides.highlightActiveBracketPair": ${o.active_pair_guide},
+        "editor.selectionHighlight": ${o.selection_highlight},
+        "editor.selectionHighlightMultiline": ${o.selection_multiline},
+        "editor.selectionHighlightMaxLength": ${o.selection_maximum},
+        "editor.selectedTextMatchMode": "$mode",
+        "editor.renderWhitespace": "${Setting.RenderWhitespace.reading_values()[std.num.min(o.render_whitespace, ALL_WHITESPACE)]}",
+        "editor.showUnused": ${o.show_unused},
+        "editor.showDeprecated": ${o.show_deprecated}
+    """
+}
+
+test "reading settings use VS Code values, survive serialization and migrate the old whitespace switch" {
+    let o = Options {}
+    assert o.links && o.match_brackets == ALWAYS_MATCH && o.bracket_guides == 2 && o.render_whitespace == SELECTED_WHITESPACE
+    let text = "{\"editor.links\":false,\"editor.matchBrackets\":\"near\",\"editor.guides.bracketPairs\":\"active\",\"editor.guides.bracketPairsHorizontal\":false,\"editor.renderWhitespace\":\"boundary\",\"editor.showUnused\":false,\"editor.selectionHighlightMaxLength\":0,\"editor.selectedTextMatchMode\":\"caseSensitive\"}"
+    o.read(std.json.Value.parse(text)?)
+    assert !o.links && o.match_brackets == 1 && o.bracket_guides == 1 && o.bracket_lines == 2 && o.render_whitespace == 1
+    assert !o.show_unused && o.show_deprecated && o.selection_maximum == 0 && o.selection_case == 1
+    o.read(std.json.Value.parse("{\"editor.matchBrackets\":\"sometimes\",\"editor.guides.bracketPairs\":true}")?)
+    assert o.match_brackets == 1 && o.bracket_guides == 0
+    let again = Options {}
+    again.read(std.json.Value.parse(Preferences { editor: o }.settings_json())?)
+    assert std.json.encode(again) == std.json.encode(o)
+    let s = Workbench {}
+    s.load_preferences(Preferences { whitespace: true })
+    assert s.editor_options.render_whitespace == ALL_WHITESPACE && !s.prefs.whitespace
+    s.change_setting(.RenderWhitespace, 3)
+    assert s.prefs.editor.render_whitespace == 3 && s.option_value(.RenderWhitespace) == 3
+    s.change_setting(.Links, 0)
+    assert !s.editor_options.links && !s.prefs.editor.links
+}

@@ -1,0 +1,190 @@
+namespace bloodedit
+
+fn file_report(path: str, items: str) -> std.json.Value {
+    server_message("{\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${std.json.encode(file_uri(path))},\"diagnostics\":[$items]}}")
+}
+
+fn report_item(line: u64, last: u64, severity: u64, text: str) -> str {
+    "{\"range\":{\"start\":{\"line\":$line,\"character\":0},\"end\":{\"line\":$line,\"character\":$last}},\"severity\":$severity,\"message\":\"$text\"}"
+}
+
+test "Problems lists, counts, opens and walks diagnostics of files that are not open" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-unopened")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let main = join(root, "b.rs")
+        let far = join(root, "far.rs")
+        let near = join(root, "a.rs")
+        for path in [main.clone(), far.clone(), near.clone()] { std.sys.Fs.write(path, std.bytes.of_str("one\ntwo\nthree\n"))? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(main)
+        s.ls = LanguageClient { language: "rust", root: root.clone(), running: true, ready: true }
+        s.ls.sync(s.tabs.view_of())
+        assert s.receive_language(file_report(far, "${report_item(1, 3, 1, "bad far")},${report_item(2, 5, 2, "warn far")},${report_item(2, 900, 1, "beyond")},${report_item(0, 1, 4, "hint")}"))
+        assert s.receive_language(file_report(near, report_item(0, 3, 2, "warn near")))
+        assert s.receive_language(file_report(main, report_item(1, 3, 1, "bad main")))
+        assert s.count_issues() == (3, 2) && s.total_problems() == 5
+        s.command(.ShowProblems)
+        let rows = s.problem_rows()
+        assert rows.len() == 8 && rows[2].count == 1 && rows[4].count == 3 && s.problem_head(rows[4].tab).name == "far.rs"
+        s.command(.ProblemGroup(rows[4].tab))
+        assert s.problem_rows().len() == 5
+        s.command(.ProblemGroup(rows[4].tab))
+        s.problems.query = "far"
+        assert s.problem_rows().len() == 4
+        s.problems.query = ""
+        s.problems.current_only = true
+        assert s.problem_rows().len() == 2
+        s.problems.current_only = false
+
+        // F8 continues from the active file to the next one by path.
+        s.command(.FocusEditor)
+        s.tabs[0].model.goto(editor.Position { line: 2 })
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.active == 0 && s.marker.count == 5
+        s.on_key(.F { n: 8 }, ui.Mods {})
+        assert s.tabs.len() == 2 && s.tabs[1].path == far && s.tabs[1].preview && s.marker_visible()
+        assert s.tabs[1].model.position().line == 2 && s.tabs[1].issues.len() == 2
+        assert s.total_problems() == 4 && s.unopened_files().len() == 1
+
+        // Closing the editor brings back what the server reported.
+        s.command(.Close)
+        assert s.tabs.len() == 1 && s.unopened_files().len() == 2
+        s.show_problem(s.problem_rows()[3].global)
+        assert s.tabs[s.active].path == near && s.tabs[s.active].issues[0].text == "warn near"
+        assert s.receive_language(file_report(far, "")) && !s.receive_language(file_report(far, ""))
+        assert s.total_problems() == 2
+    }
+}
+
+test "the related link of a problem in an unopened file opens" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let base_dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-related")?
+        defer { std.sys.Fs.remove_tree(base_dir) ?? () }
+        let root = join(base_dir, "project")
+        std.sys.Fs.create_dir(root)?
+        let main = join(root, "b.rs")
+        let far = join(root, "far.rs")
+        let library = join(base_dir, "std.rs")
+        for path in [main.clone(), far.clone(), library.clone()] { std.sys.Fs.write(path, std.bytes.of_str("one\ntwo\nthree\n"))? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(main)
+        s.ls = LanguageClient { language: "rust", root: root.clone(), running: true, ready: true }
+        s.ls.sync(s.tabs.view_of())
+        let item = report_item(1, 3, 1, "bad")
+        let related = "{\"message\":\"here\",\"location\":${wire_location(far, 2, 1, 3)}},{\"message\":\"there\",\"location\":${wire_location(library, 1, 0, 3)}}"
+        assert s.receive_language(file_report(far, "${item[0..item.len() - 1]},\"relatedInformation\":[$related]}"))
+        s.command(.ShowProblems)
+        let rows = s.problem_rows()
+        assert rows.len() == 4 && rows[3].related == 2 && rows[3].tab == 1
+        // A link out of the workspace keeps the server that reported it.
+        s.command(.RelatedProblem(1, 0, 1))
+        assert same_path(s.tabs[s.active].path, library) && s.ls.includes(s.tabs[s.active])
+        s.command(.Close)
+        s.command(.ShowProblems)
+        s.problems.selected = 2
+        s.problem_key(.Enter, ui.Mods {}, .None)
+        assert same_path(s.tabs[s.active].path, far) && s.tabs[s.active].model.position() == editor.Position { line: 3, column: 2 }
+    }
+}
+
+test "F8 order does not depend on the case of the drive letter" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-drive")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        for name in ["B.rs", "a.rs", "c.rs"] { std.sys.Fs.write(join(root, name), std.bytes.of_str("one\ntwo\nthree\n"))? }
+        s.folder(root)
+        assert s.open_file(join(root, "a.rs"))
+        s.ls = LanguageClient { language: "rust", root: root.clone(), running: true, ready: true }
+        s.ls.sync(s.tabs.view_of())
+        for name in ["B.rs", "a.rs", "c.rs"] {
+            let path = join(root, name)
+            if std.os.target() is .Windows { path = "${std.text.lower(path[0..1])}${path[1..]}" }
+            assert s.receive_language(file_report(path, report_item(1, 3, 1, "bad $name")))
+        }
+        let seen: Vec<str> = []
+        for _ in 0..3u64 { s.command(.NextProblem); seen.push(base(s.tabs[s.active].path)) }
+        // The rest of the path stays case-sensitive, as in VS Code.
+        assert seen == ["a.rs", "c.rs", "B.rs"]
+    }
+}
+
+test "diagnostics of unopened files belong to their server and stay bounded" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute("problem-bounds")
+        let s = Workbench {}
+        s.ls = LanguageClient { language: "rust", root: root.clone(), running: true, ready: true }
+        let bulk: Vec<str> = []
+        for i in 0..700u64 { bulk.push(report_item(i, 1, 1, "e$i")) }
+        let items = std.text.join(bulk, ",")
+        for i in 0..12u64 { let _ = s.receive_language(file_report(join(root, "big$i.rs"), items)) }
+        assert s.unopened.len() == 10 && s.total_problems() == MAX_CLOSED_PROBLEMS
+        s.discard_server_data(s.ls.clone())
+        assert s.unopened.is_empty() && s.count_issues() == (0, 0)
+        for i in 0..MAX_PROBLEM_FILES + 20 { let _ = s.receive_language(file_report(join(root, "f$i.rs"), report_item(0, 1, 1, "e"))) }
+        assert s.unopened.len() == MAX_PROBLEM_FILES
+        s.ls = LanguageClient { language: "python", root: root.clone(), running: true, ready: true }
+        assert !s.receive_language(file_report(join(root, "f1.rs"), "")) && s.unopened.len() == MAX_PROBLEM_FILES
+        s.discard_server_data(s.ls.clone())
+        assert s.unopened.len() == MAX_PROBLEM_FILES
+        assert !s.receive_language(server_message("{\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"https://example.com/x\",\"diagnostics\":[${report_item(0, 1, 1, "e")}]}}"))
+    }
+}
+
+@timeout(ms: 90000)
+test "live rust-analyzer reports a crate file that was never opened" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+        let servers = std.json.Value.parse_bytes(std.sys.Fs.read(join(profile, "language-servers.json"))?)?
+        let command = string_field(field(servers, "rust"), "command")
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-crate")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let config = "{\"rust\":{\"command\":${std.json.encode(command)},\"args\":[],\"initializationOptions\":{\"checkOnSave\":true}}}"
+        std.sys.Fs.write(join(root, "language-servers.json"), std.bytes.of_str(config))?
+        std.sys.Fs.write(join(root, "Cargo.toml"), b"[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n")?
+        std.sys.Fs.write(join(root, "lib.rs"), b"mod broken;\n")?
+        let broken = join(root, "broken.rs")
+        std.sys.Fs.write(broken, b"\npub fn wrong() -> u64 { \"text\" }\n")?
+        let s = Workbench { home: root.clone(), width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(join(root, "lib.rs"))
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        for _ in 0..900u64 {
+            let _ = s.pump_language(mut server, 80000000)
+            if !s.ls.running || !s.unopened_files().is_empty() { break }
+        }
+        assert s.unopened_files().len() == 1 && s.count_issues().0 >= 1
+        s.command(.NextProblem)
+        assert same_path(s.tabs[s.active].path, broken) && s.marker_visible() && s.tabs[s.active].model.position().line == 2
+        s.command(.LanguageStop)
+        let _ = s.pump_language(mut server)
+        assert s.unopened.is_empty() && !s.ls.running
+    }
+}
+
+test "the Explorer marks files with problems that are not open and the folders above them" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-far-marks")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(join(root, "src/deep"))?
+        for file in ["src/far.rs", "src/deep/warn.rs", "src/open.rs"] { std.sys.Fs.write(join(root, file), b"one\n")? }
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        s.ls = LanguageClient { language: "rust", root: root.clone(), running: true, ready: true }
+        let far = clean(join(root, "src/far.rs"))
+        assert s.receive_language(file_report(join(root, "src/deep/warn.rs"), report_item(0, 1, 2, "odd")))
+        let src = git_key(clean(join(root, "src")))
+        assert s.issue_marks().folders.lookup(src) == .Some(false)
+        assert s.receive_language(file_report(far, report_item(0, 1, 1, "bad")))
+        assert s.open_file(join(root, "src/open.rs"))
+        let marks = s.issue_marks()
+        assert marks.files.lookup(git_key(far)) == .Some(IssueTally { errors: 1 })
+        assert marks.folders.lookup(src) == .Some(true) && marks.folders.lookup(git_key(clean(join(root, "src/deep")))) == .Some(false)
+        assert s.path_hint(far, false).ends_with(" • 1 problem in this file")
+    }
+}

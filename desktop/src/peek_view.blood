@@ -4,6 +4,13 @@ fn Workbench.peek_capacity(s: Workbench, l: Layout) -> u64 {
     std.num.clamp(s.peek_lines, 1u64, std.num.max(1u64, l.rows.saturating_sub(5)))
 }
 
+// Results of a search in the active file carry no path of their own.
+fn Workbench.peek_file(s: Workbench, path: str) -> str {
+    if !path.is_empty() || !s.has_file() { return path.clone() }
+    let tab = s.tabs[s.active]
+    if tab.path.is_empty() { tab.name.clone() } else { tab.path.clone() }
+}
+
 fn Workbench.place_peek(mut s: Workbench) {
     let l = s.dimensions()
     let anchor = s.peek.anchor
@@ -74,7 +81,7 @@ fn paint_location(s: Workbench, tab: Tab, area: ui.Rect, l: Layout, mut p: Surfa
         s.paint_references(tab, sub, row, y, mut p, true)
         p.text(rect(area.x + 1.0, y, gutter - if gutter > 40.0 { 27.0f32 } else { 6.0f32 }, l.line_h),
             "$line", if current { t.text } else { t.line_number }, l.font, l.face, .Right)
-        paint_line(mut p, sub, tab, text, runs, row, y, l.font, s.whitespace)
+        paint_line(mut p, sub, tab, text, runs, row, y, l.font, s.editor_options.render_whitespace == ALL_WHITESPACE)
         p.target(rect(area.x, y, area.w, l.line_h), .PeekSource(line))
     }
     if total > rows && p.hover is .PeekSource(_) {
@@ -116,16 +123,8 @@ fn peek_excerpt(b: editor.Buffer, pick: Choice) -> (str, u64, u64) {
     (text[start..until].clone(), from - start, from - start + sel.hi() - sel.lo())
 }
 
-fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
-    if !s.has_file() || s.selected >= s.choices.len() || s.peek.selected_group >= s.peek.groups.len() { return }
+fn peek_frame(l: Layout, r: ui.Rect, hh: f32, mut p: Surface) {
     let t = p.t
-    let selected = s.choices[s.selected]
-    let path = if selected.path.is_empty() { s.tabs[s.active].path.clone() } else { selected.path.clone() }
-    let name = if path.is_empty() { s.tabs[s.active].name.clone() } else { base(path) }
-    let zone = s.location_zone(l)
-    let r = zone.box
-    let hh = zone.header
-    let split = s.peek_divider(r)
     p.next()
     p.target(rect(0.0, 0.0, l.w, l.h), .Dismiss)
     p.target(r, .Separator)
@@ -134,6 +133,20 @@ fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
     p.box(r, t.chrome, 0.0, t.border)
     p.box(rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, hh - 2.0), t.current)
     p.box(rect(r.x, r.y + hh - 1.0, r.w, 1.0), t.border)
+}
+
+fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
+    if s.peek.calls.active { draw_call_peek(s, l, mut p); return }
+    if !s.has_file() || s.selected >= s.choices.len() || s.peek.selected_group >= s.peek.groups.len() { return }
+    let t = p.t
+    let selected = s.choices[s.selected]
+    let path = s.peek_file(selected.path)
+    let name = base(path)
+    let zone = s.location_zone(l)
+    let r = zone.box
+    let hh = zone.header
+    let split = s.peek_divider(r)
+    peek_frame(l, r, hh, mut p)
     let x = r.x + 20.0
     let current = s.peek.groups[s.peek.selected_group]
     let name_width = if current.name_width > 0.0 { current.name_width } else { editor.display_width(name, 4).to_f32() * 6.4 }
@@ -143,7 +156,7 @@ fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
     let heading = " - ${s.peek.heading} ($count)"
     let remaining = r.w - title_w - 48.0
     let suffix = std.f32.min(remaining, 6.4 * heading.len().to_f32())
-    let parent_path = if path.is_empty() { "" } else { parent(path) }
+    let parent_path = parent(path)
     let measured = if current.folder_width > 0.0 { current.folder_width } else { editor.display_width(parent_path, 4).to_f32() * 5.9 }
     let path_w = std.f32.min(remaining - suffix, measured + 2.0)
     p.text(rect(x + title_w, r.y, path_w, hh), parent_path, t.secondary, 11.7)
@@ -176,8 +189,8 @@ fn draw_peek(s: Workbench, l: Layout, mut p: Surface) {
             if badge.x > detail_x + 20.0 {
                 p.text(rect(detail_x, y, badge.x - detail_x - 8.0, ROW), s.tree.quick_folder(group.file), t.secondary, 11.7)
             }
-            p.box(badge, if t.light { t.accent } else { 0x507d9c }, 9.5)
-            p.text(badge, count, 0xffffff, 11.0, ui.FACE_REGULAR, .Center)
+            p.box(badge, t.bars.badge, 9.5, t.bars.badge_edge)
+            p.text(badge, count, t.bars.badge_text, 11.0, ui.FACE_REGULAR, .Center)
         } else {
             let pad = if s.peek.groups.len() > 1 { 37.0f32 } else { 30.0f32 }
             paint_peek_label(s, s.choices[row.index], rect(split + pad, y, at.w - pad, ROW), mut p)

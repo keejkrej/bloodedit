@@ -1,0 +1,234 @@
+namespace bloodedit
+
+// files.exclude hides paths from the Explorer, Quick Open and Search. Quick
+// Open and Search also apply search.exclude. Settings merge pattern by pattern
+// over VS Code's defaults, from user to workspace to folder.
+const FILE_EXCLUDES: [str; 6] = ["**/.git", "**/.svn", "**/.hg", "**/.jj", "**/.DS_Store", "**/Thumbs.db"]
+const SEARCH_EXCLUDES: [str; 3] = ["**/node_modules", "**/bower_components", "**/*.code-search"]
+const REVEAL_EXCLUDES: [str; 2] = ["**/node_modules", "**/bower_components"]
+const EXCLUDE_LIMIT: u64 = 512
+
+@derive(Eq)
+struct ExcludeRule {
+    pattern: str
+    enabled: bool = true
+    // A name such as "$(basename).ts" that has to exist beside the match.
+    sibling: str = ""
+}
+
+struct ExcludeLayer {
+    files: Vec<ExcludeRule> = []
+    search: Vec<ExcludeRule> = []
+    reveal: Vec<ExcludeRule> = []
+    git_ignored: Option<bool> = .None
+    compact: Option<bool> = .None
+}
+
+struct ExcludeGlob {
+    pattern: str
+    matcher: walk.Glob
+    sibling: str = ""
+}
+
+struct Excludes {
+    root: str = ""
+    rules: Vec<ExcludeRule> = []
+    files: Vec<ExcludeGlob> = []
+    search: Vec<ExcludeGlob> = []
+    reveal: Vec<ExcludeGlob> = []
+    git_ignored: bool = false
+    compact: bool = true
+}
+
+fn exclude_rules(value: std.json.Value) -> Vec<ExcludeRule> {
+    let list: Vec<ExcludeRule> = []
+    if !value.is_object() { return move list }
+    let .Some(fields) = object_properties(value.encode()) else { return move list }
+    for entry in fields.fields {
+        if list.len() >= EXCLUDE_LIMIT { break }
+        // Exclude exceptions ("!pattern") are not supported and hide nothing.
+        if entry.key.is_empty() || entry.key.len() > 1024 || entry.key.starts_with("!") { continue }
+        let .Some(setting) = value.get_view(entry.key) else { continue }
+        if setting.as_bool() is .Some(enabled) { list.push(ExcludeRule { pattern: entry.key.clone(), enabled }) }
+        else if setting.is_object() {
+            let sibling = string_field(setting, "when")
+            if sibling.contains("$$(basename)") && !sibling.contains("/") && !sibling.contains("\\") {
+                list.push(ExcludeRule { pattern: entry.key.clone(), sibling: move sibling })
+            }
+        }
+    }
+    move list
+}
+
+fn ExcludeLayer.read(json: std.json.Value) -> ExcludeLayer {
+    let layer = ExcludeLayer { files: exclude_rules(field(json, "files.exclude")), search: exclude_rules(field(json, "search.exclude")),
+        reveal: exclude_rules(field(json, "explorer.autoRevealExclude")) }
+    layer.git_ignored = field(json, "explorer.excludeGitIgnore").as_bool()
+    layer.compact = field(json, "explorer.compactFolders").as_bool()
+    move layer
+}
+
+fn merge_rules(mut list: Vec<ExcludeRule>, changes: Vec<ExcludeRule>) {
+    for change in changes {
+        let known = for i in 0..list.len() { if list[i].pattern == change.pattern { break i } } else { list.len() }
+        if known < list.len() { list[known] = change.clone() } else { list.push(change.clone()) }
+    }
+}
+
+// VS Code matches a whole path: "build" is only the one at the top, unlike
+// the same line in a .gitignore. An excluded folder hides everything in it.
+fn exclude_globs(rules: Vec<ExcludeRule>) -> Vec<ExcludeGlob> {
+    let list: Vec<ExcludeGlob> = []
+    for rule in rules {
+        if !rule.enabled { continue }
+        for choice in brace_choices(rule.pattern.replace("\\", "/")) {
+            let pattern = choice.clone()
+            while pattern.ends_with("/") || pattern.ends_with("/**") {
+                pattern = pattern[0..pattern.len() - if pattern.ends_with("/") { 1u64 } else { 3u64 }].clone()
+            }
+            if pattern.starts_with("./") { pattern = pattern[2..].clone() }
+            if pattern.is_empty() { continue }
+            if !pattern.contains("/") && pattern != "**" { pattern = "/$pattern" }
+            let matcher = if std.os.target() is .Windows { walk.Glob.parse_case_insensitive(pattern) } else { walk.Glob.parse(pattern) }
+            list.push(ExcludeGlob { pattern: move pattern, matcher: move matcher, sibling: rule.sibling.clone() })
+        }
+    }
+    move list
+}
+
+// Expand "{**/out,build}" so each choice is anchored by itself.
+fn brace_choices(pattern: str) -> Vec<str> {
+    let whole: Vec<str> = [pattern.clone()]
+    if !pattern.starts_with("{") || !pattern.ends_with("}") || pattern[1..].contains("{") { return move whole }
+    let list: Vec<str> = []
+    let inner = pattern[1..pattern.len() - 1].clone()
+    for part in inner.split(",") { list.push(part.clone()) }
+    move list
+}
+
+fn ResourceSettings.excludes(settings: ResourceSettings, root: str) -> Excludes {
+    let files: Vec<ExcludeRule> = []
+    let search: Vec<ExcludeRule> = []
+    let reveal: Vec<ExcludeRule> = []
+    for name in FILE_EXCLUDES { files.push(ExcludeRule { pattern: name.clone() }) }
+    for name in SEARCH_EXCLUDES { search.push(ExcludeRule { pattern: name.clone() }) }
+    for name in REVEAL_EXCLUDES { reveal.push(ExcludeRule { pattern: name.clone() }) }
+    let result = Excludes { root: root.clone() }
+    let layers: Vec<ExcludeLayer> = [settings.user.excludes.clone(), settings.workspace.excludes.clone()]
+    for folder in settings.folders { if same_path(folder.root, root) { layers.push(folder.excludes.clone()) } }
+    for layer in layers {
+        merge_rules(mut files, layer.files)
+        merge_rules(mut search, layer.search)
+        merge_rules(mut reveal, layer.reveal)
+        result.git_ignored = layer.git_ignored ?? result.git_ignored
+        result.compact = layer.compact ?? result.compact
+    }
+    result.files = exclude_globs(files)
+    result.reveal = exclude_globs(reveal)
+    merge_rules(mut files, search)
+    result.search = exclude_globs(files)
+    result.rules = move files
+    move result
+}
+
+fn Excludes.equals(a: Excludes, b: Excludes) -> bool {
+    if a.root != b.root || a.git_ignored != b.git_ignored || a.compact != b.compact || a.rules.len() != b.rules.len() { return false }
+    if a.files.len() != b.files.len() || a.reveal.len() != b.reveal.len() { return false }
+    for i in 0..a.reveal.len() { if a.reveal[i].pattern != b.reveal[i].pattern { return false } }
+    for i in 0..a.rules.len() { if a.rules[i] != b.rules[i] { return false } }
+    for i in 0..a.files.len() { if a.files[i].pattern != b.files[i].pattern { return false } }
+    true
+}
+
+fn Workbench.apply_excludes(mut s: Workbench) needs { std.sys.Fs } {
+    let rules: Vec<Excludes> = []
+    for root in s.tree.roots() { rules.push(s.resources.excludes(root)) }
+    let same = rules.len() == s.tree.rules.len()
+    if same { for i in 0..rules.len() { if !rules[i].equals(s.tree.rules[i]) { same = false; break } } }
+    if same { return }
+    s.tree.rules = move rules
+    s.tree.refresh()
+    if s.work.indexed || s.work.walker.is_some() { s.refresh_index() }
+}
+
+// The rules of the innermost workspace folder that holds a path.
+fn Explorer.rules_at(tree: Explorer, path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..tree.rules.len() {
+        let root = tree.rules[i].root
+        if !same_path(root, path) && !in_folder(path, root) { continue }
+        if found is .Some(old) && tree.rules[old].root.len() >= root.len() { continue }
+        found = .Some(i)
+    }
+    found
+}
+
+fn Explorer.excludes_for(tree: Explorer, path: str) -> Excludes {
+    if tree.rules_at(path) is .Some(i) { tree.rules[i].clone() } else { ResourceSettings {}.excludes(tree.root) }
+}
+
+fn below(root: str, path: str) -> str {
+    if same_path(root, path) || path.len() <= root.len() { return "" }
+    let start = root.len()
+    if slash(path.byte(start)) { start += 1 }
+    let rel = path[start..].clone()
+    rel.replace("\\", "/")
+}
+
+fn stem(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != 46 { at -= 1 }
+    if at <= 1 { name.clone() } else { name[0..at - 1].clone() }
+}
+
+fn ExcludeGlob.hides(rule: ExcludeGlob, rel: str, kind: walk.EntryKind, beside: str -> bool) -> bool {
+    if !rule.matcher.matches(rel, kind) { return false }
+    if rule.sibling.is_empty() { return true }
+    let name = base(rel)
+    let wanted = rule.sibling.replace("$$(basename)", stem(name))
+    wanted != name && beside(wanted)
+}
+
+// Whether a rule matches the path or a folder above it.
+fn hidden_path(rules: Vec<ExcludeGlob>, root: str, path: str) -> bool needs { std.sys.Fs } {
+    let rel = below(root, path)
+    let folder = parent(path)
+    for i in 0..rel.len() {
+        if rel.byte(i) != 47 { continue }
+        for rule in rules { if rule.sibling.is_empty() && rule.matcher.matches(rel[0..i], .Dir) { return true } }
+    }
+    for rule in rules {
+        if rule.hides(rel, .File, |name: str| -> bool { std.sys.Fs.exists(join(folder, name)) ?? false }) { return true }
+    }
+    false
+}
+
+fn Explorer.searchable(tree: Explorer, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(i) = tree.rules_at(path) else { return true }
+    !hidden_path(tree.rules[i].search, tree.rules[i].root, path)
+}
+
+// explorer.autoRevealExclude leaves the Explorer alone when such a file opens.
+fn Explorer.reveals(tree: Explorer, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(i) = tree.rules_at(path) else { return true }
+    !hidden_path(tree.rules[i].reveal, tree.rules[i].root, path)
+}
+
+// Prune with the patterns every folder shares. Rules with a sibling, or that
+// only one of the folders has, are checked per file while walking.
+fn Workspace.exclude_paths(mut w: Workspace, tree: Explorer, mut globs: Vec<walk.Glob>) {
+    w.sift = false
+    if !w.use_ignore { return }
+    let folders: Vec<Excludes> = []
+    for root in tree.roots() { folders.push(tree.excludes_for(root)) }
+    for folder in folders {
+        for rule in folder.search {
+            let shared = rule.sibling.is_empty()
+            for other in folders {
+                if (for item in other.search { if item.pattern == rule.pattern && item.sibling.is_empty() { break false } } else { true }) { shared = false }
+            }
+            if !shared { w.sift = true }
+            else if same_path(folder.root, folders[0].root) { globs.push(rule.matcher.clone()) }
+        }
+    }
+}

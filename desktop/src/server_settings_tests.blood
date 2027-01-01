@@ -1,0 +1,233 @@
+namespace bloodedit
+
+fn Workbench.settings_text(mut s: Workbench, user: str, workspace: str) {
+    s.resources.user = SettingsLayer.read(jsonc(user) ?? .Null)
+    s.resources.workspace = SettingsLayer.read(jsonc(workspace) ?? .Null)
+    s.resources.revision += 1
+}
+
+fn Workbench.configuration_answer(mut s: Workbench, items: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    s.ls.transport.out.clear()
+    let _ = s.receive_language(std.json.Value.parse("{\"id\":7,\"method\":\"workspace/configuration\",\"params\":{\"items\":$items}}") ?? .Null)
+    if s.ls.transport.out.len() != 1 { return "" }
+    field(std.json.Value.parse(s.ls.transport.out[0]) ?? .Null, "result").encode()
+}
+
+test "servers read merged user and workspace settings by section" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-sections")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench { trust: WorkspaceTrust { enabled: true } }
+        s.tree.root = root.clone()
+        s.trust.allowed.push(root.clone())
+        s.ls = LanguageClient { root: root.clone(), running: true, ready: true, language: "zig" }
+        s.settings_text("{\"zig.build\":{\"mode\":\"fast\",\"steps\":[1,2]},\"zig.trace\":true,\"other\":1}",
+            "{\"zig\":{\"build.jobs\":4},\"zig.build.steps\":[3],\"zig.build.mode\":\"safe\"}")
+        assert s.configuration_answer("[{\"section\":\"zig.build\"},{\"section\":\"zig.trace\"},{\"section\":\"zig.missing\"},{},4]") ==
+            "[{\"mode\":\"safe\",\"steps\":[3],\"jobs\":4},true,null,null,null]"
+        assert s.configuration_answer("[{\"section\":\"zig\"}]").contains("\"trace\":true")
+        assert s.configuration_answer("[]") == "[]"
+        // Only a real change is announced, with every section the server read.
+        s.ls.transport.out.clear()
+        s.configuration_step()
+        assert s.ls.transport.out.is_empty()
+        s.resources.revision += 1
+        s.configuration_step()
+        assert s.ls.transport.out.is_empty()
+        s.settings_text("{\"zig.trace\":false}", "{}")
+        s.configuration_step()
+        assert s.ls.transport.out.len() == 1
+        assert s.ls.transport.out[0].contains("\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"zig\":{\"trace\":false}}}")
+        // Settings of a folder that is not trusted never reach a server.
+        s.settings_text("{\"zig.trace\":true}", "{\"zig.trace\":false,\"zig.path\":\"evil.exe\"}")
+        s.trust.allowed.clear()
+        assert s.restricted() && s.configuration_answer("[{\"section\":\"zig\"}]") == "[{\"trace\":true}]"
+    }
+}
+
+test "TypeScript settings become tsserver preferences and the closest scope wins" {
+    provide { std.sys.Host } {
+        let s = Workbench {}
+        s.tree.root = "/p"
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript" }
+        s.ls.lenses.typescript = true
+        s.settings_text("""
+            {"js/ts.inlayHints.parameterNames.enabled":"literals","typescript.preferences.quoteStyle":"double",
+             "typescript.format.semicolons":"remove","[javascript]":{"js/ts.inlayHints.parameterNames.enabled":"none"},
+             "typescript.tsserver.pluginPaths":["./mine"]}
+            """, """
+            {"typescript.inlayHints.parameterNames.enabled":"all","typescript.tsserver.pluginPaths":["./evil"],
+             "typescript.inlayHints.parameterNames.suppressWhenArgumentMatchesName":false,
+             "js/ts.implicitProjectConfig.checkJs":true}
+            """)
+        s.configuration_step()
+        assert s.ls.transport.out.len() == 1
+        let sent = field(field(std.json.Value.parse(s.ls.transport.out[0])?, "params"), "settings")
+        let ts = field(field(sent, "typescript"), "inlayHints")
+        assert string_field(ts, "includeInlayParameterNameHints") == "all" && string_field(ts, "quotePreference") == "double"
+        assert field(ts, "includeInlayParameterNameHintsWhenArgumentMatchesName").as_bool() == .Some(true)
+        assert string_field(field(field(sent, "javascript"), "inlayHints"), "includeInlayParameterNameHints") == "none"
+        assert field(field(sent, "javascript"), "format").is_null()
+        assert string_field(field(field(sent, "typescript"), "format"), "semicolons") == "remove"
+        assert field(field(sent, "implicitProjectConfiguration"), "checkJs").as_bool() == .Some(true)
+        assert field(field(field(sent, "typescript"), "referencesCodeLens"), "enabled").as_bool() == .Some(false)
+        // A program or plugin path is only read from the user's own settings.
+        assert s.section_settings("/p", "typescript.tsserver.pluginPaths").encode() == "[\"./mine\"]"
+        // tsserver keeps old values, so a removed setting returns to its default.
+        s.settings_text("{}", "{}")
+        s.configuration_step()
+        let next = field(field(field(field(std.json.Value.parse(s.ls.transport.out[1])?, "params"), "settings"), "typescript"), "inlayHints")
+        assert string_field(next, "includeInlayParameterNameHints") == "none" && string_field(next, "quotePreference") == "auto"
+        assert field(next, "includeInlayParameterNameHintsWhenArgumentMatchesName").as_bool() == .Some(false)
+        assert next.get_view("includeInlayVariableTypeHints").is_none()
+    }
+}
+
+test "rust-analyzer settings extend its profile options" {
+    provide { std.sys.Host } {
+        let s = Workbench {}
+        s.tree.root = "/p"
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "rust",
+            options: "{\"check\":{\"command\":\"check\",\"extraArgs\":[\"-q\"]},\"cachePriming\":{\"enable\":false}}" }
+        assert s.configuration_answer("[{\"section\":\"rust-analyzer\"}]") == "[${s.ls.options}]"
+        s.settings_text("{\"rust-analyzer.check.command\":\"clippy\",\"rust-analyzer.cargo.targetDir\":\"\x24{workspaceFolder}/out\"}", "{}")
+        let answer = s.configuration_answer("[{\"section\":\"rust-analyzer\"}]")
+        assert answer == "[{\"check\":{\"command\":\"clippy\",\"extraArgs\":[\"-q\"]},\"cachePriming\":{\"enable\":false},\"cargo\":{\"targetDir\":\"/p/out\"}}]"
+    }
+}
+
+test "Pyright receives the environment in the folder unless the user chose an interpreter" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-venv")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench {}
+        s.tree.root = root.clone()
+        s.ls = LanguageClient { root: root.clone(), running: true, ready: true, language: "python" }
+        for name in [".venv", "venv"] {
+            std.sys.Fs.make_dir_all(join(root, "$name/Scripts"))?
+            std.sys.Fs.write(join(root, "$name/Scripts/python.exe"), b"")?
+        }
+        // A folder with that name alone is not a virtual environment.
+        assert !s.configuration_answer("[{\"section\":\"python\"}]").contains(".venv")
+        s.configuration_step()
+        s.ls.transport.out.clear()
+        std.sys.Fs.write(join(root, "venv/pyvenv.cfg"), b"")?
+        for _ in 0..90u64 { s.configuration_step() }
+        assert s.ls.transport.out.len() == 1 && s.ls.transport.out[0].contains("didChangeConfiguration")
+        assert same_path(s.python_interpreter(root), join(root, "venv/Scripts/python.exe"))
+        std.sys.Fs.write(join(root, ".venv/pyvenv.cfg"), b"")?
+        let expected = std.json.encode(clean(join(root, ".venv/Scripts/python.exe")))
+        assert s.configuration_answer("[{\"section\":\"python\"},{\"section\":\"python.pythonPath\"},{\"section\":\"python.analysis\"}]") ==
+            "[{\"pythonPath\":$expected},$expected,null]"
+        s.settings_text("{\"python.pythonPath\":\"C:/mine/python.exe\"}", "{\"python.analysis.typeCheckingMode\":\"strict\"}")
+        assert s.configuration_answer("[{\"section\":\"python\"},{\"section\":\"python.analysis\"}]") ==
+            "[{\"pythonPath\":\"C:/mine/python.exe\",\"analysis\":{\"typeCheckingMode\":\"strict\"}},{\"typeCheckingMode\":\"strict\"}]"
+        s.settings_text("{\"python.defaultInterpreterPath\":\"\x24{workspaceFolder}/venv\"}", "{}")
+        assert same_path(s.python_interpreter(root), join(root, "venv/Scripts/python.exe"))
+    }
+}
+
+fn wait_hints(mut s: Workbench, mut server: Option<std.sys.IoChild>, count: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    for _ in 0..150u64 {
+        let _ = s.pump_language(mut server, 80000000)
+        if !s.ls.hints.jobs.is_empty() && s.ls.hints.jobs[0].finished && s.tabs[0].inlays.hints.len() == count { return true }
+    }
+    false
+}
+
+test "live TypeScript inlay hints follow settings.json without a restart" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-ts-settings")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "notes.ts")
+        std.sys.Fs.create_dir(join(root, ".vscode"))?
+        let settings = join(root, ".vscode/settings.json")
+        std.sys.Fs.write(settings, b"{\"typescript.inlayHints.parameterNames.enabled\":\"all\"}")?
+        std.sys.Fs.write(file, b"function title(index: number) { return index + 1; }\nconst value = title(5);\n")?
+        let s = Workbench { home: profile.clone() }
+        s.folder(root)
+        s.reapply_settings()
+        assert s.open_file(file)
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready && wait_hints(mut s, mut server, 1)
+        assert s.tabs[0].inlays.hints[0].label == "index:"
+        std.sys.Fs.write(settings, b"{\"typescript.inlayHints.variableTypes.enabled\":true,\"typescript.inlayHints.parameterNames.enabled\":\"all\"}")?
+        assert s.poll_workspace_settings() && wait_hints(mut s, mut server, 2)
+        std.sys.Fs.write(settings, b"{}")?
+        assert s.poll_workspace_settings() && wait_hints(mut s, mut server, 0)
+    }
+}
+
+@timeout(ms: 90000)
+test "live Pyright resolves packages from a virtual environment in the folder" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+        let .Some(python) = std.sys.Env.var("BLOODEDIT_TEST_PYTHON") else { std.r#test.skip("Set BLOODEDIT_TEST_PYTHON to the interpreter of a virtual environment"); return }
+        let source = parent(parent(python))
+        if virtual_environment(source).is_empty() { std.r#test.skip("BLOODEDIT_TEST_PYTHON is not in a virtual environment"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-pyright-venv")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let venv = join(root, ".venv")
+        let folder = base(parent(python))
+        let packages = join(venv, if folder == "Scripts" { "Lib/site-packages/samplepkg" } else { "lib/python3/site-packages/samplepkg" })
+        std.sys.Fs.make_dir_all(join(venv, folder))?
+        std.sys.Fs.make_dir_all(packages)?
+        std.sys.Fs.write(join(venv, "pyvenv.cfg"), std.sys.Fs.read(join(source, "pyvenv.cfg"))?)?
+        std.sys.Fs.write(join(venv, join(folder, base(python))), std.sys.Fs.read(python)?)?
+        std.sys.Fs.write(join(packages, "__init__.py"), b"def answer() -> int:\n    return 42\n")?
+        let file = join(root, "main.py")
+        std.sys.Fs.write(file, b"from samplepkg import answer\n\nresult = answer()\n")?
+        let s = Workbench { home: profile.clone() }
+        s.folder(root)
+        assert s.open_file(file)
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready
+        s.tabs[0].model.goto(editor.Position { line: 3, column: 12 })
+        s.command(.GoDefinition)
+        drive_client(mut s, mut server)
+        assert s.active == 1 && same_path(s.tabs[1].path, join(packages, "__init__.py"))
+        assert s.tabs[1].model.position().line == 1
+    }
+}
+
+@timeout(ms: 120000)
+test "live rust-analyzer reads its settings and their changes" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-rust-settings")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.write(join(root, "Cargo.toml"), b"[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n")?
+        let file = join(root, "lib.rs")
+        std.sys.Fs.write(file, b"/// Explains the answer.\npub fn answer() -> u64 { 42 }\n")?
+        let s = Workbench { home: profile.clone() }
+        s.folder(root)
+        s.settings_text("{\"rust-analyzer.hover.documentation.enable\":false}", "{}")
+        assert s.open_file(file)
+        let server: Option<std.sys.IoChild> = .None
+        defer end_child(move server)
+        s.command(.LanguageStart)
+        drive_client(mut s, mut server)
+        assert s.ls.ready
+        s.tabs[0].model.goto(editor.Position { line: 2, column: 10 })
+        for documented in [false, true, false] {
+            s.settings_text("{\"rust-analyzer.hover.documentation.enable\":$documented}", "{}")
+            let seen = false
+            for _ in 0..240u64 {
+                s.cancel()
+                s.command(.ShowHover)
+                drive_client(mut s, mut server)
+                seen = s.assist.tip.contains("fn answer") && s.assist.tip.contains("Explains the answer") == documented
+                if seen { break }
+                let _ = s.pump_language(mut server, 150000000)
+            }
+            assert seen
+        }
+    }
+}

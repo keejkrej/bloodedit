@@ -97,10 +97,10 @@ fn draw_snippets(s: Workbench, l: Layout, mut p: Surface) {
         let row = rect(field.x, y + j.to_f32() * h, field.w, h)
         let active = i == s.selected
         let hot = p.hover == .Command(i) || p.hover == .ToggleSnippet(index)
-        let fg = if active { 0xffffffu32 } else { t.text }
+        let fg = if active { t.marks.pick_text } else { t.text }
         let detail = if active { fg } else { t.secondary }
         let hidden = s.snippet_hidden(s.addons.snippets[index])
-        if hot || active { p.box(row, if active { t.accent } else { t.hover }, 4.0) }
+        if active { p.box(row, t.marks.pick_row, 4.0, t.marks.pick_edge) } else if hot { p.box(row, t.hover, 4.0) }
         p.target(row, .Command(i))
         let right = row.x + row.w - 6.0
         if active || hot || hidden {

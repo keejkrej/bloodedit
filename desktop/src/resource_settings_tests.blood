@@ -47,13 +47,13 @@ test "language settings and file associations follow each root and each visible 
         assert s.open_file(two)
         assert !s.wrapped(s.tabs[1]) && s.tabs[1].model.tab_size == 5 && !s.tabs[1].model.spaces
         assert language_id(s.tabs[1].language_file()) == "python" && s.tabs[1].comment_marker() == "#"
-        assert s.active_options().whitespace && s.active_options().auto_close
+        assert s.active_options().editor.render_whitespace == ALL_WHITESPACE && s.active_options().auto_close
         s.create_group(0, true)
         let primary = s.dimensions()
         let other = s.inactive_layout(primary)
         assert primary.gutter > other.gutter && primary.map_w > 0.0 && other.map_w == 0.0
         s.other_group()
-        assert s.active == 0 && s.dimensions().gutter == other.gutter && !s.active_options().whitespace
+        assert s.active == 0 && s.dimensions().gutter == other.gutter && s.active_options().editor.render_whitespace == SELECTED_WHITESPACE
         s.command(.ToggleWrap)
         assert !s.wrapped(s.tabs[0]) && !s.wrapped(s.tabs[1])
         s.command(.ToggleWrap)

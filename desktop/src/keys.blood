@@ -10,20 +10,22 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
         if alt && n == 5 { return if shift { .GoPreviousChange } else { .GoNextChange } }
         return match n {
             1 => .Commands
-            2 => if shift { .SelectMatches } else { .RenameSymbol }
-            3 => if shift { .Previous } else { .Next }
+            2 => if ctrl && !shift && !alt { .ChangeAll } else if ctrl || shift || alt { .None } else { .RenameSymbol }
+            3 => if ctrl { if shift { .PreviousSelection } else { .NextSelection } } else if shift { .Previous } else { .Next }
             5 => if ctrl && shift { .DebugRestart } else if ctrl { .RunFile } else if shift { .DebugStop } else { .DebugStart }
-            6 => .DebugPause
+            6 => if shift { .PreviousPart } else { .NextPart }
             7 => if alt || ctrl { .None } else if shift { .PreviousHighlight } else { .NextHighlight }
             8 => if shift { .PreviousProblem } else { .NextProblem }
             9 => .Breakpoint(0)
-            10 => .StepOver
+            10 => if shift && !ctrl && !alt { .ShowContextMenu } else { .StepOver }
             11 => if shift { .StepOut } else { .Fullscreen }
             4 => if ctrl { .Close } else { .None }
-            12 => if alt { .PeekDefinition } else if ctrl { .GoImplementation } else if shift { .References } else { .GoDefinition }
+            12 => if alt { if shift { .FindReferences } else { .PeekDefinition } } else if ctrl { if shift { .PeekImplementation } else { .GoImplementation } } else if shift { .References } else { .GoDefinition }
             _ => .None
         }
     }
+    let scroll = scroll_key(key, mods)
+    if scroll != .None { return scroll }
     if ctrl && key == .Space { return if shift { .Signature } else { .Suggest } }
     if alt && shift && key is .Char { ch } {
         let c = std.text.lower(glyph(ch))
@@ -31,6 +33,7 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
         if c == "f" { return .Format }
         if c == "c" { return .CopyPath }
         if c == "r" { return .RevealFile }
+        if c == "h" { return .PeekCalls }
     }
     if alt && shift && key is .Char { ch } && std.text.lower(glyph(ch)) == "o" { return .OrganizeImports }
     if alt && shift && key is .Char { ch } && std.text.lower(glyph(ch)) == "i" { return .CursorsAtEnds }
@@ -39,6 +42,8 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
             .Char { ch } => if std.text.lower(glyph(ch)) == "b" { .ToggleAuxiliary } else { .None }
             .Up => .CursorUp
             .Down => .CursorDown
+            .Left => .MovePreviousGroup
+            .Right => .MoveNextGroup
             _ => .None
         }
     }
@@ -51,7 +56,8 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
             .Char { ch } => match std.text.lower(glyph(ch)) {
                 "z" => .ToggleWrap, "f" => .Menu(0), "e" => .Menu(1), "s" => .Menu(2),
                 "v" => .Menu(3), "g" => .Menu(4), "r" => .Menu(5), "t" => .Menu(6), "h" => .Menu(7)
-                _ => .None
+                "0" => .TabAt(LAST_TAB)
+                _ => if !shift && ch >= 49 && ch <= 57 { .TabAt(ch.to_u64() - 49) } else { .None }
             }
             _ => .None
         }
@@ -73,7 +79,7 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
                 return match letter {
                     "v" => .Markdown, "n" => .NewWindow, "s" => .SaveAs, "t" => .Reopen, "z" => .Redo, "p" => .Commands,
                     "." | ">" => .Crumb(0), "o" => .Symbols, "e" => .FocusExplorer, "f" => .SearchFiles,
-                    "g" => .Activity(.Source), "h" => .ReplaceFiles, "d" => .Activity(.Run), "x" => .Activity(.Extensions),
+                    "g" => .Activity(.Source), "h" => .ReplaceFiles, "r" => .Refactor, "d" => .Activity(.Run), "x" => .Activity(.Extensions),
                     "[" | "{" => .FoldHere, "]" | "}" => .ExpandHere,
                     "y" => .DebugRepl, "k" => .DeleteLine, "l" => .SelectMatches, "m" => .ShowProblems, "u" => .Panel(.Output),
                     "\\" | "|" => .GoBracket, "w" => .Quit, "+" | "=" => .FontUp, "-" | "_" => .FontDown,
@@ -86,8 +92,9 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
                 "." => .QuickFix, "t" => .AllSymbols, "f" => .Find, "g" => .GoLine, "h" => .Replace, "j" => .TogglePanel, "l" => .SelectLine,
                 "n" => .New, "o" => .Open, "s" => .Save, "v" => .Paste, "w" => .Close, "x" => .Cut,
                 "r" => .OpenRecent, "y" => .Redo, "z" => .Undo, "\\" => .Split, "\x60" => .Terminal, "," => .Settings,
+                "u" => .CursorUndo
                 "/" => .Comment, "[" => .Outdent, "]" => .Indent, "+" | "=" => .FontUp,
-                "-" => .FontDown, "0" => .ResetZoom, "1" => .FirstGroup, "2" => .SecondGroup
+                "-" => .FontDown, "0" => .FocusSideBar, "9" => .TabAt(LAST_TAB), "1" => .FirstGroup, "2" => .SecondGroup
                 _ => .None
             }
         }
@@ -97,13 +104,24 @@ fn shortcut(key: ui.KeyIn, mods: ui.Mods) -> Action {
 
 fn chord_action(ch: str, cmd: bool) -> Action {
     match std.text.lower(ch) {
-        "enter" => .Keep, "shift+enter" => .Pin, "o" => .Folder, "z" => .Zen, "m" => .ToggleLanguage,
+        "enter" => .Keep, "shift+enter" => .Pin, "o" => if cmd { .Folder } else { .CopyWindow }
+        "z" => .Zen, "m" => .ToggleLanguage,
+        "f" => if cmd { .None } else { .CloseFolder }
+        "r" => if cmd { .None } else { .RevealFile }
+        "shift+w" => .CloseAll, "left" => if cmd { .LeftGroup } else { .None }
+        "right" => if cmd { .RightGroup } else { .None }
         "s" => if cmd { .Keybindings } else { .SaveAll }
-        "i" => .ShowHover, "x" => .Trim, "w" => .CloseAll, "t" => .ChooseTheme, "p" => .CopyPath, "shift+c" | "shift+p" => .CopyRelative
-        "c" => if cmd { .AddComment } else { .None }
+        "i" => .ShowHover, "x" => .Trim, "w" => if cmd { .CloseAll } else { .CloseGroup }
+        "t" => .ChooseTheme, "p" => if cmd { .ShowEditors } else { .CopyPath }
+        "shift+c" => .CopyRelative
+        "c" => if cmd { .AddComment } else { .CompareClipboard }
         "u" => if cmd { .RemoveComment } else { .CloseSaved }
-        "d" => if cmd { .SkipNext } else { .None }
+        "d" => if cmd { .SkipNext } else { .CompareSaved }
         "v" => if !cmd { .MarkdownSide } else { .None }
+        "q" => if cmd { .LastEdit } else { .None }
+        "b" => if cmd { .SetAnchor } else { .None }
+        "k" => if cmd { .SelectAnchor } else { .None }
+        "f12" => .RevealAside
         "shift+n" => if cmd { .Notifications } else { .None }
         _ => if cmd { fold_key(std.text.lower(ch)) } else { .None }
     }
@@ -155,7 +173,7 @@ fn Workbench.clip_write(mut s: Workbench, text: str, line: bool) -> bool needs {
 
 fn single_line(text: str) -> str { editor.normalized(text).replace("\n", " ") }
 
-fn Workbench.field_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } {
+fn Workbench.field_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, ui.WindowHost } {
     let second = s.input == 1
     let commit = s.mode == .CommitInput
     let clause = s.mode == .Keybindings && s.keymap.condition
@@ -196,6 +214,7 @@ fn Workbench.edit_action(mut s: Workbench, a: Action, source: Option<u64> = .Non
     if (a == .Undo || a == .Redo || a == .ChooseUndo) && s.group_history(i, a) { return }
     if a == .ChooseUndo { s.notice("The next undo affects only this editor."); return }
     let version = s.tabs[i].model.version
+    let same = s.occurrence_options(s.document_options(s.tabs[i]).editor)
     match a {
         .Copy | .Cut => {
             let (text, line) = s.tabs[i].model.clip_text()
@@ -213,14 +232,14 @@ fn Workbench.edit_action(mut s: Workbench, a: Action, source: Option<u64> = .Non
         .SelectAll => s.tabs[i].model.select_all()
         .SelectLine => s.tabs[i].model.select_line()
         .ExpandSelection | .ShrinkSelection => s.tabs[i].smart_select(a == .ExpandSelection)
-        .AddNext => { let _ = s.tabs[i].model.next_occurrence() }
-        .AddPrevious => { let _ = s.tabs[i].model.previous_occurrence() }
-        .SkipNext | .SkipPrevious => { let _ = s.tabs[i].model.skip_occurrence(a == .SkipPrevious) }
+        .AddNext => { let _ = s.tabs[i].model.next_occurrence(same) }
+        .AddPrevious => { let _ = s.tabs[i].model.previous_occurrence(same) }
+        .SkipNext | .SkipPrevious => { let _ = s.tabs[i].model.skip_occurrence(a == .SkipPrevious, same) }
         .CursorsTop | .CursorsBottom => if !s.tabs[i].model.cursors_to_edge(a == .CursorsBottom) {
             s.notice("The selection would exceed the 10,000 cursor limit.")
         }
         .CursorsAtEnds => { let _ = s.tabs[i].model.cursors_at_line_ends() }
-        .SelectMatches => { let _ = s.tabs[i].model.all_matches() }
+        .SelectMatches | .ChangeAll => { let _ = s.tabs[i].model.all_matches(same, if i == s.active && s.find_visible() { s.find_scope } else { .None }) }
         .CursorUp | .CursorDown => { let _ = s.tabs[i].model.add_vertical(a == .CursorDown) }
         .LineUp | .LineDown => { let _ = s.tabs[i].model.move_lines(a == .LineDown) }
         .CopyUp | .CopyDown => { let _ = s.tabs[i].model.copy_lines(a == .CopyDown) }
@@ -254,9 +273,9 @@ fn Workbench.edit_action(mut s: Workbench, a: Action, source: Option<u64> = .Non
     if s.tabs[i].model.version != version { s.changed() }
     else if a == .AddNext || a == .AddPrevious || a == .SkipNext || a == .SkipPrevious || a == .CursorUp || a == .CursorDown {
         let n = s.tabs[i].model.selections.len()
-        let at = s.tabs[i].model.selections[n - 1].caret
-        s.reveal_at(at)
-    } else { s.reveal() }
+        let last = s.tabs[i].model.selections[n - 1]
+        if a == .CursorUp || a == .CursorDown { s.reveal_at(last.caret) } else { s.reveal_range(last, .Outside) }
+    } else if a != .SelectMatches && a != .ChangeAll { s.reveal() }
 }
 
 fn Tab.language_file(tab: Tab) -> str {

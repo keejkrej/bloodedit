@@ -28,8 +28,8 @@ fn setting_hint(action: Action) -> str {
         .ChooseTheme => "Choose the color theme for the editor and workbench."
         .ToggleMinimap => "Show a compact overview along the right edge of the editor."
         .ToggleNumbers => "Display line numbers in the editor gutter."
+        .ToggleBlame => "Controls whether to show blame information in the status bar."
         .ToggleWrap => "Wrap text at the width of the editor."
-        .ToggleWhitespace => "Show spaces and tab characters in the editor."
         .ToggleAutoClose => "Insert the matching bracket or quotation mark as you type."
         .Keybindings => "Find commands and their keyboard shortcuts."
         _ => ""
@@ -61,13 +61,21 @@ fn settings_list(s: Workbench) -> Vec<Choice> {
     list.push(s.configured("Editor: Drag And Drop", .DragDrop))
     list.push(s.configured("Editor › Semantic Highlighting: Enabled", .Semantic))
     list.push(s.configured("Editor › Inlay Hints: Enabled", .Inlay))
-    list.push(setting("Editor: Render Whitespace", onoff(s.whitespace), .ToggleWhitespace))
+    list.push(s.configured("Editor: Render Whitespace", .RenderWhitespace))
     list.push(setting("Editor: Auto Closing Brackets", onoff(s.auto_close), .ToggleAutoClose))
+    list.push(s.configured("Editor: Links", .Links))
+    list.push(s.configured("Editor: Match Brackets", .MatchBrackets))
+    list.push(s.configured("Editor › Guides: Bracket Pairs", .BracketGuides))
+    list.push(s.configured("Editor › Guides: Bracket Pairs Horizontal", .BracketLines))
+    list.push(s.configured("Editor: Selection Highlight", .SelectionHighlight))
+    list.push(s.configured("Editor: Show Unused", .ShowUnused))
+    list.push(s.configured("Editor: Show Deprecated", .ShowDeprecated))
     list.push(s.configured("Editor: Folding", .Folding))
     list.push(s.configured("Editor: Folding Highlight", .FoldHighlight))
     list.push(s.configured("Editor: Show Folding Controls", .FoldControls))
     list.push(s.configured("Editor: Folding Strategy", .FoldStrategy))
     list.push(s.configured("Editor: Code Lens", .CodeLens))
+    list.push(setting("Git › Blame › Status Bar Item: Enabled", onoff(s.editor_options.blame), .ToggleBlame))
     list.push(s.configured("JS/TS: References Code Lens", .ScriptReferences))
     list.push(s.configured("JS/TS: Show On All Functions", .ScriptAllFunctions))
     list.push(s.configured("JS/TS: Implementations Code Lens", .ScriptImplementations))
@@ -388,10 +396,11 @@ fn setting_id(action: Action) -> str {
             .Sticky => "editor.stickyScroll.enabled"
             .FinalNewline => "files.insertFinalNewline"
             .TrimNewlines => "files.trimFinalNewlines"
+            .Links | .MatchBrackets | .BracketGuides | .BracketLines | .SelectionHighlight | .RenderWhitespace | .ShowUnused | .ShowDeprecated => key.reading_id()
         }
         .ToggleWrap => "editor.wordWrap"
         .ToggleMinimap => "editor.minimap.enabled"
-        .ToggleWhitespace => "editor.renderWhitespace"
+        .ToggleBlame => "git.blame.statusBarItem.enabled"
         .ToggleAutoClose => "editor.autoClosingBrackets"
         .ChooseTheme => "workbench.colorTheme"
         .ToggleHistory => "workbench.localHistory.enabled"

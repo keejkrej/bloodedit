@@ -1,0 +1,264 @@
+namespace bloodedit
+
+// Mode.Find and Mode.Replace mean that an input of the find widget has the
+// focus. The widget itself stays open while the editor, a picker or another
+// view has it, until closeFindWidget. The query is in last_find; replacement
+// keeps the second field while another prompt uses that input.
+struct FindWidget {
+    shown: bool = false
+    replace: bool = false
+    replacement: str = ""
+    position: u64 = 0
+    count: u64 = 0
+    document: u64 = 0
+    version: u64 = 0
+    stale: bool = false
+    // Typing in the input searches from here. Only cursor moves and edits
+    // outside the widget change it: chosen is the match that find selected.
+    start: u64 = 0
+    chosen: editor.Selection = editor.Selection {}
+}
+
+fn FindWidget.forget_start(mut f: FindWidget) {
+    f.start = 0
+    f.chosen = editor.Selection {}
+}
+
+fn Workbench.choose_match(mut s: Workbench, hit: editor.Selection) {
+    let i = s.active
+    s.finder.start = s.find_start()
+    s.finder.chosen = hit
+    s.tabs[i].model.select(hit)
+    s.reveal_match()
+}
+
+fn Workbench.find_start(s: Workbench) -> u64 {
+    let sel = s.tabs[s.active].model.primary()
+    if sel == s.finder.chosen { s.finder.start } else { sel.lo() }
+}
+
+fn Workbench.find_target(s: Workbench) -> bool {
+    if !s.has_file() || s.welcome || s.in_diff() { return false }
+    let tab = s.tabs[s.active]
+    tab.markdown.is_none() && tab.picture.is_none() && tab.extension.is_none() && tab.preferences.is_none()
+}
+
+fn Workbench.find_visible(s: Workbench) -> bool { is_find(s.mode) || (s.finder.shown && s.find_target()) }
+
+/// Rename highlights its own occurrences in the same list.
+fn Workbench.find_lit(s: Workbench) -> bool { s.mode != .RenameSymbol && s.find_visible() }
+
+fn Workbench.find_replacing(s: Workbench) -> bool { if is_find(s.mode) { s.mode == .Replace } else { s.finder.replace } }
+
+fn Workbench.match_index(s: Workbench, sel: editor.Selection) -> Option<u64> {
+    let a = 0u64
+    let b = s.hits.len()
+    while a < b {
+        let middle = a + (b - a) / 2
+        if s.hits[middle].lo() < sel.lo() { a = middle + 1 } else { b = middle }
+    }
+    while a < s.hits.len() && s.hits[a].lo() == sel.lo() {
+        if s.hits[a].hi() == sel.hi() { return .Some(a) }
+        a += 1
+    }
+    .None
+}
+
+/// Outside a match the widget counts the matches before the selection.
+fn Workbench.place_match(mut s: Workbench) {
+    let sel = s.tabs[s.active].model.primary()
+    s.finder.count = s.hits.len()
+    if s.match_index(sel) is .Some(i) { s.finder.position = i + 1; return }
+    s.finder.position = 0
+    if s.hits.len() == RESULT_LIMIT && sel.lo() > s.hits[RESULT_LIMIT - 1].lo() { return }
+    for hit in s.hits { if hit.lo() < sel.lo() { s.finder.position += 1 } else { break } }
+}
+
+fn Workbench.find_seed(s: Workbench, words: bool) -> str {
+    if !s.has_file() { return "" }
+    let m = s.tabs[s.active].model
+    let sel = m.primary()
+    if sel.empty() && words { sel = m.buffer.identifier_at(m.caret()) }
+    if sel.empty() || sel.hi() - sel.lo() >= 524288 || m.buffer.line_at(sel.lo()) != m.buffer.line_at(sel.hi()) { return "" }
+    let text = m.buffer.slice(sel.lo(), sel.hi())
+    if !s.options.regexp { return move text }
+    let out = ""
+    let from = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 || !"\\{}*+?|^$$.[]()".contains(text[i..i + 1]) { continue }
+        out.push(text[from..i])
+        out.push("\\")
+        from = i
+    }
+    out.push(text[from..])
+    move out
+}
+
+fn Workbench.open_find(mut s: Workbench, replace: bool) {
+    if !s.has_file() || (replace && s.tabs[s.active].readonly) { return }
+    if is_find(s.mode) {
+        if replace && s.mode == .Find { s.mode = .Replace; s.finder.replace = true; s.update_find(false) }
+        s.input = if replace { 1 } else { 0 }
+        if replace { s.replacement.select_all() } else { s.prompt.select_all() }
+        return
+    }
+    let seed = s.find_seed(!replace)
+    let text = if seed.is_empty() { s.last_find.clone() } else { seed.clone() }
+    s.pick(if replace || (s.finder.shown && s.finder.replace) { .Replace } else { .Find }, text, false)
+    if replace && !seed.is_empty() { s.input = 1; s.replacement.select_all() }
+}
+
+fn Workbench.focus_find(mut s: Workbench, input: u64) {
+    let term = s.last_find.clone()
+    s.pick(if s.finder.replace { .Replace } else { .Find }, term, false)
+    s.input = input
+}
+
+/// Opening the widget does not move the caret. Make room at the top of the
+/// file only when the widget would cover it.
+fn Workbench.clear_caret_of_widget(mut s: Workbench) {
+    if !s.has_file() || s.find_zone || s.tabs[s.active].top != 1 { return }
+    let l = s.dimensions()
+    let tab = s.tabs[s.active]
+    let box = find_box(l, s.find_replacing())
+    let line = tab.model.buffer.line_at(tab.model.caret())
+    let x = l.content.x + tab.model.visual(tab.model.caret()).saturating_sub(tab.left).to_f32() * l.cell
+    s.find_zone = (line - 1).to_f32() * l.line_h < box.h + 4.0 && x >= box.x
+}
+
+/// F3 in an editor opens the widget and leaves the focus where it is.
+fn Workbench.reveal_find(mut s: Workbench) {
+    if s.find_visible() { return }
+    s.finder.shown = true
+    s.finder.replace = false
+    s.find_scope = .None
+    s.update_find(false)
+}
+
+fn Workbench.find_near(mut s: Workbench, forward: bool, selection: bool) {
+    if !is_find(s.mode) && !s.find_target() { return }
+    let seed = if selection || s.last_find.is_empty() { s.find_seed(true) } else { "" }
+    if !seed.is_empty() {
+        s.last_find = seed.clone()
+        if is_find(s.mode) { s.prompt = editor.Model.new(seed) }
+        if s.find_visible() { s.update_find(false) }
+    }
+    s.reveal_find()
+    s.find_step(forward)
+}
+
+fn Workbench.close_find(mut s: Workbench) {
+    s.finder.forget_start()
+    s.finder.shown = false
+    if s.has_file() { s.tabs[s.active].model.scope = .None }
+    if is_find(s.mode) { s.cancel(); return }
+    s.clear_find()
+}
+
+fn Workbench.clear_find(mut s: Workbench) {
+    s.find_scope = .None
+    s.find_initial = .None
+    s.hits.clear()
+    s.find_bad = false
+    s.find_zone = false
+    s.find_marks.clear()
+}
+
+/// Search again after an edit or when another editor became active.
+fn Workbench.refresh_find(mut s: Workbench) -> bool {
+    if !s.finder.shown { return false }
+    if s.tabs.is_empty() { s.close_find(); return true }
+    if !s.find_visible() || s.mode == .RenameSymbol { return false }
+    let i = s.active
+    let document = s.doc_key(i)
+    if !s.finder.stale && document == s.finder.document && s.tabs[i].model.version == s.finder.version { return false }
+    s.find_scope = if document == s.finder.document { s.tabs[i].model.scope } else { .None }
+    s.update_find(false)
+    true
+}
+
+fn Workbench.select_find_matches(mut s: Workbench) {
+    if !s.find_visible() || !s.has_file() || s.hits.is_empty() { return }
+    let i = s.active
+    if !s.tabs[i].model.select_ranges(s.hits) { return }
+    if s.hits.len() == RESULT_LIMIT { s.notice("The number of cursors has been limited to $RESULT_LIMIT. Use Replace All for larger changes.") }
+    if is_find(s.mode) { s.cancel() }
+    s.focus_tree = false
+}
+
+/// A selection over several lines searches those lines completely.
+fn Workbench.toggle_find_scope(mut s: Workbench) {
+    if !s.find_visible() || !s.has_file() { return }
+    let i = s.active
+    if s.find_scope.is_some() { s.find_scope = .None }
+    else {
+        let sel = s.tabs[i].model.primary()
+        let picked: Option<editor.Selection> = if is_find(s.mode) && s.find_initial.is_some() { s.find_initial }
+            else if sel.empty() { .None } else { .Some(sel) }
+        let .Some(range) = picked else { s.notice("Select a range in the editor before using Find in Selection."); return }
+        let b = s.tabs[i].model.buffer
+        let first = b.line_at(range.lo())
+        let last = b.line_at(range.hi())
+        if last > first && b.start(last) == range.hi() { last -= 1 }
+        s.find_scope = .Some(if b.line_at(range.hi()) == first { range } else { editor.Selection { anchor: b.start(first), caret: b.end(last) } })
+    }
+    s.update_find(true)
+}
+
+fn Workbench.find_option(mut s: Workbench, index: u64) {
+    if index == 0 { s.options.sensitive = !s.options.sensitive }
+    if index == 1 { s.options.word = !s.options.word }
+    if index == 2 { s.options.regexp = !s.options.regexp }
+    if index == 3 { s.options.preserve = !s.options.preserve; return }
+    if s.find_visible() { s.update_find(is_find(s.mode)) }
+}
+
+fn Workbench.toggle_find_replace(mut s: Workbench) {
+    s.finder.replace = !s.find_replacing()
+    if is_find(s.mode) {
+        s.mode = if s.finder.replace { .Replace } else { .Find }
+        if !s.finder.replace { s.input = 0 }
+    }
+}
+
+fn find_command(action: Action) -> bool {
+    match action {
+        .FindOption(_) | .InSelection | .SelectFindMatches | .ReplaceOne | .ReplaceAll | .NextSelection | .PreviousSelection => true
+        _ => false
+    }
+}
+
+/// The shortcuts of the open widget also work while the editor has the focus.
+fn Workbench.shortcut_for(s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> Action {
+    if s.focus_tree || (s.mode != .Normal && !is_find(s.mode)) || !s.find_visible() { return shortcut(key, mods) }
+    if key == .Enter && mods.opt && !mods.shift { return if mods.cmd { .ReplaceAll } else { .SelectFindMatches } }
+    if key is .Char { ch } {
+        let letter = std.text.lower(glyph(ch))
+        if mods.opt && !mods.cmd && !mods.shift {
+            match letter {
+                "c" => return .FindOption(0), "w" => return .FindOption(1), "r" => return .FindOption(2)
+                "p" => return .FindOption(3), "l" => return .InSelection
+                _ => {}
+            }
+        }
+        if mods.cmd && mods.shift && !mods.opt && (letter == "1" || letter == "!") { return .ReplaceOne }
+    }
+    shortcut(key, mods)
+}
+
+/// Escape in the editor closes the widget, then drops the selection anchor.
+fn Workbench.leave_editor_widget(mut s: Workbench) -> bool {
+    if !s.has_file() || s.tabs[s.active].model.has_snippet() { return false }
+    if s.find_visible() { s.close_find(); return true }
+    if s.tabs[s.active].model.anchor.is_none() { return false }
+    s.anchor_command(.CancelAnchor)
+    true
+}
+
+fn idle_field(mut p: Surface, at: ui.Rect, text: str, hint: str, bad: bool, index: u64, pad: f32) {
+    let t = p.t
+    p.box(at, t.chrome, 4.0, if bad { t.error } else { t.key })
+    let inner = rect(at.x + 8.0, at.y, at.w - pad - 12.0, at.h)
+    p.text(inner, if text.is_empty() { hint } else { text }, if text.is_empty() { t.secondary } else { t.text })
+    p.target(at, .FindField(index))
+}

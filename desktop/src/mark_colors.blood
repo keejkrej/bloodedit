@@ -1,0 +1,251 @@
+namespace bloodedit
+
+// Colors of decorations and of the workbench bars. Each is blended with the
+// surface it is painted on. The fields hold the 2026 themes, other themes
+// start from the defaults in Code OSS editorColors.ts, listColors.ts,
+// minimapColors.ts, quickDiff.ts, theme.ts and extensions/git (MIT).
+@derive(Copy, Eq, Show)
+struct MarkPalette {
+    ruler_error: u32 = 0xf48771
+    ruler_warning: u32 = 0xe5ba7d
+    ruler_info: u32 = 0x59a4f9
+    ruler_read: u32 = 0x848484
+    ruler_write: u32 = 0x9d849e
+    ruler_text: u32 = 0x848484
+    ruler_select: u32 = 0x848484
+    ruler_bracket: u32 = 0xa0a0a0
+    ruler_find: u32 = 0x2a6079
+    ruler_added: u32 = 0x73c991
+    ruler_modified: u32 = 0x6ab890
+    ruler_deleted: u32 = 0xf48771
+    ruler_border: u32 = 0x2a2b2c
+    ruler_cursor: u32 = 0x898b8c
+    gutter_added: u32 = 0x72c892
+    gutter_modified: u32 = 0x0078d4
+    gutter_deleted: u32 = 0xf28772
+    map_error: u32 = 0xb81213
+    map_warning: u32 = 0xcca700
+    map_info: u32 = 0x59a4f9
+    map_find: u32 = 0x255164
+    map_selection: u32 = 0x245b73
+    map_occurrence: u32 = 0x1a333d
+    map_added: u32 = 0x72c892
+    map_modified: u32 = 0x0078d4
+    map_deleted: u32 = 0xf28772
+    list_error: u32 = 0xf48771
+    list_warning: u32 = 0xe5ba7d
+    list_match: u32 = 0x48a0c7
+    list_match_active: u32 = 0xffffff
+    pick_row: u32 = 0x297aa0
+    pick_text: u32 = 0xffffff
+    pick_edge: u32 = 0
+    git_added: u32 = 0x73c991
+    git_untracked: u32 = 0x73c991
+    git_modified: u32 = 0xe5ba7d
+    git_deleted: u32 = 0xf48771
+    git_renamed: u32 = 0x73c991
+    git_conflict: u32 = 0xf48771
+    git_ignored: u32 = 0x8c8c8c
+}
+
+@derive(Copy, Eq, Show)
+struct BarPalette {
+    status: u32 = 0x191a1b
+    status_text: u32 = 0x8c8c8c
+    status_hover: u32 = 0x323233
+    status_hot: u32 = 0xffffff
+    status_empty: u32 = 0x191a1b
+    status_empty_text: u32 = 0x8c8c8c
+    activity: u32 = 0x191a1b
+    activity_text: u32 = 0xededed
+    activity_dim: u32 = 0x8c8c8c
+    activity_active: u32 = 0x313233
+    activity_hover: u32 = 0x28292a
+    activity_hot: u32 = 0xbfbfbf
+    activity_edge: u32 = 0
+    badge: u32 = 0x307e9f
+    badge_text: u32 = 0xffffff
+    activity_badge: u32 = 0x307e9f
+    activity_badge_text: u32 = 0xffffff
+    badge_edge: u32 = 0
+}
+
+// The merged "colors" of a theme and its includes, by color identifier.
+struct ColorTable {
+    values: Map<str, str> = Map.new()
+    light: bool = false
+    contrast: bool = false
+}
+
+fn ColorTable.read(mut table: ColorTable, colors: std.json.Value) {
+    let .Some(entries) = object_properties(colors.encode()) else { return }
+    for entry in entries.fields {
+        if table.values.len() >= 4096 || entry.key.len() > 128 { break }
+        let value = string_field(colors, entry.key)
+        if value.len() <= 9 && !value.is_empty() { table.values.insert(entry.key.clone(), move value) }
+    }
+}
+
+fn ColorTable.pick(table: ColorTable, key: str, bg: u32, fallback: u32) -> u32 {
+    css_rgb(table.values.get(key) ?? "", bg) ?? fallback
+}
+
+fn ColorTable.shade(table: ColorTable, key: str, bg: u32, dark: u32, light: u32) -> u32 {
+    table.pick(key, bg, if table.light { light } else { dark })
+}
+
+fn ColorTable.rgba(table: ColorTable, key: str, fallback: u32) -> u32 { parse_hex_color(table.values.get(key) ?? "") ?? fallback }
+
+// The outline of active items. Only high contrast themes have one by default.
+fn ColorTable.active_edge(table: ColorTable, bg: u32) -> u32 {
+    table.pick("contrastActiveBorder", bg, if table.contrast { table.shade("focusBorder", bg, 0xf38518, 0x006bbd) } else { 0 })
+}
+
+// withOpacity in minimapColors.ts keeps the color and scales its alpha.
+priv fn ColorTable.scaled(table: ColorTable, key: str, fallback: str, bg: u32, percent: u32) -> u32 {
+    let raw = parse_hex_color(table.values.get(key) ?? fallback) ?? return bg
+    mix_rgb(raw >> 8u32, bg, (raw & 255) * percent / 100)
+}
+
+fn ColorTable.marks(c: ColorTable, t: Theme) -> MarkPalette {
+    let bg = t.editor
+    let side = t.chrome
+    let error = c.shade("editorError.foreground", bg, 0xf14c4c, 0xe51400)
+    let warning = c.shade("editorWarning.foreground", bg, 0xcca700, 0xbf8803)
+    let info = c.shade("editorInfo.foreground", bg, 0x59a4f9, 0x0063d3)
+    let red = mix_rgb(0xff1212, bg, 179)
+    let gray = mix_rgb(0xa0a0a0, bg, 204)
+    let modified = c.shade("editorGutter.modifiedBackground", bg, 0x1b81a8, 0x2090d3)
+    let added = c.shade("editorGutter.addedBackground", bg, 0x487e02, 0x48985d)
+    let deleted = c.pick("editorGutter.deletedBackground", bg, error)
+    let selected = c.pick("editorOverviewRuler.selectionHighlightForeground", bg, gray)
+    let edge = c.active_edge(bg)
+    let found = if c.contrast { c.pick("list.highlightForeground", t.popup, edge) }
+        else { c.shade("list.highlightForeground", t.popup, 0x2aaaff, 0x0066bf) }
+    let listed = c.values.contains("list.activeSelectionBackground")
+    let row = c.pick("quickInputList.focusBackground", t.popup,
+        if c.contrast { t.popup } else { c.shade("list.activeSelectionBackground", t.popup, 0x04395e, 0x0060c0) })
+    // Without a color of its own, an occurrence has no fill in high contrast.
+    let plain = c.contrast && !c.values.contains("editor.selectionHighlightBackground")
+    let cursor = c.shade("editorCursor.foreground", bg, 0xaeafad, 0x000000)
+    MarkPalette {
+        ruler_error: c.pick("editorOverviewRuler.errorForeground", bg, red)
+        ruler_warning: c.pick("editorOverviewRuler.warningForeground", bg, warning)
+        ruler_info: c.pick("editorOverviewRuler.infoForeground", bg, info)
+        ruler_read: c.pick("editorOverviewRuler.wordHighlightForeground", bg, gray)
+        ruler_write: c.pick("editorOverviewRuler.wordHighlightStrongForeground", bg, mix_rgb(0xc0a0c0, bg, 204))
+        ruler_text: c.pick("editorOverviewRuler.wordHighlightTextForeground", bg, selected)
+        ruler_select: selected
+        ruler_bracket: c.pick("editorOverviewRuler.bracketMatchForeground", bg, 0xa0a0a0)
+        ruler_find: c.pick("editorOverviewRuler.findMatchForeground", bg, mix_rgb(0xd18616, bg, 126))
+        ruler_added: c.pick("editorOverviewRuler.addedForeground", bg, mix_rgb(added, bg, 153))
+        ruler_modified: c.pick("editorOverviewRuler.modifiedForeground", bg, mix_rgb(modified, bg, 153))
+        ruler_deleted: c.pick("editorOverviewRuler.deletedForeground", bg, mix_rgb(deleted, bg, 153))
+        ruler_border: c.pick("editorOverviewRuler.border", bg, mix_rgb(0x7f7f7f, bg, 77))
+        ruler_cursor: mix_rgb(cursor, bg, 179)
+        gutter_added: added, gutter_modified: modified, gutter_deleted: deleted
+        map_error: c.pick("minimap.errorHighlight", bg, red)
+        map_warning: c.pick("minimap.warningHighlight", bg, warning)
+        map_info: c.pick("minimap.infoHighlight", bg, info)
+        map_find: c.pick("minimap.findMatchHighlight", bg, c.scaled("editorOverviewRuler.findMatchForeground", "#d186167e", bg, 80))
+        map_selection: c.pick("minimap.selectionHighlight", bg, t.selection)
+        map_occurrence: c.pick("minimap.selectionOccurrenceHighlight", bg,
+            if plain { UNSET_RGB } else { c.pick("editor.selectionHighlightBackground", bg, mix_rgb(t.selection, bg, 153)) })
+        map_added: c.pick("minimapGutter.addedBackground", bg, added)
+        map_modified: c.pick("minimapGutter.modifiedBackground", bg, modified)
+        map_deleted: c.pick("minimapGutter.deletedBackground", bg, deleted)
+        list_error: c.shade("list.errorForeground", side, 0xf88070, 0xb01011)
+        list_warning: c.shade("list.warningForeground", side, 0xcca700, 0x855f00)
+        list_match: found
+        list_match_active: c.pick("quickInputList.focusHighlightForeground", row,
+            c.pick("list.focusHighlightForeground", row, if c.light && !c.contrast && !listed { 0xbbe7ff } else { found }))
+        pick_row: row
+        pick_text: c.pick("quickInputList.focusForeground", row,
+            c.pick("list.activeSelectionForeground", row, if c.contrast { t.text } else { 0xffffff }))
+        pick_edge: edge
+        git_added: c.shade("gitDecoration.addedResourceForeground", side, 0x81b88b, 0x587c0c)
+        git_untracked: c.shade("gitDecoration.untrackedResourceForeground", side, 0x73c991, 0x007100)
+        git_modified: c.shade("gitDecoration.modifiedResourceForeground", side, 0xe2c08d, 0x895503)
+        git_deleted: c.shade("gitDecoration.deletedResourceForeground", side, 0xc74e39, 0xad0707)
+        git_renamed: c.shade("gitDecoration.renamedResourceForeground", side, 0x73c991, 0x007100)
+        git_conflict: c.shade("gitDecoration.conflictingResourceForeground", side, 0xe4676b, 0xad0707)
+        git_ignored: c.shade("gitDecoration.ignoredResourceForeground", side, 0x8c8c8c, 0x8e8e90)
+    }
+}
+
+fn ColorTable.bars(c: ColorTable, t: Theme) -> BarPalette {
+    let ink = if c.contrast && c.light { t.code } else { 0xffffff }
+    let status = c.pick("statusBar.background", t.chrome, if c.contrast { t.chrome } else { 0x007acc })
+    let text = c.pick("statusBar.foreground", status, ink)
+    let empty = c.pick("statusBar.noFolderBackground", t.chrome, if c.contrast { t.chrome } else { 0x68217a })
+    let activity = if c.contrast { c.pick("activityBar.background", t.chrome, t.chrome) }
+        else { c.shade("activityBar.background", t.chrome, 0x333333, 0x2c2c2c) }
+    let active = c.pick("activityBar.foreground", activity, ink)
+    let flag = if c.contrast { if c.light { 0x0f4a85u32 } else { 0x000000u32 } } else { 0x007accu32 }
+    let text_color = c.shade("foreground", activity, if c.contrast { 0xffffff } else { 0xcccccc }, if c.contrast { 0x292929 } else { 0x616161 })
+    BarPalette {
+        status, status_text: text
+        status_hover: c.pick("statusBarItem.hoverBackground", status, mix_rgb(if c.light { 0x000000 } else { 0xffffff }, status, 31))
+        status_hot: c.pick("statusBarItem.hoverForeground", status, text)
+        status_empty: empty
+        status_empty_text: c.pick("statusBar.noFolderForeground", empty, text)
+        activity
+        activity_text: c.pick("modernActivityBarItem.activeForeground", activity, c.pick("list.inactiveSelectionForeground", activity, text_color))
+        activity_dim: c.pick("activityBar.inactiveForeground", activity, if c.contrast { active } else { mix_rgb(active, activity, 102) })
+        activity_active: c.pick("activityBar.activeBackground", activity, c.pick("modernActivityBarItem.activeBackground", activity,
+            if c.contrast { activity } else { c.shade("list.inactiveSelectionBackground", activity, 0x37373d, 0xe4e6f1) }))
+        activity_hover: c.pick("modernActivityBarItem.hoverBackground", activity, c.shade("list.hoverBackground", activity,
+            if c.contrast { mix_rgb(0xffffff, activity, 26) } else { 0x2a2d2e }, if c.contrast { mix_rgb(0x0f4a85, activity, 26) } else { 0xf0f0f0 }))
+        activity_hot: c.pick("modernActivityBarItem.hoverForeground", activity, c.pick("list.hoverForeground", activity, text_color))
+        activity_edge: c.active_edge(activity)
+        badge: c.shade("badge.background", t.chrome, if c.contrast { 0x000000 } else { 0x4d4d4d }, if c.contrast { 0x0f4a85 } else { 0xc4c4c4 })
+        badge_text: c.shade("badge.foreground", t.chrome, 0xffffff, if c.contrast { 0xffffff } else { 0x333333 })
+        activity_badge: c.pick("activityBarBadge.background", activity, flag)
+        activity_badge_text: c.pick("activityBarBadge.foreground", activity, 0xffffff)
+        badge_edge: c.pick("contrastBorder", activity, if !c.contrast { 0 } else if c.light { 0x0f4a85 } else { 0x6fc3df })
+    }
+}
+
+fn light_marks() -> MarkPalette {
+    MarkPalette {
+        ruler_error: 0xad0707, ruler_warning: 0x667309, ruler_info: 0x0063d3
+        ruler_read: 0xb3b3b3, ruler_write: 0xcdb3cd, ruler_text: 0xb3b3b3, ruler_select: 0xb3b3b3
+        ruler_find: 0x66a5e0, ruler_added: 0x587c0c, ruler_modified: 0x0069cc, ruler_deleted: 0xad0707
+        ruler_border: 0xf0f1f2, ruler_cursor: 0x626262
+        gutter_added: 0x587c0c, gutter_modified: 0x005fb8, gutter_deleted: 0xad0707
+        map_error: 0xff5959, map_warning: 0xbf8803, map_info: 0x0063d3, map_find: 0x85b7e7
+        map_selection: 0xbfd9f2, map_occurrence: 0xeaf3fb
+        map_added: 0x587c0c, map_modified: 0x005fb8, map_deleted: 0xad0707
+        list_error: 0xad0707, list_warning: 0x667309, list_match: 0x0069cc, list_match_active: 0xffffff
+        pick_row: 0x0069cc
+        git_added: 0x587c0c, git_untracked: 0x587c0c, git_modified: 0x667309, git_deleted: 0xad0707
+        git_renamed: 0x007100, git_conflict: 0xad0707, git_ignored: 0x8e8e90
+    }
+}
+
+fn light_bars() -> BarPalette {
+    BarPalette {
+        status: 0xfafafd, status_text: 0x606060, status_hover: 0xe3e3e5, status_hot: 0x000000
+        status_empty: 0xf0f0f3, status_empty_text: 0x606060
+        activity: 0xfafafd, activity_text: 0x3b3b3b, activity_dim: 0x606060
+        activity_active: 0xd6d6d6, activity_hover: 0xf2f2f2, activity_hot: 0x3b3b3b
+        badge: 0x0069cc, activity_badge: 0x0069cc
+    }
+}
+
+// The rail is the left strip of the rounded side frame.
+fn paint_activity_ground(side: ui.Rect, open: bool, fill: u32, mut p: Surface) {
+    let at = rect(side.x + 1.0, side.y + 1.0, ACTIVITY - 2.0, side.h - 2.0)
+    p.box(at, fill, 7.0)
+    if open { p.box(rect(at.x + 9.0, at.y, at.w - 9.0, at.h), fill) }
+}
+
+fn status_ground(s: Workbench, l: Layout, mut p: Surface) {
+    let bars = p.t.bars
+    let folder = !s.tree.root.is_empty()
+    let fill = if folder { bars.status } else { bars.status_empty }
+    if fill != p.t.chrome { p.box(rect(0.0, l.h - STATUS + 4.0, l.w, STATUS - 4.0), fill) }
+    p.t.secondary = if folder { bars.status_text } else { bars.status_empty_text }
+    p.t.active = bars.status_hot
+    p.t.hover = bars.status_hover
+}

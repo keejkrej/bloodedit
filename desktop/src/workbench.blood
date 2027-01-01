@@ -12,6 +12,7 @@ enum Mode {
     Review, References, RenameSymbol, Settings, NewFile, NewFolder, Rename, Menu(u64), Unsaved, Conflict, Theme,
     DebugConfig, ConfirmDebug, DebugInput, DebugFilter, DebugFind, WatchExpression, TerminalProfiles, TerminalSessions, TerminalFind, WorkspaceSearch, SearchDocument, SearchFilter, SearchResults, Tasks, ConfirmRun, Encoding, Language, AssociateLanguage, SettingsLanguage, Indent, Eol, Welcome, Keybindings, ConfirmReload,
     ConfirmMerge, HistoryFiles, HistoryEntries, NameVersion, ConfirmVersion,
+    TreeFind, ReferenceHistory,
     MergeGroup, Branches, NewBranch, ConfirmBranch, Snippets, ExtensionFilter, ConfirmExtension, ConfirmUndo, CommitInput, ConfirmCommit, ConfirmMove, ConfirmTrash, ProblemFilter, ProblemList, Marker, Breadcrumbs, RemoveFolder
 }
 
@@ -30,12 +31,20 @@ enum Action {
     Profiles, CreateProfile, ExportProfile, ImportProfile, RevealProfile, ManageAccounts, LanguageConfig, AdapterConfig,
     Notifications, ClearNotifications, DismissNotification(u64), CopyNotification(u64), FocusNotification(u64), Quiet, PlaceNotifications,
     QuickFix, OrganizeImports, ResolveSuggestion, ResolveFix, RunRefactor, ChooseFix(u64),
+    ToggleBlame, BlameCommit,
     DiffText(bool), DiffStage(u64), DiffRestore(u64), DiffPosition, StageHunk, Hunk(u64), HunkLine(u64), HunkScroll, RevertHunk, OpenIndexDiff, PeekPrevious, PeekNext, GoPreviousChange, GoNextChange, PreviousHighlight, NextHighlight,
     CompareDisk, CompareSaved, CompareFiles, ToggleDiff, NextChange, PreviousChange, OpenChange(u64), DiffScroll, New, NewWindow, Open, Folder, OpenWorkspace, AddFolder, SaveWorkspace, RemoveFolder, RemoveProject(u64), Save, SaveAs, SaveAll, Close, Quit, Discard, Overwrite, Cancel,
     ToggleSide, ToggleAuxiliary, MaxAuxiliary, ResizeAuxiliary, Auxiliary(AuxView), AuxOpen(u64), TogglePanel, ToggleMinimap, ToggleNumbers, ToggleTheme, ToggleOutline,
     ToggleTimeline, ToggleRoot, ToggleWrap, Zen, Fullscreen, Split, Refresh, Collapse,
+    FindInFolder, FindInTree, CloseTreeFind, ToggleTreeFilter, ToggleTreeFuzzy,
+    ShowEditors, TabAt(u64), FocusSideBar, NextPart, PreviousPart, LeftGroup, RightGroup, MoveNextGroup, MovePreviousGroup,
+    CloseGroup, CloseFolder, CompareClipboard,
+    OutputChannels, OutputChannel(u64), ShowServerOutput,
     QuickOpen, OpenAside(u64), ForgetRecent(u64), Commands, GoLine, Symbols, AllSymbols, Find, Replace, Next, Previous, ReplaceOne, ReplaceAll,
     MatchCase, WholeWord, Regexp, InSelection, PreserveCase, SearchFiles, ReplaceFiles, SearchReplace, PreviewReplace, ReplaceResult(u64), ReplaceGroup(u64), DismissResult(u64), DismissGroup(u64), ToggleReview(u64), ReviewRow(u64), ReviewFold(u64), ReviewCheck(u64), NewFile, NewFolder, Rename,
+    ScrollLineUp, ScrollLineDown, ScrollPageUp, ScrollPageDown, LastEdit, CursorUndo, CursorRedo,
+    SetAnchor, GoAnchor, SelectAnchor, CancelAnchor,
+    FindField(u64), FindOption(u64), FindToggle, CloseFind, NextSelection, PreviousSelection, SelectFindMatches, ChangeAll,
     Undo, Redo, ChooseUndo, UndoAll, UndoOne, Cut, Copy, Paste, SelectAll, SelectLine, AddNext, AddPrevious, SkipNext, SkipPrevious, CursorUp, CursorDown,
     CursorsTop, CursorsBottom, CursorsAtEnds, ColumnDrag, ToggleColumn, SwitchModifier, Duplicate, ExpandSelection, ShrinkSelection, AddComment, RemoveComment,
     LineUp, LineDown, CopyUp, CopyDown, DeleteLine, Comment, BlockComment, Indent, Outdent,
@@ -60,23 +69,31 @@ enum Action {
     ExtensionGroup(u64), ExtensionGear(u64), ExtensionTab(u64), ExtensionToggle(u64), ExtensionId(u64),
     ExtensionTheme(u64), ExtensionApply(u64), ExtensionSearch(u64), ExtensionReveal(u64), ExtensionSnippet(u64),
     InlineTrigger, InlineAuto, InlineAccept, InlineNext, InlinePrev, InlineWord, InlineLine, InlineHide, InlineGhost,
+    DocumentationLink(u64), OtherProblem(u64, bool), OpenLink,
     DocumentationBody, CopyDocumentation, DocumentationZoom(bool), ManageTrust, ChooseTrust(bool), Inspect, ApplyReview, ReviewDetails, LanguageStart, LanguageStop, LanguageStatus, LanguageAutomatic(bool), Signature, Suggest, Suggestion(u64), AssistDetails(bool), ShowHover, References, GoDefinition, GoBracket, AddLineAfter, AddLineBefore, ToggleWhitespace, Trim, SortLines, SaveWithoutFormatting,
     RunProgram(u64), StartProgram, TerminalBody, NewTerminal, Session(u64), RemoveSession(u64), SplitTerminal, JoinTerminal, TerminalProfiles,
     SwitchTerminal, NextTerminal, PrevTerminal, ChooseProfile(u64), FindTerminal, NextTerminalMatch, PrevTerminalMatch, MaxPanel, ClearConsole, Problem(u64), CollapseSearch, SearchNext, SearchPrevious, SearchAsTree, SearchFolder(u64), SearchDetails, OpenEditorsOnly, ChangedFilesOnly, UseExcludes, SearchCancel, SearchEditor, DocumentSearch(u64), DocumentOption(u64), DocumentContext, DocumentRefresh, SearchGroup(u64), Commit(u64), Diff(u64), Stage(u64), ChangeFile(u64), RefreshSource, LanguageItem(u64), SidebarSearch, SearchRefresh, ResizeGroup, OtherEdit, OtherGutter, OtherMap, Sticky(u64), OtherSticky(u64), Fold(u64), FoldCommand(FoldTask), FoldHere, ExpandHere, ExpandAll, SwitchGroup, HideSplit, FirstGroup, SecondGroup, MoveGroup, OtherTab(u64), OtherClose(u64), OtherUnpin(u64), ToggleAutoClose, About, OpenDocs,
     Activity(Sidebar), Panel(Panel), Menu(u64), Tab(u64), CloseTab(u64), Node(u64),
-    Result(u64), CollapseOutline, SortOutline(u64), FollowOutline, OutlineNumbers, ResizeSection(bool), CollapseSymbol(u64), Section(u64), Recent(u64), Command(u64), Option(u64), Input(u64)
+    Result(u64), CollapseOutline, SortOutline(u64), FollowOutline, OutlineNumbers, ResizeSection(bool), CollapseSymbol(u64), Section(u64), Recent(u64), Command(u64), Option(u64), Input(u64),
+    RevealAside, PeekDeclaration, PeekType, PeekImplementation, ShowContextMenu, Refactor, SourceAction,
+    FindReferences, FindImplementations, NextReference, PreviousReference, DismissReference(u64),
+    ReferenceHistory, ClearReferenceHistory, PastReference(u64), RerunReference(u64),
+    CallHierarchy, PeekCalls, CallDirection(bool), RefocusCalls, CallRow(u64), CallToggle(u64), DismissCall(u64)
 }
 
 @derive(Eq)
 enum Msg {
+    GitPoll,
     ReleaseCtrl, Init, PollFiles, RefreshResults, RefreshLines, HoverTimeout, InlineTimeout, HistoryTimeout, Blink, Resize(ui.WindowInfo), RequestClose, Tick, Index, AutoSave, TerminalPoll, LanguagePoll, DebugPoll, ToggleWindow,
     Do(Action), Key { key: ui.KeyIn, mods: ui.Mods }, Text(str), Compose(str),
     Down { action: Action, x: f32, y: f32, clicks: u32, mods: ui.Mods, button: ui.Button },
     Move { x: f32, y: f32, action: Action }, Up, PointerUp { x: f32, y: f32, action: Action, copy: bool }, CancelDrag, CopyDrag(bool), DragScroll,
-    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: ui.Mods },
+    Track { x: f32, y: f32, action: Action, mods: ui.Mods }, Modifiers(ui.Mods)
 }
 
 struct Workbench {
+    reading: PointerReads = PointerReads {}
     use_order: u64 = 0
     next_document: u64 = 0
     markdown_wrap: bool = true
@@ -93,6 +110,7 @@ struct Workbench {
     theme_name: str = "Dark 2026"
     custom_theme: Option<Theme> = .None
     preview_name: str = ""
+    italic_font: bool = false
     preview_colors: Option<Theme> = .None
     inputs: FieldPair = FieldPair {}
     keymap: Keymap = Keymap {}
@@ -122,6 +140,10 @@ struct Workbench {
     capture_view: str = ""
     refs: ReferenceList = ReferenceList {}
     word_refs: WordReferences = WordReferences {}
+    trees: Vec<TreeRequest> = []
+    tree_ticket: u64 = 0
+    tree_serial: u64 = 0
+    peek_outgoing: bool = false
     poll_tab: u64 = 0
     poll_dir: u64 = 0
     quit: bool = false
@@ -209,6 +231,7 @@ struct Workbench {
     options: editor.FindOptions = editor.FindOptions {}
     closing: bool = false
     closing_all: bool = false
+    closing_folder: bool = false
     keep_other: bool = false
     only_right: bool = false
     compare_selection: str = ""
@@ -221,8 +244,11 @@ struct Workbench {
     anchor_x: f32 = 0.0
     anchor_y: f32 = 0.0
     focus_tree: bool = false
+    quick_stepped: bool = false
+    // Existing files that the text in Quick Open names by path.
+    named: Vec<str> = []
+    command_history: Vec<str> = []
     auto_close: bool = true
-    whitespace: bool = false
     chord: bool = false
     fullscreen: bool = false
     new_window: bool = false
@@ -230,6 +256,8 @@ struct Workbench {
     menu_hot: bool = false
     location: Vec<Spot> = []
     future: Vec<Spot> = []
+    last_edit: Option<Spot> = .None
+    travels: u64 = 0
     symbols: Vec<Choice> = []
     hunk: HunkPreview = HunkPreview {}
     peek: LocationPeek = LocationPeek {}
@@ -248,7 +276,11 @@ struct Workbench {
     repo: Repository = Repository {}
     problem_top: u64 = 0
     output_offset: u64 = 0
+    channels: Vec<OutputChannel> = []
+    channel: str = ""
+    clock: str = ""
     problems: Problems = Problems {}
+    unopened: Vec<ProblemFile> = []
     marker: ProblemWidget = ProblemWidget {}
     issue_hover: IssueHover = IssueHover {}
     symbol_top: u64 = 0
@@ -261,12 +293,16 @@ struct Workbench {
     filter: str = ""
     last_find: str = ""
     find_bad: bool = false
+    finder: FindWidget = FindWidget {}
     find_marks: Vec<SearchMark> = []
+    copies: TextCopies = TextCopies {}
+    git_jobs: GitJobs = GitJobs {}
     find_zone: bool = false
     find_scope: Option<editor.Selection> = .None
     find_initial: Option<editor.Selection> = .None
     status: str = ""
     drag_start: u64 = 0
+    drag_unit: DragUnit = DragUnit {}
     grip: f32 = 0.0
     wheel: f32 = 0.0
     clipboard_line: str = ""
@@ -280,7 +316,7 @@ struct Workbench {
     ratio: f32 = 0.5
 }
 
-struct Spot { path: str, pos: editor.Position }
+struct Spot { path: str, pos: editor.Position, document: u64 = 0 }
 
 struct Choice {
     title: str
@@ -297,6 +333,7 @@ struct Choice {
     before: u64 = 0
     highlight: u64 = 0
     title_width: f32 = 0.0
+    marks: LabelMarks = LabelMarks {}
     file_width: f32 = 0.0
     match_left: f32 = 0.0
     match_width: f32 = 0.0
@@ -354,12 +391,10 @@ fn Workbench.activate(mut s: Workbench, index: u64) needs { std.sys.Fs } {
     if s.timeline || s.aux.showing(.Timeline) { s.repo.pending = .History }
     s.welcome = s.tabs[index].lang == "welcome"
     s.mode = .Normal
-    s.find_scope = .None
-    s.find_initial = .None
-    s.hits.clear()
+    if !s.finder.shown { s.clear_find() }
+    s.finder.stale = true
     s.mark = ""
-    if s.tabs[index].merge is .Some(session) { s.tree.reveal(session.path) }
-    else { s.tree.reveal(s.tabs[index].path) }
+    s.follow_file(index)
     if s.tabs[index].existed {
         let path = s.tabs[index].path.clone()
         s.remember_recent(path)
@@ -387,6 +422,7 @@ fn Workbench.folder(mut s: Workbench, path: str) needs { std.sys.Fs } {
     let theme_name = s.theme_name.clone()
     let _ = s.use_theme(theme_name)
     s.work = Workspace {}
+    s.drop_trees(false)
     s.refs = ReferenceList {}
     s.repo = Repository {}
     s.tree = Explorer { root: move root }
@@ -407,6 +443,7 @@ fn Workbench.open_file(mut s: Workbench, path: str, preview: bool = false, missi
         if same_path(s.tabs[i].path, file) {
             if !preview { s.tabs[i].preview = false }
             s.tabs[i].markdown = .None
+            s.tabs[i].library = s.library_root(path, file)
             s.activate(i)
             return true
         }
@@ -421,6 +458,7 @@ fn Workbench.open_file(mut s: Workbench, path: str, preview: bool = false, missi
         }
     }
     s.prepare_file(mut tab)
+    tab.library = s.library_root(path, file)
     tab.preview = preview && s.editor_options.preview
     if tab.preview {
         for i in 0..s.tabs.len() {
@@ -488,7 +526,7 @@ fn Workbench.save_to(mut s: Workbench, index: u64, path: str, overwrite: bool) -
     s.tree.refresh()
     s.tree.reveal(dest)
     s.detect_mode(index)
-    if moved { s.configure_document(index, true) }
+    if moved { s.tabs[index].library = ""; s.configure_document(index, true) }
     s.tabs[index].diagnose()
     for j in 0..s.ls.documents.len() { if s.ls.documents[j].path == dest { s.ls.documents[j].saved = true } }
     if s.repo.ready { s.repo.pending = .Status }

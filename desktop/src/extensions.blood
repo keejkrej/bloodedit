@@ -27,6 +27,7 @@ struct ThemeEntry {
     id: str
     label: str
     light: bool
+    contrast: bool = false
     root: str
     file: str
 }
@@ -137,6 +138,7 @@ fn Addons.register(mut a: Addons, path: str, builtin: bool) -> bool needs { std.
             let ui_theme = string_field(spec, "uiTheme")
             entry.labels.push(label.clone())
             a.themes.push(ThemeEntry { id: move key, label: move label, light: ui_theme == "vs" || ui_theme == "hc-light",
+                contrast: ui_theme.starts_with("hc"),
                 root: root.clone(), file: move file })
             entry.themes += 1
         }

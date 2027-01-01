@@ -1,0 +1,350 @@
+namespace bloodedit
+
+fn reading_client(root: str) -> LanguageClient {
+    let caps = "{\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"documentFormattingProvider\":true}"
+    LanguageClient { root: root.clone(), running: true, ready: true, language: "typescript",
+        capabilities: std.json.Value.parse(caps) ?? .Null }
+}
+
+// Take one request from the queue and give back its method.
+fn Workbench.sent_method(mut s: Workbench) -> str needs { std.sys.Fs } {
+    s.ls.transport.out.clear()
+    s.ls.sync(s.tabs)
+    let _ = s.dispatch_language()
+    for text in s.ls.transport.out {
+        let message = std.json.Value.parse(text) ?? continue
+        if message.get_view("id").is_some() { return string_field(message, "method") }
+    }
+    ""
+}
+
+fn Workbench.answer(mut s: Workbench, result: str) needs { std.sys.Fs, std.sys.Env } {
+    let _ = s.receive_language(std.json.Value.parse("{\"id\":${s.ls.seq},\"result\":$result}") ?? .Null)
+}
+
+test "definitions outside the workspace keep the server of the workspace they were reached from" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let base_dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-library")?
+        defer { std.sys.Fs.remove_tree(base_dir) ?? () }
+        let root = join(base_dir, "project")
+        let libs = join(base_dir, "sdk")
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(libs)?
+        let file = join(root, "main.ts")
+        let first = join(libs, "first.d.ts")
+        let second = join(libs, "second.d.ts")
+        let other = join(libs, "other.d.ts")
+        std.sys.Fs.write(file, b"const value = answer();\n")?
+        std.sys.Fs.write(first, b"declare function answer(): Reply;\n")?
+        std.sys.Fs.write(second, b"interface Reply {}\n")?
+        std.sys.Fs.write(other, b"interface Other {}\n")?
+        let s = Workbench { width: 1280.0, height: 800.0, trust: WorkspaceTrust { enabled: true } }
+        s.folder(root)
+        s.trust.allowed.push(root.clone())
+        assert s.open_file(file)
+        s.ls = reading_client(root)
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 15 })
+        s.command(.GoDefinition)
+        assert s.sent_method() == "textDocument/definition"
+        s.answer("[${wire_location(first, 0, 17, 23)}]")
+        assert s.active == 1 && same_path(s.tabs[1].path, first)
+        assert same_path(s.language_root(), root) && s.ls.includes(s.tabs[1])
+        assert s.can_request(.ShowHover) && s.can_request(.References) && s.can_request(.Symbols)
+        // Reading must not lead to edits in a shared dependency.
+        assert !s.can_request(.RenameSymbol) && !s.can_request(.QuickFix) && !s.can_request(.Format) && !s.can_request(.OrganizeImports)
+        s.command(.RenameSymbol)
+        assert s.mode == .Normal && s.output[s.output.len() - 1].contains("outside the workspace")
+        s.tabs[1].model.goto(editor.Position { line: 1, column: 28 })
+        s.command(.GoDefinition)
+        assert s.sent_method() == "textDocument/definition"
+        s.answer(wire_location(second, 0, 10, 15))
+        assert s.active == 2 && same_path(s.tabs[2].path, second) && same_path(s.language_root(), root)
+        s.command(.Back)
+        assert s.active == 1 && s.can_request(.ShowHover)
+        s.command(.Back)
+        assert s.active == 0
+        // A neighbour that no server pointed to is an ordinary single file.
+        assert s.open_file(other)
+        assert same_path(s.language_root(), libs) && !s.ls.includes(s.tabs[s.active]) && !s.can_request(.ShowHover)
+        assert !s.language_allowed(s.language_root())
+        // The folder of a dependency does not become trusted when the server ends.
+        s.ls = LanguageClient {}
+        s.tree.root = ""
+        s.activate(1)
+        assert same_path(s.language_root(), libs) && !s.language_allowed(s.language_root())
+    }
+}
+
+test "F12 on a declaration shows its references as the alternative command" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-alternative")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "main.ts")
+        std.sys.Fs.write(file, b"function answer() {}\nanswer();\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(file)
+        s.ls = reading_client(root)
+        let own = wire_location(file, 0, 9, 15)
+        let start = editor.Position { line: 1, column: 12 }
+        for action in [Action.GoDefinition, Action.PeekDefinition, Action.RevealAside] {
+            s.tabs[0].model.goto(start)
+            s.command(action)
+            assert s.sent_method() == "textDocument/definition"
+            s.answer("[$own]")
+            assert s.mode == .Normal && s.split.is_none() && s.tabs[0].model.position() == start
+            assert s.sent_method() == "textDocument/references"
+            s.answer("[$own,${wire_location(file, 1, 0, 6)}]")
+            // Two results are asked for again without the declaration.
+            s.answer("[${wire_location(file, 1, 0, 6)}]")
+            assert s.tabs[0].model.position().line == 2
+        }
+        // From a use, F12 still goes to the declaration.
+        s.command(.GoDefinition)
+        assert s.sent_method() == "textDocument/definition"
+        s.answer("[$own]")
+        assert s.tabs[0].model.position() == editor.Position { line: 1, column: 10 }
+        assert s.sent_method() == ""
+        // An empty id turns the alternative off.
+        s.resources.user = SettingsLayer.read(std.json.Value.parse("{\"editor.gotoLocation.alternativeDefinitionCommand\":\"\"}")?)
+        s.tabs[0].model.goto(start)
+        s.command(.GoDefinition)
+        assert s.sent_method() == "textDocument/definition"
+        s.answer("[$own]")
+        assert s.tabs[0].model.position() == editor.Position { line: 1, column: 10 }
+        assert s.sent_method() == ""
+    }
+}
+
+test "peeks at the cursor's own place run the alternative of their command" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-peek-alternative")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let file = join(root, "main.ts")
+        std.sys.Fs.write(file, b"function answer() {}\nanswer();\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(file)
+        s.ls = lookup_client(root, "\"definitionProvider\":true,\"referencesProvider\":true,\"implementationProvider\":true,\"typeDefinitionProvider\":true,\"declarationProvider\":true")
+        let own = "[${wire_location(file, 0, 9, 15)}]"
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 12 })
+        for (action, method) in [(Action.PeekType, "textDocument/typeDefinition"), (Action.PeekDeclaration, "textDocument/declaration")] {
+            s.command(action)
+            assert s.sent_method() == method
+            s.answer(own)
+            assert s.mode == .Normal && s.sent_method() == "textDocument/references"
+            s.cancel()
+        }
+        // Implementations have no alternative unless the settings name one.
+        s.command(.PeekImplementation)
+        assert s.sent_method() == "textDocument/implementation"
+        s.answer(own)
+        assert s.mode == .References && s.sent_method() == ""
+        s.cancel()
+        for (id, method) in [("editor.action.revealDefinitionAside", "textDocument/definition"), ("editor.action.peekTypeDefinition", "textDocument/typeDefinition"),
+            ("editor.action.peekDeclaration", "textDocument/declaration")] {
+            s.resources.user = SettingsLayer.read(std.json.Value.parse("{\"editor.gotoLocation.alternativeImplementationCommand\":\"$id\"}")?)
+            s.command(.PeekImplementation)
+            assert s.sent_method() == "textDocument/implementation"
+            s.answer(own)
+            assert s.mode == .Normal && s.sent_method() == method
+            s.cancel()
+        }
+    }
+}
+
+// A project whose F12 has led to a declaration file outside its folder.
+fn library_workspace(base_dir: str) -> (Workbench, str) needs { std.sys.Fs, std.sys.Env, ui.WindowHost, ui.desktop.Host, FileMoves, std.os.Libc, std.sys.Process, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let root = join(base_dir, "project")
+    let libs = join(base_dir, "sdk")
+    std.sys.Fs.create_dir(root)?
+    std.sys.Fs.create_dir(libs)?
+    let file = join(root, "main.ts")
+    let library = join(libs, "first.d.ts")
+    std.sys.Fs.write(file, b"const value = answer();\n")?
+    std.sys.Fs.write(library, b"declare function answer(): Reply;\n")?
+    let s = Workbench { width: 1280.0, height: 800.0 }
+    s.folder(root)
+    assert s.open_file(file)
+    s.ls = lookup_client(root, "\"definitionProvider\":true,\"hoverProvider\":true,\"referencesProvider\":true,\"implementationProvider\":true,\"callHierarchyProvider\":true")
+    s.tabs[0].model.goto(editor.Position { line: 1, column: 15 })
+    s.command(.GoDefinition)
+    assert s.sent_method() == "textDocument/definition"
+    s.answer("[${wire_location(library, 0, 17, 23)}]")
+    assert s.active == 1 && same_path(s.tabs[1].path, library)
+    (move s, move library)
+}
+
+test "references, implementations and call hierarchies in a library file ask its server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let base_dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-library-tree")?
+        defer { std.sys.Fs.remove_tree(base_dir) ?? () }
+        let (s, library) = library_workspace(base_dir)?
+        for (action, method) in [(Action.FindReferences, "textDocument/references"), (Action.FindImplementations, "textDocument/implementation"),
+            (Action.CallHierarchy, "textDocument/prepareCallHierarchy"), (Action.PeekCalls, "textDocument/prepareCallHierarchy")] {
+            assert s.editor_entry(action)
+            s.command(action)
+            assert s.trees.len() == 1 && !s.refs.textual
+            let _ = s.tree_step()
+            assert last_sent(s).contains(method)
+            s.trees.clear()
+            s.cancel()
+            s.activate(1)
+        }
+        // A search can be repeated after the library editor has closed.
+        s.command(.FindReferences)
+        s.trees.clear()
+        s.command(.Close)
+        s.refresh_references()
+        assert s.tabs.len() == 1 && s.trees.len() == 1 && !s.refs.textual && same_path(s.trees[0].anchor.path, library)
+        // Without a server the search stays in the file.
+        s.trees.clear()
+        s.ls = LanguageClient {}
+        s.refresh_references()
+        assert s.trees.is_empty() && s.refs.textual
+    }
+}
+
+test "a library file restored after a restart keeps its server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        let base_dir = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-library-restore")?
+        defer { std.sys.Fs.remove_tree(base_dir) ?? () }
+        let (s, library) = library_workspace(base_dir)?
+        s.home = join(base_dir, "home")
+        assert s.write_profile()
+        let saved = load_profile(s.home)
+        let next = Workbench { width: 1280.0, height: 800.0 }
+        next.folder(s.tree.root)
+        next.ls = s.ls.clone()
+        next.restore(saved)
+        assert next.tabs.len() == 2 && same_path(next.tabs[next.active].path, library)
+        assert next.can_request(.ShowHover) && same_path(next.language_root(), s.tree.root)
+        // Only an open project can lend its server and its trust.
+        saved.files[1].library = parent(library)
+        let other = Workbench { width: 1280.0, height: 800.0 }
+        other.folder(s.tree.root)
+        other.restore(saved)
+        assert other.tabs.len() == 2 && other.tabs[1].library.is_empty()
+    }
+}
+
+struct LibraryCase {
+    id: str
+    file: str
+    source: str
+    word: str
+    next: str
+}
+
+// Chained F12 through files that ship with the language, using the installed
+// server. `word` is followed from the project and `next` from the first file.
+fn read_library(sample: LibraryCase)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, FileMoves, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(profile) = std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") else { std.r#test.skip("Requires the installed language server profile"); return }
+    let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-library-live")?
+    defer { std.sys.Fs.remove_tree(root) ?? () }
+    let file = join(root, sample.file)
+    std.sys.Fs.write(file, std.bytes.of_str(sample.source))?
+    if sample.id == "rust" {
+        std.sys.Fs.write(join(root, "Cargo.toml"), b"[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"lib.rs\"\n")?
+    }
+    let s = Workbench { home: profile.clone(), width: 1280.0, height: 800.0, trust: WorkspaceTrust { enabled: true } }
+    s.folder(root)
+    s.trust.allowed.push(root.clone())
+    assert s.open_file(file)
+    let active: Option<std.sys.IoChild> = .None
+    defer end_child(move active)
+    let parked: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
+    defer close_language_pipes(move parked)
+    assert s.language_frame(mut active, mut parked)
+    drive_client(mut s, mut active)
+    assert s.ls.automatic && s.ls.ready
+    let at = s.tabs[0].model.buffer.position(sample.source.rfind(sample.word) ?? 0)
+    s.tabs[0].model.goto(at)
+    // The first index can briefly answer with nothing.
+    for _ in 0..60u64 {
+        s.command(.GoDefinition)
+        drive_client(mut s, mut active)
+        s.cancel()
+        if s.active > 0 { break }
+        s.tabs[0].model.goto(at)
+        let _ = s.pump_language(mut active, 500000000)
+    }
+    assert s.active == 1 && !s.tree.in_workspace(s.tabs[1].path)
+    let library = s.tabs[1].path.clone()
+    std.sys.Stdio.eprintln("${sample.id}: $library")
+    // The file belongs to the project's server and does not start another.
+    s.ls.tick = true
+    let _ = s.language_frame(mut active, mut parked)
+    assert same_path(s.ls.root, root) && s.ls.ready && parked.is_empty() && s.ls.includes(s.tabs[1])
+    let place = s.tabs[1].model.position()
+    s.command(.ShowHover)
+    drive_client(mut s, mut active)
+    assert s.assist.tip.contains(sample.word)
+    s.cancel()
+    s.command(.Symbols)
+    drive_client(mut s, mut active)
+    assert s.mode == .Symbols && !s.symbols.is_empty()
+    s.cancel()
+    for _ in 0..400u64 {
+        let _ = s.pump_language(mut active, 80000000)
+        if s.ls.highlights.query.complete { break }
+    }
+    assert s.ls.highlights.query.complete && s.has_word_highlights()
+    if s.ls.folds.enabled {
+        for _ in 0..200u64 {
+            if s.tabs[1].folding.supplied { break }
+            let _ = s.pump_language(mut active, 80000000)
+        }
+        assert s.tabs[1].folding.supplied && !s.tabs[1].folding.ranges.is_empty()
+    }
+    if !s.ls.semantic.names.is_empty() {
+        let coloured = false
+        for _ in 0..200u64 {
+            for job in s.ls.semantic.jobs { if job.path == library && !job.spans.is_empty() { coloured = true } }
+            if coloured { break }
+            let _ = s.pump_language(mut active, 80000000)
+        }
+        assert coloured
+    }
+    // F12 on the declaration itself lists where it is used.
+    s.command(.GoDefinition)
+    drive_client(mut s, mut active)
+    assert s.mode == .References || s.active != 1 || s.tabs[1].model.position() != place
+    s.cancel()
+    s.activate(1)
+    let text = s.tabs[1].model.buffer.text()
+    let next = text.find(sample.next) ?? { assert false; return }
+    let from = s.tabs[1].model.buffer.position(next + sample.next.len() - 1)
+    s.tabs[1].model.goto(from)
+    s.command(.GoDefinition)
+    drive_client(mut s, mut active)
+    s.cancel()
+    std.sys.Stdio.eprintln("${sample.id}: then ${s.tabs[s.active].path}:${s.tabs[s.active].model.position().line}")
+    assert s.active != 1 || s.tabs[1].model.position() != from
+    assert same_path(s.language_root(), root) && s.can_request(.ShowHover) && !s.can_request(.RenameSymbol)
+    s.command(.Back)
+    assert s.active == 1 && s.tabs[1].model.position() == from
+    for tab in s.tabs { assert !tab.model.dirty() }
+}
+
+@timeout(ms: 90000)
+test "chained F12 reads lib.d.ts with the installed TypeScript server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_library(LibraryCase { id: "typescript", file: "main.ts", source: "const list: number[] = [];\nlist.push(1);\n", word: "push", next: "concat(...items: ConcatArray" })?
+    }
+}
+
+@timeout(ms: 90000)
+test "chained F12 reads typeshed with the installed Python server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_library(LibraryCase { id: "python", file: "main.py", source: "import json\n\ntext = json.dumps(1)\n", word: "dumps", next: "import JSONDecodeError" })?
+    }
+}
+
+@timeout(ms: 120000)
+test "chained F12 reads std with the installed Rust server" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, std.os.Libc } {
+        read_library(LibraryCase { id: "rust", file: "lib.rs", source: "pub fn f(a: Option<u8>) -> u8 { a.unwrap_or_default() }\n", word: "unwrap_or_default", next: "use crate::iter::{self, FusedIterator" })?
+    }
+}

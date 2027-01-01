@@ -116,7 +116,7 @@ fn Workbench.crumb_box(s: Workbench, l: Layout) -> ui.Rect {
 }
 
 fn Workbench.crumb_menu(mut s: Workbench, folder: str, selected: str) needs { std.sys.Fs } {
-    let tree = Explorer { root: folder.clone() }
+    let tree = Explorer { root: folder.clone(), rules: s.tree.rules.clone() }
     tree.refresh()
     if !tree.error.is_empty() { s.notice(tree.error); return }
     s.breadcrumbs.clear()

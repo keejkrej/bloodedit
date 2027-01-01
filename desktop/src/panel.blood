@@ -103,8 +103,8 @@ fn draw_panel(s: Workbench, l: Layout, mut p: Surface) {
             let w = if issue_count >= 10 { 23.0f32 } else { 16.0f32 }
             p.text(rect(at.x + 16.0, at.y, 56.0, at.h), names[i], ink)
             let label = rect(at.x + 72.0, at.y + 8.0, w, 16.0)
-            p.box(label, if t.light { t.accent } else { 0x4d7b99u32 }, 8.0)
-            p.text(label, badge, 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+            p.box(label, t.bars.badge, 8.0, t.bars.badge_edge)
+            p.text(label, badge, t.bars.badge_text, 11.0, ui.FACE_SEMIBOLD, .Center)
         } else { p.text(at, names[i], ink, 13.0, ui.FACE_REGULAR, .Center) }
         p.target(at, .Panel(panels[i]))
         x += w
@@ -118,12 +118,6 @@ fn draw_panel(s: Workbench, l: Layout, mut p: Surface) {
         draw_console_controls(s, l, x, mut p)
         draw_debug_console(s, l, body, mut p)
     } else if s.panel == .Output {
-        p.button(rect(right - 82.0, r.y + 5.0, 22.0, 23.0), "clear-all", .ClearConsole)
-        let count = std.num.min(s.output.len(), (std.f32.max(1.0, body.h - 10.0) / 19.0).to_u64())
-        for i in 0..count {
-            let end = s.output.len() - std.num.min(s.output_offset, s.output.len() - count)
-            let text = s.output[end - count + i]
-            p.text(rect(r.x + 20.0, body.y + 5.0 + 19.0 * i.to_f32(), r.w - 36.0, 19.0), text, t.text, 13.0, CODE)
-        }
+        draw_output(s, l, body, mut p)
     } else { draw_problem_tools(s, l, mut p); draw_problems(s, l, body, mut p) }
 }

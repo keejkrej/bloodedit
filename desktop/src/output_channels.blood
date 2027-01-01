@@ -1,0 +1,256 @@
+namespace bloodedit
+
+// One channel per language, like the output channels of the VS Code language
+// extensions. A channel outlives its server so a crash can still be read.
+const MAX_CHANNELS: u64 = 8
+const CHANNEL_LINES: u64 = 2000
+const CHANNEL_WIDTH: u64 = 2048
+const MAX_ERRORS: u64 = 65536
+const OUTPUT_ROW: f32 = 19.0
+
+struct OutputChannel {
+    name: str
+    lines: Vec<str> = []
+    partial: str = ""
+    offset: u64 = 0
+}
+
+fn clock_label(wall: i64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: wall }
+    let time = (std.time.local(stamp) ?? std.time.utc(stamp)).time
+    let hour = (time.hour.to_u64() + 11) % 12 + 1
+    let minute = "${100 + time.minute.to_u64()}"
+    let second = "${100 + time.second.to_u64()}"
+    "$hour:${minute[1..]}:${second[1..]} ${if time.hour >= 12 { "PM" } else { "AM" }}"
+}
+
+// Servers color their logs even when they write to a pipe.
+fn plain_output(text: str) -> str {
+    let result = ""
+    let escape = false
+    let sequence = false
+    for c in text.chars() {
+        if escape {
+            escape = false
+            sequence = c == '['
+        } else if sequence {
+            sequence = c < '@' || c > '~'
+        } else if c == '\u{1b}' { escape = true }
+        else if c == '\t' { result.push("    ") }
+        else if c >= ' ' && c != '\u{7f}' { result.push_char(c) }
+    }
+    move result
+}
+
+fn OutputChannel.append(mut c: OutputChannel, text: str) {
+    c.lines.push(limited(plain_output(text), CHANNEL_WIDTH))
+    if c.offset > 0 { c.offset += 1 }
+    // Dropping in batches keeps a chatty server linear.
+    if c.lines.len() > CHANNEL_LINES + 200 { c.lines.drop_front(c.lines.len() - CHANNEL_LINES) }
+    c.offset = std.num.min(c.offset, c.lines.len() - 1)
+}
+
+fn OutputChannel.log(mut c: OutputChannel, text: str) {
+    for line in limited(text, MAX_ERRORS).split("\n") { c.append(line) }
+}
+
+fn OutputChannel.feed(mut c: OutputChannel, text: str) {
+    let pending = std.mem.replace(mut c.partial, "")
+    pending.push(text)
+    let start: u64 = 0
+    while (try pending[start..].find("\n")).ok() is .Some(n) {
+        c.append(pending[start..start + n])
+        start += n + 1
+    }
+    if pending.len() - start > MAX_ERRORS { c.append(pending[start..]) }
+    else { c.partial = pending[start..].clone() }
+}
+
+fn channel_name(id: str) -> str {
+    "${server_name(if shares_server(id, "typescript") { "typescript" } else { id.clone() })} Language Server"
+}
+
+fn Workbench.output_channel(mut s: Workbench, name: str) -> u64 {
+    for i in 0..s.channels.len() { if s.channels[i].name == name { return i } }
+    if s.channels.len() == MAX_CHANNELS {
+        let old = for i in 0..MAX_CHANNELS { if s.channels[i].name != s.channel { break i } } else { 0u64 }
+        let _ = s.channels.try_remove(old)
+    }
+    s.channels.push(OutputChannel { name: name.clone() })
+    s.channels.len() - 1
+}
+
+fn message_level(params: std.json.Value) -> str {
+    match number_field(params, "type") ?? 0 { 1 => "Error", 2 => "Warn ", 3 => "Info ", 5 => "Debug", _ => "" }
+}
+
+fn Workbench.log_message(mut s: Workbench, params: std.json.Value) {
+    let text = string_field(params, "message")
+    if text.is_empty() { return }
+    let level = message_level(params)
+    let n = s.output_channel(channel_name(s.ls.language))
+    s.channels[n].log(if level.is_empty() { move text } else { "[$level - ${s.clock}] $text" })
+}
+
+// Moves what the server wrote to stderr since the last poll into its channel.
+fn Workbench.log_server(mut s: Workbench) -> bool {
+    let n = s.output_channel(channel_name(s.ls.language))
+    let failed = s.ls.transport.failed
+    let bytes = std.mem.replace(mut s.ls.transport.errors, std.bytes.Bytes.new())
+    if bytes.is_empty() && !failed { return false }
+    let keep = if failed { bytes.len() } else { complete_text(bytes.view_range(0, bytes.len())) }
+    s.channels[n].feed(std.text.from_utf8_lossy(bytes.view_range(0, keep)))
+    s.ls.transport.errors.push_bytes(bytes.view_range(keep, bytes.len()))
+    if failed {
+        if !s.channels[n].partial.is_empty() { s.channels[n].feed("\n") }
+        s.channels[n].log("[Error - ${s.clock}] Connection to server got closed.")
+    }
+    s.panel_visible && s.panel == .Output && s.channel == s.channels[n].name
+}
+
+// A read can end inside a UTF-8 scalar. The rest arrives with the next one.
+fn complete_text(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    for back in 1..std.num.min(4u64, n + 1) {
+        let b = bytes[n - back]
+        if b < 128 { return n }
+        if b >= 192 {
+            let size = if b >= 240 { 4u64 } else if b >= 224 { 3u64 } else { 2u64 }
+            return if size > back { n - back } else { n }
+        }
+    }
+    n
+}
+
+fn Workbench.shown_channel(s: Workbench) -> Option<u64> {
+    for i in 0..s.channels.len() { if s.channels[i].name == s.channel { return .Some(i) } }
+    .None
+}
+
+fn Workbench.output_menu(s: Workbench) -> Vec<Choice> {
+    let rows: Vec<Choice> = [item("Bloodedit", .OutputChannel(0))]
+    for i in 0..s.channels.len() { rows.push(item(s.channels[i].name, .OutputChannel(i + 1))) }
+    move rows
+}
+
+fn Workbench.output_action(mut s: Workbench, action: Action) {
+    match action {
+        .OutputChannel(i) => s.channel = if i > 0 && i <= s.channels.len() { s.channels[i - 1].name.clone() } else { "" }
+        .ShowServerOutput => {
+            let name = channel_name(s.ls.language)
+            let _ = s.output_channel(name)
+            s.channel = move name
+            s.panel_open(.Output, false)
+        }
+        .OutputChannels => {
+            s.panel_open(.Output, false)
+            let at = channel_box(s.dimensions())
+            s.anchor_x = at.x + at.w - 18.0
+            s.anchor_y = at.y + at.h
+            s.pick(.Menu(37))
+            s.menu_hot = true
+            s.selected = if s.shown_channel() is .Some(n) { n + 1 } else { 0 }
+        }
+        _ => {}
+    }
+}
+
+fn Workbench.clear_output(mut s: Workbench) {
+    if s.shown_channel() is .Some(n) {
+        s.channels[n].lines.clear()
+        s.channels[n].offset = 0
+    } else { s.output.clear(); s.output_offset = 0 }
+}
+
+fn wrap_output(line: str, columns: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for part in line.split("\n") {
+        if part.len() <= columns { rows.push(part.clone()); continue }
+        let width: u64 = 0
+        let start: u64 = 0
+        let at: u64 = 0
+        while at < part.len() {
+            let cell = std.text.cluster_in(part, at, part.len())
+            if width + cell.width > columns && width > 0 {
+                rows.push(part[start..at].clone())
+                start = at
+                width = 0
+            }
+            width += cell.width
+            at = cell.end
+        }
+        rows.push(part[start..].clone())
+    }
+    move rows
+}
+
+fn output_page(r: ui.Rect) -> (u64, u64) {
+    let rows = (std.f32.max(OUTPUT_ROW, r.h - 44.0) / OUTPUT_ROW).to_u64()
+    (rows, std.num.max(8u64, (std.f32.max(1.0, r.w - 40.0) / 7.1475).to_u64()))
+}
+
+// Lines that stay below the view when the first line is at its top.
+fn output_limit(lines: [str], rows: u64, columns: u64) -> u64 {
+    let used: u64 = 0
+    for i in 0..lines.len {
+        used += wrap_output(lines[i], columns).len()
+        if used > rows { return lines.len - std.num.max(i, 1u64) }
+    }
+    0
+}
+
+fn Workbench.scroll_output(mut s: Workbench, r: ui.Rect, amount: f32) {
+    let (rows, columns) = output_page(r)
+    if s.shown_channel() is .Some(n) {
+        let limit = output_limit(s.channels[n].lines.view_of(), rows, columns)
+        s.channels[n].offset = shift_index(s.channels[n].offset, -amount, limit)
+    } else {
+        let limit = output_limit(s.output.view_of(), rows, columns)
+        s.output_offset = shift_index(s.output_offset, -amount, limit)
+    }
+}
+
+fn visible_output(lines: [str], offset: u64, rows: u64, columns: u64) -> Vec<str> {
+    let end = lines.len - std.num.min(offset, lines.len)
+    let start = end
+    let parts: Vec<Vec<str>> = []
+    let used: u64 = 0
+    while start > 0 && used < rows {
+        start -= 1
+        let part = wrap_output(lines[start], columns)
+        used += part.len()
+        parts.push(move part)
+    }
+    let skip = used.saturating_sub(rows)
+    let shown: Vec<str> = []
+    for i in 0..parts.len() {
+        for row in parts[parts.len() - 1 - i] {
+            if skip > 0 { skip -= 1 } else { shown.push(row.clone()) }
+        }
+    }
+    move shown
+}
+
+fn channel_box(l: Layout) -> ui.Rect {
+    let r = l.panel
+    let w = std.f32.clamp(r.w - 480.0, 44.0, 190.0)
+    rect(r.x + r.w - 92.0 - w, r.y + 5.0, w, 23.0)
+}
+
+fn draw_output(s: Workbench, l: Layout, body: ui.Rect, mut p: Surface) {
+    let t = p.t
+    let r = l.panel
+    let at = channel_box(l)
+    p.box(at, if s.hover == .OutputChannels { t.hover } else { t.chrome }, 3.0, t.key)
+    let name = if s.channel.is_empty() { "Bloodedit" } else { s.channel.clone() }
+    p.text(rect(at.x + 8.0, at.y, at.w - 28.0, at.h), name, t.text, 12.0)
+    p.icon(rect(at.x + at.w - 20.0, at.y, 16.0, at.h), "chevron-down", t.secondary, 13.0)
+    p.target(at, .OutputChannels)
+    p.button(rect(r.x + r.w - 82.0, r.y + 5.0, 22.0, 23.0), "clear-all", .ClearConsole)
+    let (rows, columns) = output_page(r)
+    let shown = if s.shown_channel() is .Some(n) { visible_output(s.channels[n].lines.view_of(), s.channels[n].offset, rows, columns) }
+        else { visible_output(s.output.view_of(), s.output_offset, rows, columns) }
+    for i in 0..shown.len() {
+        p.text(rect(r.x + 20.0, body.y + 5.0 + OUTPUT_ROW * i.to_f32(), r.w - 36.0, OUTPUT_ROW), shown[i], t.text, 13.0, CODE)
+    }
+}

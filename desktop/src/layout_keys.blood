@@ -1,0 +1,163 @@
+namespace bloodedit
+
+@derive(Copy, Eq)
+enum Part { Editor, Panel, Sidebar }
+
+fn Workbench.focused_part(s: Workbench) -> Part {
+    if s.in_terminal() || problem_focus(s.mode) || debug_focus(s.mode) { return .Panel }
+    if s.focus_tree || s.mode == .TreeFind || s.mode == .WorkspaceSearch || s.mode == .SearchFilter || s.mode == .SearchResults ||
+        s.mode == .CommitInput || s.mode == .ExtensionFilter || s.refs.focus { return .Sidebar }
+    .Editor
+}
+
+// Parts without anything to focus are passed over, like hidden ones.
+fn Workbench.can_focus(s: Workbench, part: Part) -> bool {
+    match part {
+        .Editor => true
+        .Panel => s.panel_visible && !s.zen && s.panel != .Output
+        .Sidebar => s.side_visible && !s.zen && s.side != .Run && s.side != .References && (s.side != .Source || s.repo.view.changes && !s.repo.view.collapsed)
+    }
+}
+
+fn Workbench.next_part(mut s: Workbench, forward: bool) {
+    let order: [Part; 3] = [.Editor, .Panel, .Sidebar]
+    let current = s.focused_part()
+    let at = for i in 0..3u64 { if order[i] == current { break i } } else { 0u64 }
+    for _ in 0..3u64 {
+        at = (at + if forward { 1u64 } else { 2u64 }) % 3
+        if !s.can_focus(order[at]) { continue }
+        s.cancel()
+        s.focus_tree = false
+        s.console.focus = false
+        match order[at] {
+            .Editor => {}
+            .Panel => { let panel = s.panel; s.panel_open(panel, false); if panel == .DebugConsole { s.pick(.DebugInput) } }
+            .Sidebar => { let side = s.side; s.switch_to(side, false) }
+        }
+        return
+    }
+}
+
+// The lists and fields of the panel and side bar read keys themselves, so
+// this has to come before them.
+fn Workbench.part_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    if key != (ui.KeyIn.F { n: 6 }) || s.chord || s.keymap.capturing || s.keymap.recording || s.mode != .Normal && s.focused_part() == .Editor { return false }
+    if s.first_key(key, mods) { return true }
+    let action = s.shortcut_now(key, mods)
+    if action != .NextPart && action != .PreviousPart { return false }
+    s.command(action)
+    true
+}
+
+fn Workbench.focus_side_bar(mut s: Workbench) {
+    s.zen = false
+    s.console.focus = false
+    let side = s.side
+    s.switch_to(side, false)
+}
+
+fn Workbench.tab_at(mut s: Workbench, index: u64) needs { std.sys.Fs } {
+    let group = s.group_members(s.right)
+    if group.is_empty() || index != LAST_TAB && index >= group.len() { return }
+    s.cancel()
+    s.focus_tree = false
+    s.console.focus = false
+    s.remember()
+    s.activate(group[std.num.min(index, group.len() - 1)])
+}
+
+const LAST_TAB: u64 = 1000000
+
+fn Workbench.focus_side_group(mut s: Workbench, right: bool) needs { std.sys.Fs } {
+    if s.split.is_some() || !right { s.focus_group(right) }
+}
+
+// Only the first group can grow a neighbour, because there are two at most.
+fn Workbench.move_to_group(mut s: Workbench, next: bool) {
+    if next && !s.right || !next && s.right && s.split.is_some() { s.transfer_editor(next) }
+}
+
+fn Workbench.close_group(mut s: Workbench) needs { std.sys.Fs } {
+    s.cancel()
+    s.closing_all = true
+    s.keep_other = true
+    s.keep_index = NO_TAB
+    s.close_remaining()
+}
+
+const NO_TAB: u64 = 1000000000
+
+fn Workbench.close_folder(mut s: Workbench) needs { std.sys.Fs } {
+    if s.tree.root.is_empty() { return }
+    s.cancel()
+    s.closing_all = true
+    s.closing_folder = true
+    s.close_remaining()
+}
+
+fn Workbench.forget_folder(mut s: Workbench) needs { std.sys.Fs } {
+    s.closing_folder = false
+    s.tree = Explorer {}
+    s.work = Workspace {}
+    s.refs = ReferenceList {}
+    s.repo = Repository {}
+    s.cut = CutItem {}
+    s.filter = ""
+    if s.ls.running { s.ls.stop = true }
+    s.read_workspace()
+    s.profile_dirty = true
+}
+
+fn Workbench.compare_clipboard(mut s: Workbench) needs { std.sys.Fs, ui.WindowHost } {
+    if !s.has_file() || s.tabs[s.active].path.is_empty() || s.in_diff() { s.notice("Open a file to compare it with the clipboard."); return }
+    let clip = editor.normalized(s.clip_read() ?? "")
+    let name = s.tabs[s.active].name.clone()
+    let path = s.tabs[s.active].path.clone()
+    let text = s.tabs[s.active].model.buffer.text()
+    let title = "Clipboard ↔ $name"
+    s.compare(title, clip, text, "Clipboard", name, path, name)
+    let _ = s.link_file_diff(title, path)
+}
+
+// VS Code keeps these commands from the shell, and the shell never reads
+// Ctrl+Shift with a letter or Ctrl with punctuation. Everything else is typed.
+fn Workbench.skips_shell(s: Workbench, action: Action, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match action {
+        .Commands | .QuickOpen | .TogglePanel | .RunFile | .DebugStart | .Fullscreen | .NextPart | .PreviousPart |
+            .RecentEditor | .ReverseRecent | .Terminal | .NewTerminal => return true
+        .StepOver | .StepIn | .StepOut => return s.debug.paused
+        .DebugStop | .DebugRestart | .DebugPause => return s.debug.active
+        _ => {}
+    }
+    if !mods.cmd || mods.opt || !command_id(action).starts_with("workbench.") || action == .Symbols || action == .AllSymbols { return false }
+    let ui.KeyIn.Char { ch } = key else { return false }
+    let name = std.text.lower(glyph(ch))
+    if name.len() != 1 || name == "v" || name == "c" { return false }
+    let c = name.byte(0)
+    if mods.shift { return true }
+    !std.text.is_ascii_alnum(c) && c != 91 && c != 92 && c != 93 || c == 48 || c == 49 || c == 50 || c == 57
+}
+
+// Fields that stay open next to the editor, unlike pickers and dialogs.
+fn text_field(mode: Mode) -> bool {
+    is_find(mode) || problem_focus(mode) || debug_focus(mode) || mode == .WorkspaceSearch || mode == .SearchFilter ||
+        mode == .TreeFind || mode == .ExtensionFilter || mode == .CommitInput || mode == .TerminalFind
+}
+
+// Workbench shortcuts have no focus condition in VS Code, so they run from
+// text fields as well. The problem keys also accept the editor's Find widget.
+fn Workbench.leave_field(mut s: Workbench, action: Action) -> bool needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host, FileMoves } {
+    let global = action is .Menu(_) || command_id(action).starts_with("workbench.") || is_find(s.mode) && marker_key(action)
+    if !global { return false }
+    let part = s.focused_part()
+    let stays = match action {
+        .ToggleAuxiliary | .FontUp | .FontDown | .ResetZoom | .Fullscreen => true
+        .ToggleSide => part != .Sidebar
+        // The panel takes the focus when it opens.
+        .TogglePanel => part != .Panel && s.panel_visible
+        _ => false
+    }
+    if !stays { s.cancel() }
+    s.command(action)
+    true
+}

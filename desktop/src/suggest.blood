@@ -175,13 +175,15 @@ fn Workbench.suggest_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool
     false
 }
 
-fn cursor_popup(s: Workbench, l: Layout, anchor: u64, width: f32, height: f32, above: bool) -> ui.Rect {
-    let tab = s.tabs[s.active]
+fn cursor_popup(s: Workbench, window: Layout, anchor: u64, width: f32, height: f32, above: bool, other: bool = false) -> ui.Rect {
+    let index = s.group_tab(other) ?? s.active
+    let l = s.group_layout(window, other)
+    let tab = s.tabs[index]
     let line = tab.model.buffer.line_at(anchor)
     let col = tab.model.visual(anchor)
     let x = l.content.x
     let y = l.content.y
-    let rows = viewport(tab, tab.view(), l, s.wrapped(tab))
+    let rows = viewport(tab, s.group_view(index, other), l, s.wrapped(tab))
     for i in 0..rows.len() {
         let row = rows[i]
         if row.line == line && col_in_band(row.band, col, l.columns) {

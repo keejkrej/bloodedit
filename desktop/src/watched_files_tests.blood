@@ -1,0 +1,199 @@
+namespace bloodedit
+
+fn watch_request(root: str, watchers: str) -> std.json.Value {
+    std.json.Value.parse("{\"id\":5,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"w\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":$watchers}}]}}") ?? .Null
+}
+
+test "watched file registrations accept globs, relative patterns and kinds" {
+    provide { std.sys.Host } {
+        let s = Workbench {}
+        s.ls = LanguageClient { root: "C:/p", running: true, ready: true, language: "rust" }
+        let list = "[{\"globPattern\":\"**/*.{rs,toml}\"},{\"globPattern\":{\"baseUri\":\"file:///C:/lib\",\"pattern\":\"*.py\"},\"kind\":4},{\"globPattern\":\"C:/other/src/**/*.rs\",\"kind\":1},{\"globPattern\":7},{\"globPattern\":{\"baseUri\":\"https://x/\",\"pattern\":\"**\"}}]"
+        let _ = s.receive_language(watch_request("C:/p", list))
+        assert s.ls.transport.out[0] == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}"
+        assert s.ls.watchers.len() == 3
+        assert s.ls.watchers[0].wants(watch_key("C:/p/a/b.rs"), 2) && s.ls.watchers[0].wants(watch_key("C:\\p\\Cargo.toml"), 1)
+        assert !s.ls.watchers[0].wants(watch_key("C:/p/a.txt"), 2) && !s.ls.watchers[0].wants(watch_key("C:/other/a.rs"), 2)
+        assert s.ls.watchers[1].wants(watch_key("C:/lib/a.py"), 3) && !s.ls.watchers[1].wants(watch_key("C:/lib/a.py"), 1) && !s.ls.watchers[1].wants(watch_key("C:/lib/sub/a.py"), 3)
+        assert s.ls.watchers[2].wants(watch_key("C:/other/src/x/a.rs"), 1)
+        if std.os.target() is .Windows { assert s.ls.watchers[0].wants(watch_key("c:\\P\\A\\B.RS"), 2) }
+        assert !s.ls.watchers[0].wants(watch_key("C:/pp/a.rs"), 2) && !s.ls.watchers[2].wants(watch_key("C:/other/srcs/a.rs"), 1)
+        assert s.watch_bases().len() == 3 && same_path(s.watch_bases()[2], "C:/other/src")
+        // A server cannot make the editor watch a whole drive.
+        let _ = s.receive_language(watch_request("C:/p", "[{\"globPattern\":\"C:/**\"}]"))
+        assert s.watch_bases().len() == 3
+        s.ls.transport.out.clear()
+        let _ = s.receive_language(std.json.Value.parse("{\"id\":6,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"x\",\"method\":\"textDocument/rename\"}]}}")?)
+        assert s.ls.transport.out[0].contains("\"error\"")
+        let _ = s.receive_language(std.json.Value.parse("{\"id\":7,\"method\":\"client/unregisterCapability\",\"params\":{\"unregisterations\":[{\"id\":\"w\",\"method\":\"workspace/didChangeWatchedFiles\"}]}}")?)
+        assert s.ls.watchers.is_empty() && s.watch_bases().is_empty()
+    }
+}
+
+test "file changes are combined before a server hears about them" {
+    let watch = FileWatch {}
+    for (path, kind) in [("a", 1u64), ("a", 2), ("b", 3), ("b", 1), ("c", 1), ("c", 3), ("d", 2), ("d", 3)] { watch.add(path, kind) }
+    assert watch.changes.lookup("a") == .Some(1) && watch.changes.lookup("b") == .Some(2)
+    assert watch.changes.lookup("c").is_none() && watch.changes.lookup("d") == .Some(3)
+}
+
+fn watch_until(mut s: Workbench, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, FileEvents } {
+    for _ in 0..100u64 {
+        s.ls.tick = true
+        s.watch_step()
+        for item in s.ls.transport.out { if item.contains(text) { return true } }
+        std.time.sleep(std.time.millis(30))
+    }
+    false
+}
+
+test "changes in closed folders reach the server that watches them" {
+    provide { std.sys.Host, FileEvents, std.os.Libc } {
+        if std.os.target() is .Windows {} else { std.r#test.skip("File watching is only implemented on Windows"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-watch")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(join(root, "deep/er"))?
+        std.sys.Fs.make_dir_all(join(root, ".git/objects/ab"))?
+        let s = Workbench {}
+        s.services.files.available = true
+        s.ls = LanguageClient { root: root.clone(), running: true, ready: true, language: "rust" }
+        let _ = s.receive_language(watch_request(root, "[{\"globPattern\":\"**/*.rs\"}]"))
+        s.ls.tick = true
+        s.watch_step()
+        assert s.services.files.folders.len() == 1
+        s.ls.transport.out.clear()
+        let file = join(root, "deep/er/new é.rs")
+        std.sys.Fs.write(join(root, ".git/objects/ab/x.rs"), b"no")?
+        std.sys.Fs.write(join(root, "deep/er/note.txt"), b"no")?
+        std.sys.Fs.write(file, b"fn a() {}")?
+        assert watch_until(mut s, "\"type\":1")
+        assert s.ls.transport.out.len() == 1
+        assert s.ls.transport.out[0].contains(std.json.encode(file_uri(clean(file))))
+        assert !s.ls.transport.out[0].contains(".git") && !s.ls.transport.out[0].contains("note.txt")
+        std.sys.Fs.write(file, b"fn b() {}")?
+        assert watch_until(mut s, "\"type\":2")
+        std.sys.Fs.remove(file)?
+        assert watch_until(mut s, "\"type\":3")
+        // The folder is released as soon as no server needs it.
+        s.ls = LanguageClient {}
+        s.watch_step()
+        assert s.services.files.folders.is_empty()
+    }
+}
+
+// Rewrite a file that is not open and wait until hover in the open file
+// shows the new type.
+fn follow_change(root: str, file: str, at: editor.Position, target: str, source: str, before: str, after: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host, FileMoves, FileEvents, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError } {
+    let s = Workbench { home: std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME") ?? "" }
+    s.services.files.available = true
+    s.folder(root)
+    assert s.open_file(file)
+    let server: Option<std.sys.IoChild> = .None
+    defer end_child(move server)
+    s.command(.LanguageStart)
+    drive_client(mut s, mut server)
+    assert s.ls.ready
+    s.tabs[0].model.goto(at)
+    for text in [before.clone(), after.clone()] {
+        if text == after {
+            assert !s.ls.watchers.is_empty() && !s.services.files.folders.is_empty()
+            std.sys.Fs.write(target, std.bytes.of_str(source))?
+        }
+        let seen = false
+        for _ in 0..200u64 {
+            s.cancel()
+            s.command(.ShowHover)
+            drive_client(mut s, mut server)
+            seen = s.assist.tip.contains(text)
+            if seen && !s.services.files.folders.is_empty() { break }
+            for _ in 0..5u64 {
+                s.ls.tick = true
+                s.watch_step()
+                let _ = s.pump_language(mut server, 40000000)
+            }
+        }
+        assert seen
+    }
+    s.stop_language(mut server)
+    s.watch_step()
+    assert s.services.files.folders.is_empty()
+}
+
+@timeout(ms: 90000)
+test "live Pyright sees a changed module that is not open" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, FileEvents } {
+        if std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME").is_none() || !(std.os.target() is .Windows) { std.r#test.skip("Requires the installed language server profile"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-watch-py")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(join(root, "pkg"))?
+        std.sys.Fs.write(join(root, "main.py"), b"from pkg.source import answer\n\nresult = answer()\n")?
+        std.sys.Fs.write(join(root, "pkg/source.py"), b"def answer() -> int:\n    return 42\n")?
+        follow_change(root, join(root, "main.py"), editor.Position { line: 3, column: 12 }, join(root, "pkg/source.py"),
+            "def answer() -> str:\n    return ''\n", "-> int", "-> str")?
+    }
+}
+
+@timeout(ms: 120000)
+test "live rust-analyzer sees a changed module that is not open" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves, FileEvents } {
+        if std.sys.Env.var("BLOODEDIT_TEST_LSP_HOME").is_none() || !(std.os.target() is .Windows) { std.r#test.skip("Requires the installed language server profile"); return }
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-watch-rs")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(join(root, "src"))?
+        std.sys.Fs.write(join(root, "Cargo.toml"), b"[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")?
+        std.sys.Fs.write(join(root, "src/lib.rs"), b"mod source;\npub fn result() { source::answer(); }\n")?
+        std.sys.Fs.write(join(root, "src/source.rs"), b"pub fn answer() -> u64 { 42 }\n")?
+        follow_change(root, join(root, "src/lib.rs"), editor.Position { line: 2, column: 30 }, join(root, "src/source.rs"),
+            "pub fn answer() -> i16 { 42 }\n", "-> u64", "-> i16")?
+    }
+}
+
+fn watch_index(mut s: Workbench, rounds: u64) needs { std.sys.Fs, std.sys.Clock, FileEvents } {
+    for _ in 0..rounds {
+        s.watch_step()
+        if !s.work.current { return }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+test "a watched folder is only indexed again after its files change" {
+    provide { std.sys.Host, FileEvents, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        if std.os.target() is .Windows {} else { std.r#test.skip("File watching is only implemented on Windows"); return }
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-watch-index")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(join(root, "deep/er"))?
+        std.sys.Fs.make_dir_all(join(root, ".git"))?
+        std.sys.Fs.write(join(root, "deep/er/a.ts"), b"one")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.services.files.available = true
+        s.folder(root)
+        s.watch_step()
+        assert s.services.files.folders.is_empty()
+        s.command(.QuickOpen)
+        for _ in 0..40u64 { s.watch_step(); if s.index_busy() { s.advance_index() } }
+        assert s.services.files.folders.len() == 1 && !s.work.current
+        s.cancel()
+        // The first walk began before the watch, so one more is needed.
+        s.command(.QuickOpen)
+        for _ in 0..40u64 { if s.index_busy() { s.advance_index() } }
+        s.cancel()
+        std.sys.Fs.write(join(root, ".git/index.lock"), b"")?
+        std.sys.Fs.write(join(root, "deep/er/a.ts"), b"two")?
+        watch_index(mut s, 10)
+        s.command(.QuickOpen)
+        assert s.work.current && !s.work.walker.is_some()
+        s.cancel()
+        // A folder that moves reports only itself.
+        std.sys.Fs.rename(join(root, "deep/er"), join(root, "deep/far"))?
+        watch_index(mut s, 100)
+        s.command(.QuickOpen)
+        for _ in 0..40u64 { if s.index_busy() { s.advance_index() } }
+        assert s.work.files.len() == 1 && s.work.files[0].contains("far") && s.work.current
+        s.refresh_index()
+        s.cancel()
+        s.work.walker = .None
+        s.watch_step()
+        assert s.services.files.folders.is_empty()
+    }
+}

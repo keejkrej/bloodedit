@@ -8,6 +8,7 @@ struct Transport {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     out: Vec<str> = []
     failed: bool = false
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 fn framed(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
@@ -38,7 +39,7 @@ fn Transport.packet(mut tr: Transport) -> Option<std.json.Value> {
     .Some(move msg)
 }
 
-fn Transport.flush(mut tr: Transport, mut child: std.sys.PipeChild) needs { std.sys.Process } {
+fn Transport.flush(mut tr: Transport, mut child: std.sys.IoChild) {
     let out = std.mem.replace(mut tr.out, [])
     for msg in out {
         let wire = framed(msg)
@@ -46,18 +47,28 @@ fn Transport.flush(mut tr: Transport, mut child: std.sys.PipeChild) needs { std.
     }
 }
 
-fn Transport.receive(mut tr: Transport, mut child: std.sys.PipeChild, timeout_ns: u64) needs { std.sys.Process } {
+fn Transport.receive(mut tr: Transport, mut child: std.sys.IoChild, timeout_ns: u64) {
+    tr.receive_errors(mut child)
     for i in 0..16u64 {
         let wait = if i == 0 { timeout_ns } else { 0u64 }
-        match try child.read_within(mut tr.bytes, wait) {
-            .Ok(n) => if n == 0 || tr.bytes.len() > MAX_PACKET + 65536 { tr.failed = true; return }
-            .Err(e) => { if e.kind != .TimedOut { tr.failed = true }; return }
+        match try child.read_stdout_within(mut tr.bytes, wait) {
+            .Ok(n) => if n == 0 || tr.bytes.len() > MAX_PACKET + 65536 { tr.failed = true; tr.receive_errors(mut child); return }
+            .Err(e) => { if e.kind != .TimedOut { tr.failed = true; tr.receive_errors(mut child) }; return }
         }
         if tr.bytes.len() >= 65536 { return }
     }
 }
 
-fn end_child(move slot: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+// A child blocks once its stderr pipe is full, so read it even when nobody shows it.
+fn Transport.receive_errors(mut tr: Transport, mut child: std.sys.IoChild) {
+    for _ in 0..16u64 {
+        let n = child.read_stderr_within(mut tr.errors, 0) ?? 0
+        if n == 0 { break }
+        if tr.errors.len() > MAX_ERRORS { tr.errors.consume(tr.errors.len() - MAX_ERRORS) }
+    }
+}
+
+fn end_child(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
     if move slot is .Some(child) { child.abort() }
 }
 

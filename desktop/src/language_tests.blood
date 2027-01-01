@@ -1,6 +1,6 @@
 namespace bloodedit
 
-fn drive_client(mut s: Workbench, mut server: Option<std.sys.PipeChild>)
+fn drive_client(mut s: Workbench, mut server: Option<std.sys.IoChild>)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     for _ in 0..180u64 {
         let _ = s.pump_language(mut server, 80000000)
@@ -18,7 +18,7 @@ test "Blood SDK language server handles real initialization and document symbols
         let s = Workbench {}
         s.folder(root)
         assert s.open_file(file)
-        let server: Option<std.sys.PipeChild> = .None
+        let server: Option<std.sys.IoChild> = .None
         defer end_child(move server)
         s.command(.LanguageStart)
         drive_client(mut s, mut server)
@@ -50,7 +50,7 @@ test "live TypeScript server supports hover, definition, member completion, rena
         let s = Workbench { home: root.clone() }
         s.folder(root)
         assert s.open_file(file)
-        let server: Option<std.sys.PipeChild> = .None
+        let server: Option<std.sys.IoChild> = .None
         defer end_child(move server)
         s.command(.LanguageStart)
         drive_client(mut s, mut server)

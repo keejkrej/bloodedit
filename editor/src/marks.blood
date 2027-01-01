@@ -1,0 +1,46 @@
+namespace editor
+
+/// Make several non-empty matches the selections. A match that is already the
+/// primary selection stays first, as in "Select All Occurrences of Find Match".
+pub fn Model.select_ranges(mut m: Model, ranges: [Selection]) -> bool {
+    if ranges.len == 0 || ranges.len > CURSOR_LIMIT { return false }
+    let first = m.primary()
+    let next: Vec<Selection> = []
+    for r in ranges {
+        if !m.buffer.boundary(r.anchor) || !m.buffer.boundary(r.caret) { return false }
+        if r == first { next.push(r) }
+    }
+    for r in ranges { if r != first { next.push(r) } }
+    m.selections = move next
+    m.goal = .None
+    true
+}
+
+fn Model.track_marks(mut m: Model, lo: u64, hi: u64, size: u64) {
+    if m.anchor is .Some(at) { m.anchor = .Some(shifted(at, lo, hi, size)) }
+    if m.scope is .Some(r) {
+        m.scope = .Some(Selection { anchor: shifted(r.lo(), lo, hi, size), caret: shifted(r.hi(), lo, hi, size) })
+    }
+}
+
+test "the selection anchor and find scope follow edits and undo" {
+    let m = Model.new("one two three")
+    m.anchor = .Some(4)
+    m.scope = .Some(Selection { anchor: 4, caret: 7 })
+    assert m.replace(0, 3, "first")
+    assert m.anchor == .Some(6) && m.scope == .Some(Selection { anchor: 6, caret: 9 })
+    assert m.replace(7, 8, "wwww")
+    assert m.scope == .Some(Selection { anchor: 6, caret: 12 })
+    assert m.undo() && m.undo()
+    assert m.anchor == .Some(4) && m.scope == .Some(Selection { anchor: 4, caret: 7 })
+}
+
+test "selecting every match keeps the current match primary" {
+    let m = Model.new("aa bb aa bb aa")
+    m.select(Selection { anchor: 6, caret: 8 })
+    let hits = [Selection { anchor: 0, caret: 2 }, Selection { anchor: 6, caret: 8 }, Selection { anchor: 12, caret: 14 }]
+    assert m.select_ranges(hits) && m.selections.len() == 3
+    assert m.primary() == hits[1] && m.selections[2] == hits[2]
+    let none: Vec<Selection> = []
+    assert !m.select_ranges(none)
+}

@@ -1,0 +1,141 @@
+namespace bloodedit
+
+// Every way to ask about the symbol at the cursor. Jumping, peeking and
+// opening beside the editor share one request and differ in the result.
+fn code_lookup(a: Action) -> bool {
+    match a {
+        .GoDefinition | .RevealAside | .PeekDefinition | .GoDeclaration | .PeekDeclaration | .GoType | .PeekType |
+        .GoImplementation | .PeekImplementation | .References | .PeekReferences |
+        .FindReferences | .FindImplementations | .CallHierarchy | .PeekCalls => true
+        _ => false
+    }
+}
+
+fn base_lookup(a: Action) -> Action {
+    match a {
+        .RevealAside | .PeekDefinition => .GoDefinition
+        .PeekDeclaration => .GoDeclaration
+        .PeekType => .GoType
+        .PeekImplementation | .FindImplementations => .GoImplementation
+        .PeekReferences | .FindReferences => .References
+        .PeekCalls => .CallHierarchy
+        _ => a
+    }
+}
+
+fn stays_in_peek(a: Action) -> bool {
+    match a {
+        .PeekDefinition | .PeekDeclaration | .PeekType | .PeekImplementation | .PeekReferences => true
+        _ => false
+    }
+}
+
+// Whether the running server answers this lookup for the file being read,
+// which in a comparison is the working copy on its right side.
+fn Workbench.lookup_provider(s: Workbench, a: Action) -> bool {
+    if !s.has_file() || !s.ls.ready { return false }
+    let tab = s.tabs[s.active]
+    if tab.comparison is .Some(d) {
+        return in_folder(d.path, s.ls.root) && shares_server(language_id(d.path), s.ls.language) && s.ls.supports(a)
+    }
+    s.ls.includes(tab) && s.ls.supports(a)
+}
+
+// A comparison has no language document of its own. Continue in the source
+// editor at the same place before looking anything up.
+fn Workbench.lookup_from_diff(mut s: Workbench) needs { std.sys.Fs } {
+    let .Some(d) = s.tabs[s.active].comparison else { return }
+    let pos = if d.focus is .Some(at) { d.new.position(at.range.caret) } else { editor.Position { line: d.current_line() } }
+    s.jump_comparison(pos.line, pos.column)
+}
+
+fn Workbench.show_beside(mut s: Workbench, choice: Choice) needs { std.sys.Fs } {
+    if choice.path.is_empty() || s.has_file() && same_path(choice.path, s.tabs[s.active].path) { s.split_editor() }
+    else { s.open_to_side(choice.path) }
+    if !choice.path.is_empty() && (!s.has_file() || !same_path(s.tabs[s.active].path, choice.path)) { return }
+    s.jump(choice)
+}
+
+fn Workbench.offers_actions(s: Workbench, kind: str) -> bool {
+    if !s.can_request(.QuickFix) { return false }
+    let kinds = field(field(s.ls.capabilities, "codeActionProvider"), "codeActionKinds")
+    if !kinds.is_array() { return true }
+    for i in 0..std.num.min(200u64, kinds.len()) {
+        if kinds.at_view(i) is .Some(entry) && (entry.as_str() ?? "").starts_with(kind) { return true }
+    }
+    false
+}
+
+fn Workbench.editor_entry(s: Workbench, a: Action) -> bool {
+    if !s.has_file() { return true }
+    let tab = s.tabs[s.active]
+    if s.in_diff() {
+        if a == .Copy || a == .Commands { return true }
+        if !s.editing_comparison() { return false }
+        if a == .Cut || a == .Paste || a == .Menu(35) { return true }
+        if !code_lookup(a) { return false }
+    } else if tab.readonly {
+        match a {
+            .Cut | .Paste | .RenameSymbol | .ChangeAll | .Format | .Refactor | .SourceAction => return false
+            _ => {}
+        }
+    }
+    match a {
+        .GoDeclaration | .PeekDeclaration | .GoType | .PeekType | .GoImplementation | .PeekImplementation |
+        .FindImplementations | .CallHierarchy | .PeekCalls => s.lookup_provider(a)
+        .Format => s.can_request(.Format) || ext(tab.language_file()) == "json"
+        .Refactor => s.offers_actions("refactor")
+        .SourceAction => s.offers_actions("source")
+        _ => true
+    }
+}
+
+// The clipboard group can lose its first entry in a read-only editor.
+fn Workbench.menu_split(s: Workbench, menu: u64, i: u64) -> bool {
+    let a = s.choices[i].action
+    menu_break(menu, a) || menu == 9 && a == .Copy && i > 0 && s.choices[i - 1].action != .Cut
+}
+
+fn Workbench.open_editor_menu(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let tab = s.tabs[s.active]
+    if tab.markdown.is_some() || tab.picture.is_some() || tab.extension.is_some() || tab.preferences.is_some() ||
+        tab.comparison.is_some() && !s.in_diff() { return }
+    let l = s.dimensions()
+    s.anchor_x = l.content.x + 40.0
+    s.anchor_y = l.content.y + 20.0
+    if !s.in_diff() {
+        s.reveal()
+        let at = s.tabs[s.active].model.caret()
+        let r = cursor_popup(s, l, at, 4.0, 4.0, false)
+        s.anchor_x = r.x + 2.0
+        s.anchor_y = r.y
+    }
+    s.pick(.Menu(9))
+    s.menu_hot = true
+}
+
+// Keep a selection that was right-clicked. Otherwise move the caret of that
+// side, as a click does.
+fn Workbench.diff_context(mut s: Workbench, right: bool, x: f32, y: f32) -> bool needs { std.sys.Fs } {
+    if !s.in_diff() { return false }
+    s.cancel()
+    if right && s.tabs[s.active].comparison is .Some(d) && d.live && s.ensure_live().is_none() { return false }
+    let l = s.dimensions()
+    let size = if s.live_index() is .Some(j) { s.tabs[j].model.tab_size } else { s.tabs[s.active].model.tab_size }
+    let inside_selection = false
+    if s.tabs[s.active].comparison is .Some(d) && d.focus is .Some(old) && old.right == right && !old.range.empty() {
+        let at = diff_hit(d, l, right, x, y, size)
+        inside_selection = at >= old.range.lo() && at <= old.range.hi()
+    }
+    if !inside_selection {
+        s.diff_pointer(right, x, y, 1, false)
+        s.drag = .None
+    }
+    true
+}
+
+// Editor commands that VS Code lists without a category.
+fn plain_command(a: Action) -> bool {
+    code_lookup(a) || a == .Refactor || a == .SourceAction || a == .ShowContextMenu
+}

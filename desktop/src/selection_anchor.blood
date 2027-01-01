@@ -1,0 +1,56 @@
+namespace bloodedit
+
+fn Workbench.anchor_command(mut s: Workbench, action: Action) {
+    if !s.has_file() || s.focus_tree { return }
+    let i = s.active
+    if action == .SetAnchor {
+        s.tabs[i].model.anchor = .Some(s.tabs[i].model.caret())
+        let at = s.tabs[i].model.position()
+        s.notice("Anchor set at ${at.line}:${at.column}")
+        return
+    }
+    let .Some(anchor) = s.tabs[i].model.anchor else { return }
+    if action == .GoAnchor {
+        s.tabs[i].model.select(editor.Selection.at(anchor))
+        s.reveal_with(.Outside)
+        return
+    }
+    if action == .SelectAnchor {
+        let caret = s.tabs[i].model.caret()
+        s.tabs[i].model.select(editor.Selection { anchor, caret })
+    }
+    s.tabs[i].model.anchor = .None
+}
+
+fn paint_anchor(mut p: Surface, l: Layout, row: ViewRow, tab: Tab, y: f32, at: u64) {
+    if !tab.model.buffer.boundary(at) || tab.model.buffer.line_at(at) != row.line { return }
+    let column = tab.model.visual(at)
+    if !col_in_band(row.band, column, l.columns) { return }
+    p.box(rect(tab.column_x(l, row, column), y, 2.0, l.line_h), 0x007acc)
+}
+
+test "the selection anchor selects up to the cursor and Escape removes it" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("one two three")
+        let ctrl = ui.Mods { cmd: true }
+        s.tabs[0].model.goto(editor.Position { column: 5 })
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 98 }, ctrl)
+        assert s.tabs[0].model.anchor == .Some(4)
+        s.tabs[0].model.navigate(.Top, false)
+        s.on_text("zero ")
+        s.command(.GoAnchor)
+        assert s.tabs[0].model.position().column == 10
+        s.tabs[0].model.navigate(.Bottom, false)
+        s.on_key(.Char { ch: 107 }, ctrl)
+        s.on_key(.Char { ch: 107 }, ctrl)
+        assert s.tabs[0].model.selected() == "two three" && s.tabs[0].model.anchor.is_none()
+        s.command(.SetAnchor)
+        s.on_key(.Escape, ui.Mods {})
+        assert s.tabs[0].model.anchor.is_none() && s.tabs[0].model.selected() == "two three"
+        s.on_key(.Escape, ui.Mods {})
+        assert s.tabs[0].model.primary().empty()
+    }
+}

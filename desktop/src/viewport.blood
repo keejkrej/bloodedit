@@ -44,6 +44,17 @@ fn Tab.visible_line(tab: Tab, line: u64, down: bool) -> u64 {
     n
 }
 
+fn Tab.unfold_line(mut tab: Tab, row: u64) -> bool {
+    if tab.visible_line(row, false) == row { return false }
+    let n = tab.model.folds.len()
+    for j in 0..n {
+        let k = n - j - 1
+        let f = tab.model.folds[k]
+        if f.first < row && row <= f.last { let _ = tab.model.folds.try_remove(k) }
+    }
+    true
+}
+
 fn Tab.lines_at(tab: Tab, line: u64, l: Layout, wrap: bool, left: u64) -> Vec<editor.Band> {
     if !wrap { return [editor.Band { left, right: left + l.columns, final_row: true }] }
     let gaps = tab.line_gaps(l, line)
@@ -141,14 +152,7 @@ fn Workbench.reveal_at(mut s: Workbench, caret: u64) {
     s.tabs[i].model.buffer.prepare_display(row, tab_size)
     let col = s.tabs[i].model.visual(caret)
     let v = s.tabs[i].view()
-    if s.tabs[i].visible_line(row, false) != row {
-        let n = s.tabs[i].model.folds.len()
-        for j in 0..n {
-            let k = n - j - 1
-            let f = s.tabs[i].model.folds[k]
-            if f.first < row && row <= f.last { let _ = s.tabs[i].model.folds.try_remove(k) }
-        }
-    }
+    let _ = s.tabs[i].unfold_line(row)
     let wrap = s.wrapped(s.tabs[i])
     if wrap { v.left = 0 }
     else {
@@ -204,13 +208,49 @@ fn hit_view(tab: Tab, view: ViewState, l: Layout, wrap: bool, x: f32, y: f32) ->
     let rows = viewport(tab, view, l, wrap)
     let slot = 0u64
     while slot < rows.len() && y >= l.content.y + (slot + 1).to_f32() * l.line_h + rows[slot].extra { slot += 1 }
-    if slot >= rows.len() { return tab.model.buffer.len() }
+    if slot >= rows.len() {
+        // Below the last line is the end of the file. Below a full page is
+        // still its last row, also while a drag leaves the editor.
+        if rows.is_empty() { return tab.model.buffer.len() }
+        slot = rows.len() - 1
+        let last = rows[slot]
+        if last.band.final_row && tab.visible_line(last.line + 1, true) > tab.model.buffer.lines() { return tab.model.buffer.len() }
+    }
     let row = rows[slot]
     let cell = tab.column_at_x(l, row, x)
     if !row.band.final_row && cell >= row.band.right {
         return tab.model.buffer.previous(tab.model.hit(row.line, row.band.right))
     }
     tab.model.hit(row.line, cell)
+}
+
+/// Home and End stop at the edges of a wrapped row before the line's own.
+fn Workbench.move_row_edge(mut s: Workbench, end: bool, extend: bool) -> bool {
+    let tab = s.tabs[s.active]
+    if !s.wrapped(tab) { return false }
+    let l = s.dimensions()
+    let b = tab.model.buffer
+    let next: Vec<editor.Selection> = []
+    for sel in tab.model.selections {
+        let row = b.line_at(sel.caret)
+        let bands = tab.lines_at(row, l, true, 0)
+        let sub = row_for(bands, tab.model.visual(sel.caret))
+        let band = bands[sub]
+        let at = if end {
+            let edge = if band.final_row { b.end(row) } else { b.previous(tab.model.hit(row, band.right)) }
+            if sel.caret == edge { b.end(row) } else { edge }
+        } else {
+            let first = b.start(row) + editor.indentation(b.line(row))
+            let start = tab.model.hit(row, band.left)
+            let edge = start + editor.indentation(b.slice(start, b.end(row)))
+            if sub > 0 && sel.caret != edge { edge } else if sel.caret == first { b.start(row) } else { first }
+        }
+        let moved = editor.Selection { anchor: if extend { sel.anchor } else { at }, caret: at }
+        if !next.contains(moved) { next.push(moved) }
+    }
+    s.tabs[s.active].model.select_carets(move next)
+    s.reveal()
+    true
 }
 
 fn Workbench.move_display(mut s: Workbench, key: ui.KeyIn, extend: bool) -> bool {

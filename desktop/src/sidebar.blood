@@ -168,7 +168,7 @@ fn draw_search(s: Workbench, l: Layout, side: ui.Rect, mut p: Surface) {
             if hit.match_width > 0.0 {
                 let left = base_x + 43.0 + hit.match_left
                 let width = std.f32.min(right - left - 11.0 - tools, hit.match_width)
-                p.box(rect(left, y + 3.0, width, 16.0), if t.light { 0xb9dbef } else { 0x1d3d4b }, 2.0)
+                p.match_box(rect(left, y + 3.0, width, 16.0))
             }
             p.text(rect(base_x + 43.0, y, space - 58.0 - tools, ROW), hit.title, t.text)
             p.target(group, .Result(j))
@@ -200,8 +200,8 @@ fn draw_search(s: Workbench, l: Layout, side: ui.Rect, mut p: Surface) {
         else {
             let pill_w = if entry.count < 10 { 19.0f32 } else { 23.0f32 }
             let pill = rect(right - 18.0 - pill_w, y + 2.0, pill_w, 18.0)
-            p.box(pill, t.accent, 9.0)
-            p.text(pill, "${entry.count}", 0xffffff, 11.0, ui.FACE_SEMIBOLD, .Center)
+            p.box(pill, t.bars.badge, 9.0, t.bars.badge_edge)
+            p.text(pill, "${entry.count}", t.bars.badge_text, 11.0, ui.FACE_SEMIBOLD, .Center)
         }
         y += ROW
     }

@@ -1,0 +1,103 @@
+namespace bloodedit
+
+priv fn run_git(exe: str, root: str, args: [str]) -> bool needs { std.sys.Process } {
+    let command = git_command(exe, root, args)
+    let out = std.sys.Process.run(command) ?? return false
+    out.status == (std.sys.Exit.Code { code: 0 })
+}
+
+test "incremental blame joins the ranges of a commit and maps edited lines back" {
+    let a = "1111111111111111111111111111111111111111"
+    let b = "2222222222222222222222222222222222222222"
+    let page = BlamePage {}
+    page.parse("$a 3 4 2\nauthor Ada\nauthor-mail <a@b>\nauthor-time 1000\nsummary First $b text\nfilename x.ts\n$b 1 1 3\nauthor Grace\nauthor-time 2000\nsummary Two\nprevious $a x.ts\nfilename x.ts\n$a 9 6 1\nfilename x.ts\nbroken\n$b 1 0 4\nfilename x.ts\n")
+    assert page.commits.len() == 2 && page.ranges.len() == 3
+    assert page.at(1) == .Some(1) && page.at(3) == .Some(1) && page.at(5) == .Some(0) && page.at(6) == .Some(0) && page.at(7).is_none()
+    assert page.commits[0].author == "Ada" && page.commits[0].time == 1000 && page.commits[1].summary == "Two"
+    // Two lines were added at 2, one of two lines removed at 6.
+    let changes = [LineShift { line: 2, added: 2, removed: 0 }, LineShift { line: 6, added: 0, removed: 1 }, LineShift { line: 8, added: 1, removed: 2 }]
+    assert original_line(changes, 1) == .Some(1) && original_line(changes, 2).is_none() && original_line(changes, 4) == .Some(2)
+    assert original_line(changes, 6) == .Some(5) && original_line(changes, 8).is_none() && original_line(changes, 9) == .Some(9)
+    assert time_ago(1000, 990) == "now" && time_ago(1000, 955) == "45 seconds ago" && time_ago(7200, 3600) == "1 hour ago"
+    assert time_ago(100000000, 100000000 - 86400 * 20) == "3 weeks ago" && time_ago(100000000, 100000000 - 86400 * 400) == "1 year ago"
+}
+
+test "the status bar names the author of the line, staged and edited lines are not committed" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let .Some(exe) = std.sys.which("git", .BinaryOnly) else { std.r#test.skip("Git is required for this integration test"); return }
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-blame")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        assert run_git(exe, root, ["init", "-q", "-b", "main"])
+        for pair in [("user.email", "tests@example.invalid"), ("user.name", "Ada Example"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+            let (key, value) = pair.clone()
+            assert run_git(exe, root, ["config", "--local", key, value])
+        }
+        let path = join(root, "notes.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("one\ntwo\nthree\nfour\n"))?
+        assert run_git(exe, root, ["add", "."]) && run_git(exe, root, ["commit", "-q", "-m", "Add notes"])
+        std.sys.Fs.write(path, std.bytes.of_str("one\nstaged\ntwo\nthree\nfour\n"))?
+        assert run_git(exe, root, ["add", "."])
+        let s = Workbench { width: 1280.0, height: 800.0, wall_seconds: std.time.wall_ns() / 1000000000 }
+        s.folder(root)
+        // The status arrives without opening Source Control.
+        assert !s.repo.ready
+        s.settle_git()
+        assert s.repo.ready && s.repo.label() == "main+" && s.repo.icon() == "git-branch-staged-changes"
+        assert s.open_file(path)
+        let _ = s.doc_key(0)
+        s.settle_git()
+        assert s.git_jobs.pages.len() == 1 && s.blame_text().is_empty()
+        s.tabs[0].model.goto(editor.Position { line: 3 })
+        s.settle_git()
+        assert s.blame_text().starts_with("Ada Example (") && s.git_jobs.pages.len() == 1
+        assert s.blame_hint().contains("\nAdd notes\n")
+        s.tabs[0].model.goto(editor.Position { line: 2 })
+        assert s.blame_text() == "Not Committed Yet (Staged)"
+        s.tabs[0].model.goto(editor.Position { line: 1 })
+        s.on_text("new\n")
+        s.track_active()
+        s.tabs[0].model.goto(editor.Position { line: 1 })
+        assert s.blame_text() == "Not Committed Yet"
+        s.tabs[0].model.goto(editor.Position { line: 6 })
+        assert s.blame_text().starts_with("Ada Example (")
+        s.tabs[0].model.goto(editor.Position { line: 4 })
+        s.command(.BlameCommit)
+        s.git()
+        assert s.tabs[s.active].name.ends_with(" - Add notes") && s.tabs[s.active].readonly && s.blame_text().is_empty()
+        s.activate(0)
+        s.command(.ToggleBlame)
+        assert !s.prefs.editor.blame && s.blame_text().is_empty()
+        s.command(.ToggleBlame)
+        s.tabs[0].model.goto(editor.Position { line: 4 })
+        s.trust.enabled = true
+        // A restricted folder never starts Git.
+        assert s.restricted() && s.blame_text().is_empty() && s.ask_blame().is_none() && s.git_exe().is_empty()
+        s.repo.pending = .Status
+        let .Some(job) = s.ask_status() else { assert false; return }
+        assert job.exe.is_empty()
+        assert git_answer(job.clone()).status.output.is_some()
+    }
+}
+
+test "a late status answer never replaces the state after a Git command" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = absolute(std.os.temp_dir(std.sys.temp_dir(), "bloodedit-late")?)
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let s = Workbench {}
+        s.folder(root)
+        s.repo.root = s.tree.root.clone()
+        let .Some(first) = s.ask_status() else { assert false; return }
+        assert s.ask_status().is_none()
+        s.repo.parse("## main\x00 M a.ts\x00")
+        s.repo.ready = true
+        let answer = GitReply { revision: first.revision, folder: first.folder.clone(), status: StatusReply { root: s.tree.root.clone(), output: .Some("## main\x00") } }
+        assert !s.receive_git(move answer) && s.repo.changes.len() == 1 && s.repo.pending == .Status
+        let .Some(second) = s.ask_status() else { assert false; return }
+        let later = GitReply { revision: second.revision, folder: second.folder.clone(), status: StatusReply { root: s.tree.root.clone(), output: .Some("## main\x00") } }
+        assert s.receive_git(move later) && s.repo.changes.is_empty()
+        // The next automatic read waits.
+        assert s.ask_status().is_none()
+        s.now_ns = s.git_jobs.due
+        assert s.ask_status().is_some()
+    }
+}

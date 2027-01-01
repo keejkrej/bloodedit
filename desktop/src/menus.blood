@@ -36,7 +36,8 @@ fn menu_break(group: u64, action: Action) -> bool {
         4 => action == .GoLine || action == .GoDefinition || action == .NextTab
         5 => action == .StepOver || action == .Breakpoint(0) || action == .DebugRepl
         6 => action == .SplitTerminal || action == .NextTerminal || action == .RunTask
-        9 => action == .GoDefinition || action == .Commands || action == .Cut || action == .RenameSymbol || action == .ShowHover
+        9 => action == .Commands || action == .Cut || action == .RenameSymbol || action == .FindReferences
+        35 => action == .PeekDefinition
         10 => action == .SelectCompare || action == .ComparePair || action == .FileReferences || action == .SearchName || action == .OpenTimeline || action == .CopyPath ||
             action == .Cut || action == .Rename || action == .Refresh
         11 => action == .CopyPath || action == .ReopenWith || action == .RevealFile || action == .Pin ||
@@ -58,6 +59,7 @@ fn Workbench.checked_item(s: Workbench, action: Action) -> bool {
         .ToggleColumn => s.active_options().editor.column_select,
         .TimelineSaved => s.versions.show_saved, .TimelineGit => s.versions.show_git,
         .ToggleAutoSave => s.prefs.auto_save, .ToggleSide => s.side_visible, .ToggleAuxiliary => s.aux.visible, .TogglePanel => s.panel_visible,
+        .OutputChannel(n) => n == (if s.shown_channel() is .Some(i) { i + 1 } else { 0u64 })
         .ToggleNumbers => s.numbers, .ToggleWrap => s.wrap, .ToggleMinimap => s.minimap,
         .SortOutline(n) => n == s.prefs.outline_order,
         .FollowOutline => s.prefs.outline_follow, .OutlineNumbers => s.prefs.outline_numbers,
@@ -81,7 +83,7 @@ fn menu_anchor(s: Workbench, l: Layout, index: u64, width: f32, height: f32) -> 
         y = l.sidebar.y + l.sidebar.h - height - if index == 20 { 48.0f32 } else { 2.0f32 }
     } else if index == 34 { x -= width - 18.0; y -= height }
     else if index == 31 { if y + height > l.h { y -= height } }
-    else if index >= 14 && index != 23 && index != 24 { x -= width - 18.0 }
+    else if index >= 14 && index != 23 && index != 24 && index != 35 { x -= width - 18.0 }
     rect(std.f32.clamp(x, 2.0, l.w - width - 2.0), std.f32.clamp(y, 2.0, std.f32.max(2.0, l.h - height - 4.0)), width, height)
 }
 
@@ -95,7 +97,7 @@ fn draw_menu(s: Workbench, l: Layout, mut p: Surface, menu: u64) {
     for i in s.first..last {
         let c = s.choices[i]
         height += 24.0
-        if i > s.first && menu_break(menu, c.action) { breaks += 1 }
+        if i > s.first && s.menu_split(menu, i) { breaks += 1 }
         width = std.f32.max(width, 70.0 + 6.7 * editor.display_width(c.title, 4).to_f32() + 6.1 * c.shortcut.len().to_f32())
     }
     let gap = std.f32.clamp((l.h - 37.0 - height) / std.num.max(1u64, breaks).to_f32(), 0.0, 11.0)
@@ -112,7 +114,7 @@ fn draw_menu(s: Workbench, l: Layout, mut p: Surface, menu: u64) {
     let y = at.y + 6.0
     for i in s.first..last {
         let c = s.choices[i]
-        if i > s.first && menu_break(menu, c.action) {
+        if i > s.first && s.menu_split(menu, i) {
             if gap >= 2.0 { p.box(rect(at.x + 1.0, y + std.f32.round(gap * 0.5), at.w - 2.0, 1.0), t.key) }
             y += gap
         }

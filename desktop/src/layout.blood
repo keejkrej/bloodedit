@@ -47,6 +47,7 @@ struct Layout {
     gutter: f32
     map_w: f32
     find_space: f32 = 0.0
+    beyond: bool = true
     lens_h: f32 = 0.0
     merge_lens: bool = true
     merge_h: f32 = 0.0
@@ -88,12 +89,12 @@ fn layout(s: Workbench, width: f32, height: f32) -> Layout {
         other = if s.right { a } else { b }
     }
     let cfg = s.active_options()
-    let base_gutter = if cfg.numbers { GUTTER } else { 18.0f32 }
+    let cell = cfg.font * s.editor_font.em
+    let base_gutter = if cfg.numbers { number_gutter(if s.has_file() { s.tabs[s.active].model.buffer.lines() } else { 1u64 }, cell) } else { 18.0f32 }
     let gutter = if s.in_merge() || s.in_search_doc() { 45.0f32 } else { base_gutter }
     let bar = if s.in_search_doc() { SEARCH_HEADER } else { CRUMBS }
     let other_search = s.split is .Some(i) && i < s.tabs.len() && s.tabs[i].search_page.is_some()
     let line_h = s.line_pixels()
-    let cell = cfg.font * s.editor_font.em
     let map_w = minimap_width(area.w, cell, cfg.minimap && !s.in_merge())
     let content = rect(area.x + 1.0 + gutter, area.y + TABS + bar,
         area.w - gutter - map_w - 16.0, area.h - TABS - bar - 1.0)
@@ -105,20 +106,28 @@ fn layout(s: Workbench, width: f32, height: f32) -> Layout {
     }
     // The Find widget can occupy a view zone above the first line. Only
     // this group's content and hit coordinates move with it.
-    let find_space = if is_find(s.mode) && s.find_zone && s.has_file() && s.tabs[s.active].top == 1 {
-        std.f32.min(if s.mode == .Replace { 66.0 } else { 37.0 }, std.f32.max(0.0, content.h - line_h))
+    let find_space = if s.find_visible() && s.find_zone && s.has_file() && s.tabs[s.active].top == 1 {
+        std.f32.min(if s.find_replacing() { 66.0 } else { 37.0 }, std.f32.max(0.0, content.h - line_h))
     } else { 0.0f32 }
     content.y += find_space
     content.h -= find_space
     Layout {
         hint_gap: if cfg.editor.inlay { (cfg.font / 3.0).to_u64().to_f32() } else { 0.0f32 }
         lens_h: if cfg.editor.code_lens { std.f32.round(line_h * 0.85) } else { 0.0f32 }
-        merge_h, merge_lens: cfg.editor.merge_lens
+        merge_h, merge_lens: cfg.editor.merge_lens, beyond: cfg.editor.beyond
         swatch: if cfg.editor.swatches { cfg.font * 1.2 } else { 0.0f32 }
         font: cfg.font, face: s.editor_font.face, strong: s.editor_font.strong, find_space, max_settings: s.max_settings, docked: s.docked, base_gutter, other_search, w, h, sidebar, auxiliary, area, full, other, panel, content, line_h, cell, map_w, gutter
         rows: std.num.max(1u64, (content.h / line_h).to_u64())
         columns: std.num.max(1u64, (content.w / cell).to_u64())
     }
+}
+
+fn Layout.ruler_rows(l: Layout, count: u64) -> u64 { if l.beyond { count + l.rows - 1 } else { std.num.max(count, l.rows) } }
+
+// Five digits always fit, as with editor.lineNumbersMinChars. The other parts
+// of the margin have a fixed width.
+fn number_gutter(lines: u64, cell: f32) -> f32 {
+    std.f32.round(GUTTER - 5.0 * 7.6973 + std.num.max(5u64, "$lines".len()).to_f32() * cell)
 }
 
 fn Workbench.dimensions(s: Workbench) -> Layout { layout(s, s.width, s.height) }
@@ -138,7 +147,8 @@ fn Workbench.inactive_layout(s: Workbench, l: Layout) -> Layout {
     copy.strong = s.other_font.strong
     copy.cell = cfg.font * s.other_font.em
     copy.line_h = cfg.line_pixels()
-    copy.base_gutter = if cfg.numbers { GUTTER } else { 18.0f32 }
+    copy.base_gutter = if cfg.numbers { number_gutter(s.tabs[index].model.buffer.lines(), copy.cell) } else { 18.0f32 }
+    copy.beyond = cfg.editor.beyond
     copy.lens_h = if cfg.editor.code_lens { std.f32.round(copy.line_h * 0.85) } else { 0.0f32 }
     copy.merge_lens = cfg.editor.merge_lens
     copy.hint_gap = if cfg.editor.inlay { (cfg.font / 3.0).to_u64().to_f32() } else { 0.0f32 }

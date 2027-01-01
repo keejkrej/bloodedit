@@ -105,15 +105,14 @@ fn Workbench.update_lenses(mut s: Workbench, i: u64, sent: u64, first: u64, othe
     }
 }
 
-fn Workbench.lens_step(mut s: Workbench) {
+fn Workbench.lens_step(mut s: Workbench) needs { std.sys.Fs, std.sys.Env } {
     if !s.ls.ready || !s.ls.lenses.enabled { return }
     if s.ls.lenses.typescript && s.has_file() && s.ls.includes(s.tabs[s.active]) {
         let config = s.active_options().editor.lens_config()
         if config != s.ls.lenses.script {
             s.clear_lenses()
             s.ls.lenses.script = config
-            let json = config.preferences()
-            s.ls.notify("workspace/didChangeConfiguration", "{\"settings\":{\"javascript\":$json,\"typescript\":$json}}")
+            s.publish_configuration()
         }
     }
     let script = s.ls.lenses.script

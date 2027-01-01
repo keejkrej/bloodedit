@@ -1,0 +1,89 @@
+namespace bloodedit
+
+// The byte ranges of a line whose blanks are drawn. Selections are drawn
+// exactly; boundary follows VS Code and keeps single spaces between words plain.
+fn shows_blank(text: str, at: u64, first: u64, last: u64, mode: u64) -> bool {
+    if mode == ALL_WHITESPACE { return true }
+    let outside = at < first || at >= last
+    if mode == 3 { return at >= last }
+    if mode != 1 { return false }
+    if outside || text.byte(at) == 9 { return true }
+    let before = text.byte(at - 1)
+    let after = text.byte(at + 1)
+    before == 32 || before == 9 || after == 32 || after == 9
+}
+
+priv fn blank(b: u8) -> bool { b == 32 || b == 9 }
+
+fn draw_blanks(mut p: Surface, l: Layout, tab: Tab, row: ViewRow, y: f32, text: str, mode: u64, selections: [editor.Selection]) {
+    if mode == 0 || (mode == SELECTED_WHITESPACE && selections.is_empty()) { return }
+    let start = tab.model.buffer.start(row.line)
+    // A clipped line has no visible trailing part.
+    let whole = start + text.len() == tab.model.buffer.end(row.line)
+    let first = 0u64
+    while first < text.len() && blank(text.byte(first)) { first += 1 }
+    let last = text.len()
+    while whole && last > first && blank(text.byte(last - 1)) { last -= 1 }
+    if first == text.len() { last = 0 }
+    let ink = blend(p.t.reading.whitespace, p.t.editor)
+    let right = if row.band.final_row { row.band.left + l.columns } else { row.band.right }
+    let col = 0u64
+    let i = 0u64
+    while i < text.len() && col < right {
+        let from = i
+        while i < text.len() && !blank(text.byte(i)) { i += 1 }
+        col += editor.display_width(text[from..i], tab.model.tab_size)
+        if i == text.len() || col >= right { return }
+        let tabbed = text.byte(i) == 9
+        let width = if tabbed { tab.model.tab_size - col % tab.model.tab_size } else { 1u64 }
+        let shown = if mode == SELECTED_WHITESPACE {
+            for sel in selections { if sel.lo() <= start + i && sel.hi() > start + i { break true } } else { false }
+        } else { shows_blank(text, i, first, last, mode) }
+        if shown && col >= row.band.left {
+            let x = tab.column_x(l, row, col)
+            if x + l.cell > l.content.x + l.content.w { return }
+            if tabbed { p.text(rect(x, y, l.cell * 2.0, l.line_h), "→", ink, l.font, l.face) }
+            else { p.box(rect(x + l.cell * 0.5 - 0.8, y + l.line_h * 0.5, 1.6, 1.6), ink) }
+        }
+        col += width
+        i += 1
+    }
+}
+
+priv fn shown_blanks(text: str, mode: u64) -> str {
+    let result = ""
+    for i in 0..text.len() { if blank(text.byte(i)) { result.push(if shows_blank(text, i, 2, 8, mode) { "x" } else { "-" }) } }
+    move result
+}
+
+priv fn dots(s: Workbench) -> u64 {
+    let ink = blend(theme(false).reading.whitespace, theme(false).editor)
+    let p = render(s, s.dimensions())
+    let count = 0u64
+    for layer in p.layers { for box in layer.boxes { if box.at.w < 1.7 && box.at.h < 1.7 && box.fill == ui.Color.from_rgb(ink, 1.0) { count += 1 } } }
+    count
+}
+
+test "rendered whitespace follows selection, boundary, trailing and all" {
+    let text = "  a b  c\t "
+    assert shown_blanks(text, ALL_WHITESPACE) == "xxxxxxx"
+    assert shown_blanks(text, 1) == "xx-xxxx"
+    assert shown_blanks(text, 3) == "-----xx"
+    assert shown_blanks(text, SELECTED_WHITESPACE) == "-------"
+}
+
+test "selected whitespace is drawn inside comments and nowhere else by default" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.tabs.push(Tab.fresh("demo.ts", ""))
+        s.tabs[0].model = editor.Model.new("// one two\nlet a = 1\n")
+        s.activate(0)
+        assert dots(s) == 0
+        s.tabs[0].model.select(editor.Selection { anchor: 2, caret: 7 })
+        assert dots(s) == 2
+        s.command(.ToggleWhitespace)
+        assert s.editor_options.render_whitespace == 0 && dots(s) == 0
+        s.command(.ToggleWhitespace)
+        assert s.editor_options.render_whitespace == ALL_WHITESPACE && dots(s) == 5
+    }
+}

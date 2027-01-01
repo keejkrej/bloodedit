@@ -9,9 +9,23 @@ fn git_branch(repo: git.Repo) -> str needs { std.sys.Fs } {
     let head = git.refs.resolve_head(repo) ?? return ""
     if head is .Some(oid) {
         let value = oid.to_hex()
-        return value[0..7].clone()
+        return value[0..8].clone()
     }
     ""
+}
+
+// headLabel and getIcon in extensions/git/src/repository.ts and statusbar.ts.
+fn Repository.label(r: Repository) -> str {
+    let staged = r.staged()
+    let work = r.changes.len() - staged - r.unmerged
+    "${r.branch}${if work > 0 { "*" } else { "" }}${if staged > 0 { "+" } else { "" }}${if r.unmerged > 0 { "!" } else { "" }}"
+}
+
+fn Repository.icon(r: Repository) -> str {
+    if !r.commit.is_empty() && r.commit.starts_with(r.branch) { return "git-commit" }
+    let staged = r.staged()
+    if r.unmerged > 0 { "git-branch-conflicts" } else if staged > 0 { "git-branch-staged-changes" }
+        else if !r.changes.is_empty() { "git-branch-changes" } else { "git-branch" }
 }
 
 fn Repository.inspect(mut r: Repository, folder: str, parent_ok: bool) -> bool needs { std.sys.Fs } {
@@ -20,6 +34,8 @@ fn Repository.inspect(mut r: Repository, folder: str, parent_ok: bool) -> bool n
     if repo.bare || repo.root.is_empty() { return false }
     r.root = clean(repo.root)
     r.branch = git_branch(repo)
+    let head: Option<git.Oid> = git.refs.resolve_head(repo) ?? .None
+    r.commit = if head is .Some(oid) { oid.to_hex() } else { "" }
     r.head = join(repo.git_dir, "HEAD")
     r.index = repo.index_path()
     r.head_stamp = file_stamp(r.head)
@@ -28,22 +44,31 @@ fn Repository.inspect(mut r: Repository, folder: str, parent_ok: bool) -> bool n
 }
 
 fn Repository.local_status(mut r: Repository, folder: str) -> bool needs { std.sys.Fs } {
-    if !r.inspect(folder, true) { return false }
-    let repo = git.open(r.root) ?? return false
-    let entries = git.status.status(repo, git.status.Options.default()) ?? return false
+    let output = r.status_text(folder) ?? return false
+    r.apply_status(output)
+    true
+}
+
+fn Repository.status_text(mut r: Repository, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if !r.inspect(folder, true) { return .None }
+    let repo = git.open(r.root) ?? return .None
+    let entries = git.status.status(repo, git.status.Options.default()) ?? return .None
     let out = "## ${r.branch}\x00"
     for entry in entries {
         if entry.conflict != .None { out.push(" U ${entry.path}\x00") }
         else { out.push("${entry.xy()} ${entry.path}\x00") }
     }
-    r.parse(out)
+    .Some(move out)
+}
+
+fn Repository.apply_status(mut r: Repository, output: str) needs { std.sys.Fs } {
+    r.parse(output)
     if r.unmerged > 0 && r.message.buffer.len() == 0 && !r.message.dirty() {
-        let subject = merge_subject(repo.git_dir)
+        let subject = merge_subject(parent(r.head))
         if !subject.is_empty() { r.message = editor.Model.new(subject) }
     }
     r.ready = true
     r.error = ""
-    true
 }
 
 fn git_text(mut store: git.object.Store, id: git.Oid) -> Option<str> needs { std.sys.Fs } {

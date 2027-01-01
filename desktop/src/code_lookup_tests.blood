@@ -1,0 +1,203 @@
+namespace bloodedit
+
+fn lookup_client(root: str, features: str) -> LanguageClient {
+    let caps = std.json.Value.parse("{$features}") ?? .Null
+    LanguageClient { root: root.clone(), running: true, ready: true, language: "typescript", capabilities: move caps }
+}
+
+fn menu_titles(s: Workbench) -> Vec<str> {
+    let list: Vec<str> = []
+    for c in s.choices { list.push(c.title.clone()) }
+    move list
+}
+
+fn wire_location(path: str, line: u64, from: u64, to: u64) -> str {
+    let uri = std.json.encode(file_uri(path))
+    "{\"uri\":$uri,\"range\":{\"start\":{\"line\":$line,\"character\":$from},\"end\":{\"line\":$line,\"character\":$to}}}"
+}
+
+fn reply_lookup(mut s: Workbench, body: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let _ = s.dispatch_language()
+    let id = s.ls.seq
+    let message = std.json.Value.parse("{\"id\":$id,\"result\":$body}") ?? return false
+    s.receive_language(message)
+}
+
+test "definition opens beside the call, and implementation, type and declaration stay in a peek" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-aside")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "a.ts")
+        let b = join(root, "b.ts")
+        std.sys.Fs.write(a, b"import { run } from './b.js';\nrun();\n")?
+        std.sys.Fs.write(b, b"// first\nexport function run() {}\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(a)
+        s.ls = lookup_client(root, "\"definitionProvider\":true,\"implementationProvider\":true,\"typeDefinitionProvider\":true,\"declarationProvider\":true")
+        let use_run = editor.Position { line: 2, column: 2 }
+        s.tabs[0].model.goto(use_run)
+        s.on_key(.Char { ch: 107 }, ui.Mods { cmd: true })
+        s.on_key(.F { n: 12 }, ui.Mods {})
+        assert s.ls.pending == .RevealAside
+        assert reply_lookup(mut s, "[${wire_location(b, 1, 16, 19)}]")
+        assert s.split == .Some(0) && s.right && s.tabs[s.active].path == b
+        assert s.tabs[s.active].model.position() == (editor.Position { line: 2, column: 17 })
+        s.other_group()
+        s.join_groups()
+        s.tabs[s.active].model.goto(use_run)
+        for (key, mods, method, heading) in [
+            (Action.PeekImplementation, ui.Mods { cmd: true, shift: true }, "textDocument/implementation", "Implementations"),
+            (Action.PeekType, ui.Mods {}, "textDocument/typeDefinition", "Type Definitions"),
+            (Action.PeekDeclaration, ui.Mods {}, "textDocument/declaration", "Declarations")
+        ] {
+            if mods.cmd { s.on_key(.F { n: 12 }, mods) } else { s.command(key) }
+            assert s.ls.pending == key
+            let _ = s.dispatch_language()
+            assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains(method)
+            assert s.receive_language(std.json.Value.parse("{\"id\":${s.ls.seq},\"result\":${wire_location(b, 1, 16, 19)}}")?)
+            assert s.mode == .References && s.peek.heading == heading && s.tabs[s.active].path == a
+            s.cancel()
+        }
+        // Without a server the same command follows the relative import.
+        s.ls = LanguageClient {}
+        s.command(.RevealAside)
+        assert s.split.is_some() && s.tabs[s.active].path == b && s.tabs[s.active].model.position().line == 2
+    }
+}
+
+test "Ctrl Alt click opens the definition beside instead of adding a cursor" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.tabs[0].name = "a.ts"
+        s.on_text("function run() {}\n\nrun();\n")
+        let l = s.dimensions()
+        let x = l.content.x + l.cell * 1.2
+        let y = l.content.y + l.line_h * 2.5
+        s.pointer(.Edit, x, y, 1, ui.Mods { opt: true }, .Left)
+        assert s.tabs[0].model.selections.len() == 2 && s.split.is_none()
+        s.tabs[0].model.select(editor.Selection.at(0))
+        s.pointer(.Edit, x, y, 1, ui.Mods { opt: true, cmd: true }, .Left)
+        assert s.tabs[0].model.selections.len() == 1 && s.split.is_some() && s.right
+        assert s.tabs[0].model.position().line == 1
+    }
+}
+
+test "the editor menu lists VS Code's reading commands and hides what the server lacks" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-editor-menu")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "a.ts")
+        std.sys.Fs.write(a, b"const a = 1;\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(a)
+        s.ls = lookup_client(root, "\"implementationProvider\":true,\"typeDefinitionProvider\":true,\"declarationProvider\":true,\"callHierarchyProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true")
+        let l = s.dimensions()
+        s.pointer(.Edit, l.content.x + 20.0, l.content.y + 5.0, 1, ui.Mods {}, .Right)
+        assert s.mode == .Menu(9)
+        let all: Vec<str> = ["Go to Definition", "Go to Declaration", "Go to Type Definition", "Go to Implementations", "Go to References", "Peek",
+            "Find All References", "Find All Implementations", "Show Call Hierarchy",
+            "Rename Symbol", "Change All Occurrences", "Format Document", "Refactor...", "Source Action...",
+            "Cut", "Copy", "Paste", "Command Palette..."]
+        assert menu_titles(s) == all
+        assert s.menu_split(9, 6) && s.menu_split(9, 9) && s.menu_split(9, 14) && s.menu_split(9, 17) && !s.menu_split(9, 15)
+        s.on_key(.Down, ui.Mods {})
+        for _ in 0..5u64 { s.on_key(.Down, ui.Mods {}) }
+        s.on_key(.Right, ui.Mods {})
+        assert s.mode == .Menu(35)
+        let peeks: Vec<str> = ["Peek Call Hierarchy", "Peek Definition", "Peek Declaration", "Peek Type Definition", "Peek Implementations", "Peek References"]
+        assert menu_titles(s) == peeks
+        s.on_key(.Left, ui.Mods {})
+        assert s.mode == .Menu(9)
+        s.cancel()
+        s.ls = lookup_client(root, "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.organizeImports\"]}")
+        s.on_key(.F { n: 10 }, ui.Mods { shift: true })
+        let few: Vec<str> = ["Go to Definition", "Go to References", "Peek", "Find All References",
+            "Rename Symbol", "Change All Occurrences", "Source Action...", "Cut", "Copy", "Paste", "Command Palette..."]
+        assert s.mode == .Menu(9) && menu_titles(s) == few
+        s.cancel()
+        s.tabs[0].readonly = true
+        s.command(.ShowContextMenu)
+        let reading: Vec<str> = ["Go to Definition", "Go to References", "Peek", "Find All References", "Copy", "Command Palette..."]
+        assert menu_titles(s) == reading && s.menu_split(9, 4)
+    }
+}
+
+test "right click works in the unfocused split and on both sides of a comparison" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-menu-panes")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "a.ts")
+        let b = join(root, "b.ts")
+        std.sys.Fs.write(a, b"function run() {}\nold();\n")?
+        std.sys.Fs.write(b, b"function run() {}\nrun();\n")?
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.folder(root)
+        assert s.open_file(a)
+        s.open_to_side(b)
+        assert s.right && s.active == 1
+        let r = s.dimensions().other
+        s.pointer(.OtherEdit, r.x + 60.0, r.y + 5.0, 1, ui.Mods {}, .Right)
+        assert s.mode == .Menu(9) && !s.right && s.tabs[s.active].path == a
+        s.cancel()
+        s.join_groups()
+        assert s.compare_files(a, b) && s.in_diff()
+        let l = s.dimensions()
+        let left = comparison_layout(l, false)
+        let right = comparison_layout(l, true)
+        let y = l.content.y + l.line_h * 1.5
+        s.pointer(.DiffText(false), left.content.x + 3.0, y, 1, ui.Mods {}, .Right)
+        let original: Vec<str> = ["Copy", "Command Palette..."]
+        assert s.mode == .Menu(9) && menu_titles(s) == original
+        s.cancel()
+        s.pointer(.DiffText(true), right.content.x + l.cell + 1.0, y, 1, ui.Mods {}, .Right)
+        assert s.mode == .Menu(9) && s.drag == .None
+        assert menu_titles(s).contains("Go to Definition") && menu_titles(s).contains("Paste") && !menu_titles(s).contains("Rename Symbol")
+        s.accept(0)
+        assert !s.in_diff() && s.tabs[s.active].path == b
+        assert s.tabs[s.active].model.position().line == 1
+    }
+}
+
+test "references in the active file show the whole file name in the peek title" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench { width: 1280.0, height: 800.0 }
+        s.new_file()
+        s.tabs[0].name = "presentation.ts"
+        s.on_text("const item = 1;\nitem + item;\n")
+        s.tabs[0].model.goto(editor.Position { line: 1, column: 8 })
+        s.references_in_file()
+        assert s.mode == .References && s.choices.len() == 3
+        let _ = s.measure_labels()
+        let one = TextMeter { host: 0 }
+        assert s.peek.groups[0].name_width == one.measure("presentation.ts", 13.0, ui.FACE_REGULAR)
+    }
+}
+
+test "Refactor and Source Action ask only for their own kinds" {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bloodedit-refactor-kind")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let a = join(root, "a.ts")
+        std.sys.Fs.write(a, b"const a = 1;\n")?
+        let s = Workbench {}
+        s.folder(root)
+        assert s.open_file(a)
+        s.ls = lookup_client(root, "\"codeActionProvider\":true")
+        s.on_key(.Char { ch: 114 }, ui.Mods { cmd: true, shift: true })
+        let _ = s.dispatch_language()
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("\"only\":[\"refactor\"]")
+        let uri = std.json.encode(file_uri(a))
+        let edit = "\"edit\":{\"changes\":{$uri:[]}}"
+        assert s.receive_language(std.json.Value.parse("{\"id\":${s.ls.seq},\"result\":[{\"title\":\"Extract\",\"kind\":\"refactor.extract\",$edit},{\"title\":\"Sort\",\"kind\":\"source.sort\",$edit}]}")?)
+        assert s.mode == .QuickFix && s.fixes.items.len() == 1 && s.fixes.items[0].title == "Extract"
+        s.cancel()
+        s.command(.SourceAction)
+        let _ = s.dispatch_language()
+        assert s.ls.transport.out[s.ls.transport.out.len() - 1].contains("\"only\":[\"source\"]")
+        assert s.receive_language(std.json.Value.parse("{\"id\":${s.ls.seq},\"result\":[]}")?)
+        assert s.mode == .Normal && s.notifications.items[s.notifications.items.len() - 1] == "No source actions available."
+    }
+}

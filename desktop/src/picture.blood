@@ -148,7 +148,7 @@ fn Workbench.picture_wheel(mut s: Workbench, x: f32, y: f32, dx: f32, dy: f32, m
 
 fn Workbench.picture_key(mut s: Workbench, key: ui.KeyIn, action: Action) -> bool {
     if !s.has_file() || s.tabs[s.active].picture.is_none() { return false }
-    if action == .ResetZoom { s.picture_move(false, .ImageScale(0), 0.0, 0.0); return true }
+    if action == .ResetZoom || action == .FocusSideBar { s.picture_move(false, .ImageScale(0), 0.0, 0.0); return true }
     if action == .FontUp || action == .FontDown {
         s.picture_move(false, if action == .FontUp { .ImageIn } else { .ImageOut }, 0.0, 0.0)
         return true

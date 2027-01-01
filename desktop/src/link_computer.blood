@@ -1,0 +1,118 @@
+namespace bloodedit
+
+// Code OSS linkComputer.ts (MIT): a scheme, then everything up to a character
+// that cannot belong to a link, honoring quotes and brackets around it.
+const LINK_ENDS: str = " \t<>'\"、。｡､，．：；‘〈「『〔（［｛｢｣｝］）〕』」〉’`～…|"
+const LINK_BODY: u64 = 9
+const MAX_LINE_LINKS: u64 = 1000
+
+struct SourceLink {
+    lo: u64
+    hi: u64
+    target: str = ""
+    tooltip: str = ""
+    // A server link without a target is resolved when it is followed.
+    server: Option<u64> = .None
+}
+
+priv fn scheme_state(state: u64, c: u32) -> Option<u64> {
+    let b = if c >= 65 && c <= 90 { c + 32 } else { c }
+    match (state, b) {
+        (0, 104) => .Some(1), (0, 102) => .Some(10)
+        (1, 116) => .Some(2), (2, 116) => .Some(3), (3, 112) => .Some(4)
+        (4, 115) => .Some(5), (4, 58) => .Some(6)
+        (10, 105) => .Some(11), (11, 108) => .Some(12), (12, 101) => .Some(5)
+        (5, 58) => .Some(6), (6, 47) => .Some(7), (7, 47) => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn link_end(c: u32) -> bool {
+    for stop in LINK_ENDS.chars() { if stop == c { return true } }
+    false
+}
+
+priv fn made_link(line: str, lo: u64, end: u64) -> SourceLink {
+    let hi = end
+    while hi > lo + 1 && (line.byte(hi - 1) == 46 || line.byte(hi - 1) == 44 || line.byte(hi - 1) == 58 || line.byte(hi - 1) == 59) { hi -= 1 }
+    if lo > 0 {
+        let before = line.byte(lo - 1)
+        let last = line.byte(hi - 1)
+        if (before == 40 && last == 41) || (before == 91 && last == 93) || (before == 123 && last == 125) { hi -= 1 }
+    }
+    SourceLink { lo, hi, target: line[lo..hi].clone() }
+}
+
+fn text_links(line: str) -> Vec<SourceLink> {
+    let links: Vec<SourceLink> = []
+    if !line.contains("://") { return move links }
+    let state = 0u64
+    let begin = 0u64
+    let opener: u32 = 0
+    let (paren, square, inside_square, curly) = (false, false, false, false)
+    let at = 0u64
+    for c in line.chars() {
+        let next = at + if c < 0x80 { 1u64 } else if c < 0x800 { 2u64 } else if c < 0x10000 { 3u64 } else { 4u64 }
+        let reset = false
+        if state == LINK_BODY {
+            let stop = false
+            match c {
+                40 => paren = true
+                41 => stop = !paren
+                91 => { square = true; inside_square = true }
+                93 => { inside_square = false; stop = !square }
+                123 => curly = true
+                125 => stop = !curly
+                // A quote may appear inside a link wrapped by another quote.
+                34 | 39 | 96 => stop = opener == c || (opener != 34 && opener != 39 && opener != 96)
+                42 => stop = opener == 42
+                32 => stop = !inside_square
+                _ => stop = link_end(c)
+            }
+            if stop {
+                links.push(made_link(line, begin, at))
+                if links.len() == MAX_LINE_LINKS { return move links }
+                reset = true
+            }
+        } else if state == 8 {
+            if c == 91 { square = true; state = LINK_BODY }
+            else if link_end(c) { reset = true }
+            else { state = LINK_BODY }
+        } else if scheme_state(state, c) is .Some(following) { state = following }
+        else { reset = true }
+        if reset {
+            state = 0
+            paren = false
+            square = false
+            curly = false
+            begin = next
+            opener = line.byte(at).to_u32()
+        }
+        at = next
+    }
+    if state == LINK_BODY { links.push(made_link(line, begin, line.len())) }
+    move links
+}
+
+priv fn found(line: str) -> str {
+    let result = ""
+    for link in text_links(line) {
+        if !result.is_empty() { result.push(" ~ ") }
+        result.push(link.target)
+    }
+    move result
+}
+
+test "links in text follow the Code OSS link computer" {
+    assert found("x = \"http://foo.bar\";") == "http://foo.bar"
+    assert found("// (see http://foo.bar)") == "http://foo.bar"
+    assert found("// (see http://foo.bar).") == "http://foo.bar"
+    assert found("http://en.wikipedia.org/wiki/Zürich, and more") == "http://en.wikipedia.org/wiki/Zürich"
+    assert found("[see](https://foo.bar/a_(b)) HTTPS://Second.example/x?y=1&z;") == "https://foo.bar/a_(b) ~ HTTPS://Second.example/x?y=1&z"
+    assert found("https://go.microsoft.com/fwlink/?LinkId=761051。Next") == "https://go.microsoft.com/fwlink/?LinkId=761051"
+    assert found("`https://[::1]:5000/connect/token`") == "https://[::1]:5000/connect/token"
+    assert found("**https://foo.bar** file:///foo.bar/a.txt") == "https://foo.bar ~ file:///foo.bar/a.txt"
+    assert found("'https://foo.bar/\"quoted\"' <http://a.b>") == "https://foo.bar/\"quoted\" ~ http://a.b"
+    assert found("😀 https://é.example/😀 done") == "https://é.example/😀"
+    assert found("http:// ftp://a.b https:/x no://thing").is_empty()
+}

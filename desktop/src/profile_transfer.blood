@@ -37,7 +37,6 @@ fn Preferences.settings_json(p: Preferences) -> str {
     let blink = if o.blink { "blink" } else { "solid" }
     let highlight = if o.highlight { "line" } else { "none" }
     let modifier = if o.ctrl_cursors { "ctrlCmd" } else { "alt" }
-    let whitespace = if p.whitespace { "all" } else { "none" }
     let wrap = if p.wrap { "on" } else { "off" }
     let close = if p.auto_close { "languageDefined" } else { "never" }
     let formatter = if o.formatter == 1 { "\"vscode.json-language-features\"" }
@@ -76,14 +75,20 @@ fn Preferences.settings_json(p: Preferences) -> str {
         "merge-conflict.codeLens.enabled": ${o.merge_lens},
         "merge-conflict.decorators.enabled": ${o.merge_colors},
         "editor.semanticHighlighting.enabled": ${o.semantic},
+        "explorer.autoReveal": ${o.auto_reveal},
+        "git.blame.statusBarItem.enabled": ${o.blame},
         "editor.occurrencesHighlight": "$occurrences",
         "editor.inlayHints.enabled": "$inlay",
         "editor.inlayHints.maximumLength": ${o.inlay_maximum},
-        "editor.renderWhitespace": "$whitespace",
+        ${o.reading_json()},
         "editor.wordWrap": "$wrap",
         "editor.autoClosingBrackets": "$close",
         "editor.multiCursorModifier": "$modifier",
         "editor.columnSelection": ${o.column_select},
+        "editor.mouseWheelZoom": ${o.wheel_zoom},
+        "editor.fastScrollSensitivity": ${o.fast_scroll},
+        "editor.scrollBeyondLastLine": ${o.beyond},
+        "workbench.editor.mouseBackForwardToNavigate": ${o.mouse_history},
         "editor.dragAndDrop": ${o.drag_drop},
         "editor.inlineSuggest.enabled": ${o.inline_suggest},
         "editor.quickSuggestions": ${o.suggest},
@@ -111,7 +116,7 @@ fn preferences_from_json(value: std.json.Value) -> Preferences needs { std.sys.F
         show_welcome: string_field(value, "workbench.startupEditor") != "none"
         font_family: temp.font_family.clone(), line_height: temp.line_height
         editor: temp.editor_options, font_size: temp.font.to_u64(), tab_size: temp.tab_size, spaces: temp.spaces
-        minimap: temp.minimap, numbers: temp.numbers, wrap: temp.wrap, whitespace: temp.whitespace
+        minimap: temp.minimap, numbers: temp.numbers, wrap: temp.wrap
         auto_close: temp.auto_close, light: temp.light, color_theme: move theme_name
         auto_save: string_field(value, "files.autoSave") == "afterDelay"
         file_eol: if eol == "\n" || eol == "\r\n" { eol.clone() } else { "auto" }
@@ -121,7 +126,7 @@ fn preferences_from_json(value: std.json.Value) -> Preferences needs { std.sys.F
 
 priv fn Keymap.export_keys(km: Keymap) -> str {
     let text = "["
-    let known = commands(false)
+    let known = known_commands()
     for rule in km.rules {
         if rule.masked { continue }
         let id = command_id(rule.action)

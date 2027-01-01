@@ -97,11 +97,11 @@ fn Comparison.step(mut d: Comparison, down: bool, visible: u64) {
     d.focus_change()
 }
 
-fn Workbench.in_diff(s: Workbench) -> bool {
-    if !s.has_file() { return false }
-    if s.tabs[s.active].comparison is .Some(d) { return !d.inline }
-    false
+fn Tab.side_by_side(tab: Tab) -> bool {
+    if tab.comparison is .Some(d) { !d.inline } else { false }
 }
+
+fn Workbench.in_diff(s: Workbench) -> bool { s.has_file() && s.tabs[s.active].side_by_side() }
 
 fn Workbench.compare(mut s: Workbench, name: str, a: str, b: str, before: str, after: str, path: str, lang: str) needs { std.sys.Fs } {
     let .Some(d) = Comparison.create(a, b, before, after, path, lang) else {
@@ -111,7 +111,6 @@ fn Workbench.compare(mut s: Workbench, name: str, a: str, b: str, before: str, a
     let patch = diff.format_unified(a, b, before, after, 3)
     let text = patch.to_str() ?? return
     if text.len() > MAX_FILE { s.notice("The comparison is too large to display."); return }
-    s.join_groups()
     s.document(name, text, "diff")
     d.reveal_change(s.dimensions().rows)
     s.tabs[s.active].comparison = .Some(move d)
@@ -167,9 +166,9 @@ fn Workbench.diff_key(mut s: Workbench, key: ui.KeyIn, mods: ui.Mods) -> bool {
     }
 }
 
-fn Workbench.diff_scroll(mut s: Workbench, amount: f32, horizontal: f32) {
-    if !s.in_diff() { return }
-    let i = s.active
+fn Workbench.diff_scroll(mut s: Workbench, amount: f32, horizontal: f32, other: bool = false) {
+    let i = if other { s.split ?? return } else { s.active }
+    if i >= s.tabs.len() || !s.tabs[i].side_by_side() { return }
     let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
     if amount != 0.0 { d.centered = false }
     d.top = shift_index(d.top, amount, d.rows.len() - std.num.min(1u64, d.rows.len()))
@@ -182,7 +181,7 @@ fn Workbench.jump_comparison(mut s: Workbench, line: u64, column: u64 = 1) needs
     let .Some(d) = s.tabs[s.active].comparison else { return }
     if d.path.is_empty() { return }
     let target = d.path.clone()
-    s.jump(Choice { title: "", path: move target, pos: editor.Position { line: std.num.max(1u64, line), column } })
+    s.jump(Choice { title: "", path: move target, pos: editor.Position { line: std.num.max(1u64, line), column } }, .Center)
 }
 
 // Find the differing UTF-8 byte interval without ever slicing a code point.
@@ -203,7 +202,6 @@ fn Workbench.change_diff(mut s: Workbench, action: Action) {
     let .Some(d) = std.mem.replace(mut s.tabs[i].comparison, .None) else { return }
     if action == .ToggleDiff { d.inline = !d.inline }
     else { d.inline = false; d.step(action == .NextChange, s.dimensions().rows) }
-    if !d.inline { s.join_groups() }
     s.tabs[i].comparison = .Some(move d)
 }
 

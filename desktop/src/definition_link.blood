@@ -1,0 +1,312 @@
+namespace bloodedit
+
+// Ctrl+hover (Alt when Ctrl adds cursors): the symbol under the pointer turns
+// into a link and its definition joins the hover. Requests are tied to the
+// word, never to pointer movement, and are sent from the language pump.
+const FIRST_LINK_REQUEST: u64 = 700000000
+const PREVIEW_LINES: u64 = 8
+
+@derive(Copy, Eq)
+enum ReadStage { Idle, Queued, Sent }
+
+struct PointerRead {
+    stage: ReadStage = .Idle
+    id: u64 = 0
+    other: bool = false
+    path: str = ""
+    version: u64 = 0
+    at: u64 = 0
+    ticks: u64 = 0
+    wait: u64 = 0
+    retries: u64 = 0
+    owner: str = ""
+}
+
+struct PointerLink {
+    other: bool = false
+    path: str = ""
+    version: u64 = 0
+    word: editor.Selection = editor.Selection.at(0)
+    span: editor.Selection = editor.Selection.at(0)
+    url: bool = false
+    active: bool = false
+    preview: str = ""
+    count: u64 = 0
+}
+
+struct PointerReads {
+    mods: ui.Mods = ui.Mods {}
+    link: PointerLink = PointerLink {}
+    definition: PointerRead = PointerRead {}
+    hover: PointerRead = PointerRead {}
+    next: u64 = FIRST_LINK_REQUEST
+    resolve: u64 = 0
+    resolve_file: str = ""
+    resolved: str = ""
+    // A reading command waiting for this group's server to come forward.
+    deferred: Action = .None
+    deferred_at: u64 = 0
+}
+
+fn Workbench.link_trigger(s: Workbench, mods: ui.Mods) -> bool {
+    if s.active_options().editor.ctrl_cursors { mods.opt } else { mods.cmd }
+}
+
+fn Workbench.link_active(s: Workbench, i: u64, other: bool) -> bool {
+    let link = s.reading.link
+    link.active && link.other == other && i < s.tabs.len() && s.tabs[i].path == link.path && s.tabs[i].model.version == link.version
+}
+
+fn hover_body(a: Action) -> bool {
+    a == .DocumentationBody || a == .CopyDocumentation || a is .DocumentationZoom(_) || a is .DocumentationLink(_) || a == .ProblemBody ||
+        a is .ViewProblem(_) || a is .FixProblem(_) || a is .RelatedProblem(_, _, _) || a is .OtherProblem(_, _)
+}
+
+// Called after the pointer or the modifier keys change.
+fn Workbench.track_link(mut s: Workbench) needs { std.sys.Fs } {
+    if !s.link_trigger(s.reading.mods) || s.drag != .None || (s.mode != .Normal && !is_find(s.mode)) { s.drop_link(); return }
+    if hover_body(s.hover) && s.reading.link.active { return }
+    let hit = s.text_under(s.hover, s.mouse_x, s.mouse_y) ?? { s.drop_link(); return }
+    let tab = s.tabs[hit.tab]
+    let (path, version) = (tab.path.clone(), tab.model.version)
+    let url = s.link_at(hit.tab, hit.at)
+    let word = if url is .Some(u) { editor.Selection { anchor: u.lo, caret: u.hi } } else { tab.model.buffer.identifier_at(hit.at) }
+    if word.empty() || hit.at < word.lo() || hit.at >= word.hi() { s.drop_link(); return }
+    let old = s.reading.link
+    if old.word == word && old.other == hit.other && old.path == path && old.version == version { return }
+    s.drop_link()
+    s.reading.link = PointerLink { other: hit.other, path: path.clone(), version, word, span: word, url: url.is_some(), active: url.is_some() }
+    if url.is_some() { return }
+    if s.served(hit.tab, .GoDefinition) {
+        s.reading.definition = PointerRead { stage: .Queued, other: hit.other, path: move path, version, at: hit.at }
+    } else if !hit.other && s.local_target(hit.at) is .Some(target) { s.show_target(target, target.pos, target.pos, 1, false) }
+}
+
+fn Workbench.drop_link(mut s: Workbench) {
+    s.cancel_read(false)
+    if s.reading.link.path.is_empty() && s.reading.link.word.empty() { return }
+    s.reading.link = PointerLink {}
+    s.documentation_preview("")
+}
+
+// A server that can answer for this document, including a parked one.
+fn Workbench.served(s: Workbench, i: u64, a: Action) -> bool {
+    if s.ls.includes(s.tabs[i]) && (!s.ls.ready || s.ls.supports(a)) { return true }
+    for c in s.services.parked { if c.includes(s.tabs[i]) && (!c.ready || c.supports(a)) { return true } }
+    false
+}
+
+priv fn Workbench.take_read(mut s: Workbench, hover: bool) -> PointerRead {
+    if hover { std.mem.replace(mut s.reading.hover, PointerRead {}) } else { std.mem.replace(mut s.reading.definition, PointerRead {}) }
+}
+
+fn Workbench.cancel_read(mut s: Workbench, hover: bool) {
+    let old = s.take_read(hover)
+    if old.stage != .Sent { return }
+    let params = "{\"id\":${old.id}}"
+    if language_key(s.ls.language, s.ls.root) == old.owner { s.ls.notify("\x24/cancelRequest", params); return }
+    for i in 0..s.services.parked.len() {
+        if language_key(s.services.parked[i].language, s.services.parked[i].root) == old.owner {
+            s.services.parked[i].notify("\x24/cancelRequest", params)
+        }
+    }
+}
+
+fn Workbench.read_step(mut s: Workbench, hover: bool) {
+    let r = if hover { s.reading.hover.clone() } else { s.reading.definition.clone() }
+    if r.stage == .Idle { return }
+    let i = s.group_tab(r.other) ?? { s.cancel_read(hover); return }
+    if s.tabs[i].path != r.path || s.tabs[i].model.version != r.version { s.cancel_read(hover); return }
+    let owner = language_key(s.ls.language, s.ls.root)
+    if r.stage == .Sent {
+        if r.owner != owner { return }
+        r.ticks += 1
+        if r.ticks > 300 { s.cancel_read(hover); return }
+    } else {
+        // Another client may serve this document.
+        if !s.ls.ready || !s.ls.includes(s.tabs[i]) || s.ls.synced(s.tabs[i]) == 0 { return }
+        if r.wait > 0 { r.wait -= 1 }
+        else if !s.ls.supports(if hover { .Inspect } else { .GoDefinition }) { r.stage = .Idle }
+        else {
+            r.id = s.next_read()
+            r.stage = .Sent
+            r.owner = move owner
+            r.ticks = 0
+            let uri = std.json.encode(file_uri(r.path))
+            let pos = wire_position(s.tabs[i].model.buffer.position(r.at))
+            s.ls.send_read(r.id, if hover { "textDocument/hover" } else { "textDocument/definition" }, "{\"textDocument\":{\"uri\":$uri},\"position\":$pos}")
+        }
+    }
+    if hover { s.reading.hover = move r } else { s.reading.definition = move r }
+}
+
+fn Workbench.reading_step(mut s: Workbench) needs { std.sys.Fs } {
+    s.link_step()
+    s.read_step(false)
+    s.read_step(true)
+    if s.reading.deferred == .None || s.ls.background || !s.has_file() || !s.ls.includes(s.tabs[s.active]) { return }
+    let action = std.mem.replace(mut s.reading.deferred, .None)
+    if s.tabs[s.active].model.caret() == s.reading.deferred_at && !s.request_language(action) { s.local_read(action) }
+}
+
+// After a click in the other group its server may still be parked. Keep the
+// command until the next frame brings that server forward.
+fn Workbench.defer_command(mut s: Workbench, a: Action) -> bool {
+    if !s.has_file() { return false }
+    let parked = for c in s.services.parked { if c.includes(s.tabs[s.active]) { break true } } else { false }
+    if parked {
+        s.reading.deferred = a
+        s.reading.deferred_at = s.tabs[s.active].model.caret()
+    }
+    parked
+}
+
+fn Workbench.receive_read(mut s: Workbench, id: u64, message: std.json.Value) -> bool needs { std.sys.Fs } {
+    let hover = s.reading.hover.stage == .Sent && s.reading.hover.id == id
+    if !hover && (s.reading.definition.stage != .Sent || s.reading.definition.id != id) { return s.receive_links(id, message) }
+    let r = s.take_read(hover)
+    let i = s.group_tab(r.other) ?? return false
+    if s.tabs[i].path != r.path || s.tabs[i].model.version != r.version { return false }
+    if r.retries < 64 && s.ls.indexing_reply(message, r.retries) {
+        r.retries += 1
+        r.wait = std.num.min(10u64, r.retries * 2)
+        r.stage = .Queued
+        if hover { s.reading.hover = move r } else { s.reading.definition = move r }
+        return false
+    }
+    if message.get_view("error").is_some() { return false }
+    let result = field(message, "result")
+    if hover { s.other_hover(i, r.at, field(result, "contents")); return true }
+    s.link_result(i, result)
+}
+
+fn Workbench.link_result(mut s: Workbench, i: u64, result: std.json.Value) -> bool needs { std.sys.Fs } {
+    let first = if result.is_array() { result.at(0) ?? .Null } else { result.clone() }
+    let count = if result.is_array() {
+        let n = 0u64
+        for k in 0..std.num.min(5000u64, result.len()) { if result.at_view(k) is .Some(item) && location_choice(item).is_some() { n += 1 } }
+        n
+    } else { 1u64 }
+    let target = location_choice(first) ?? return false
+    if s.reading.link.path != s.tabs[i].path || s.reading.link.version != s.tabs[i].model.version { return false }
+    if wire_range(s.tabs[i].model, field(first, "originSelectionRange")) is .Some(origin) {
+        let word = s.reading.link.word
+        let b = s.tabs[i].model.buffer
+        if origin.lo() <= word.lo() && origin.hi() >= word.hi() && b.line_at(origin.lo()) == b.line_at(origin.hi()) { s.reading.link.span = origin }
+    }
+    let full = field(first, if first.get_view("targetUri").is_some() { "targetRange" } else { "range" })
+    let start = parse_wire_position(field(full, "start")) ?? target.pos
+    let end = parse_wire_position(field(full, "end")) ?? start
+    s.show_target(target, start, if end.before(start) { start } else { end }, count, first.get_view("targetUri").is_some())
+    true
+}
+
+fn Workbench.show_target(mut s: Workbench, target: Choice, start: editor.Position, end: editor.Position, count: u64, exact: bool) needs { std.sys.Fs } {
+    s.reading.link.active = true
+    s.reading.link.count = count
+    if count == 1 { s.reading.link.preview = s.target_source(target.path, start, end, exact) }
+    s.show_preview()
+}
+
+// Open documents win over the disk, so an unsaved definition is current.
+priv fn Workbench.target_source(s: Workbench, path: str, start: editor.Position, end: editor.Position, exact: bool) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return definition_preview(s.tabs[s.active].model, start, end, exact) }
+    for tab in s.tabs { if tab.picture.is_none() && same_path(tab.path, path) { return definition_preview(tab.model, start, end, exact) } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SEARCH_BYTES) ?? return ""
+    let text = bytes.to_str() ?? return ""
+    definition_preview(editor.Model.new(text), start, end, exact)
+}
+
+// goToDefinitionAtPosition.ts: a definition of eight lines or more ends at the
+// first line that returns to its indentation. A server that reports only the
+// name, or no extent at all, gets the same rule: the name explains nothing.
+fn definition_preview(m: editor.Model, start: editor.Position, end: editor.Position, exact: bool) -> str {
+    let b = m.buffer
+    if start.line > b.lines() { return "" }
+    let from = b.start(start.line)
+    if b.end(start.line) - from > editor.LONG_LINE { return "" }
+    let head = b.line(start.line)
+    let lo = b.offset(start)
+    let hi = std.num.max(lo, b.offset(end))
+    let extent = b.line_at(hi) - start.line
+    if extent >= PREVIEW_LINES || (!exact && extent == 0) {
+        let last = start.line
+        if exact || opens_block(head) {
+            let stop = std.num.min(b.lines(), start.line + PREVIEW_LINES)
+            last += 1
+            while last < stop && (b.line(last).trim().is_empty() || editor.indentation(b.line(last)) != editor.indentation(head)) { last += 1 }
+        }
+        lo = from
+        hi = b.end(std.num.min(last, b.lines()))
+    }
+    let cut = NO_INDENT
+    for n in start.line..=b.line_at(hi) {
+        let line = b.line(n)
+        if !line.trim().is_empty() { cut = std.num.min(cut, editor.indentation(line)) }
+    }
+    let result = ""
+    for line in b.slice(lo, hi).split("\n") {
+        if !result.is_empty() { result.push("\n") }
+        let skip = if result.is_empty() { 0u64 } else { std.num.min(cut, editor.indentation(line)) }
+        result.push(limited(line[skip..].clone(), 400))
+    }
+    result.trim().clone()
+}
+
+// A one-line definition should not drag its unrelated neighbors along.
+priv fn opens_block(line: str) -> bool {
+    let text = line.trim()
+    if text.is_empty() { return false }
+    let c = text.byte(text.len() - 1)
+    c == 123 || c == 40 || c == 91 || c == 58 || c == 44 || c == 61
+}
+
+// Without a server, use the lexical definitions Go to Definition falls back to.
+fn Workbench.local_target(mut s: Workbench, at: u64) -> Option<Choice> needs { std.sys.Fs } {
+    let name = s.tabs[s.active].word(at)
+    if name.is_empty() { return .None }
+    if s.member_definition(at) is .Some(member) { return .Some(member.clone()) }
+    s.sync_symbols()
+    for entry in s.symbols { if entry.title == name || entry.title.ends_with(".$name") { return .Some(entry.clone()) } }
+    if s.imported_definition(name) is .Some(found) { return .Some(found.clone()) }
+    .None
+}
+
+fn Workbench.link_style(s: Workbench, t: Theme) -> TextStyle {
+    let span = s.reading.link.span
+    TextStyle { lo: span.lo(), hi: span.hi(), ink: t.reading.link, underline: true }
+}
+
+fn Workbench.preview_text(s: Workbench) -> str {
+    let link = s.reading.link
+    if !link.active || link.url { "" } else if link.count > 1 { "Click to show ${link.count} definitions." } else { link.preview.clone() }
+}
+
+// Joins the definition to the documentation, or shows it alone once the hover
+// delay has passed. A diagnostic hover draws the same text itself.
+fn Workbench.show_preview(mut s: Workbench) {
+    let text = s.preview_text()
+    if text.is_empty() || s.issue_hover.visible || s.hover_due != 0 || s.assist.visible() || s.mode != .Normal { return }
+    let link = s.reading.link
+    let (other, path, version, word) = (link.other, link.path.clone(), link.version, link.word)
+    if !s.showing_documentation() {
+        s.documentation = DocumentationHover { file: move path, version, start: word.lo(), end: word.hi(), other, font: s.documentation.font }
+    } else if s.documentation.other != other || s.documentation.start != word.lo() || s.documentation.keyboard { return }
+    s.documentation_preview(text)
+}
+
+fn Workbench.documentation_preview(mut s: Workbench, text: str) {
+    let shown = s.tooltip == s.documentation.plain
+    if s.documentation.keyboard || (!text.is_empty() && s.documentation.file.is_empty()) { return }
+    if text.is_empty() && s.documentation.blocks.len() == s.documentation.base { return }
+    s.documentation.blocks.truncate(s.documentation.base)
+    s.documentation.plain = s.documentation.text.clone()
+    if !text.is_empty() {
+        if s.documentation.base > 0 { s.documentation.blocks.push(MdBlock { kind: .Rule }); s.documentation.plain.push("\n\n") }
+        s.documentation.plain.push(text)
+        if s.reading.link.count > 1 { s.documentation.blocks.push(MdBlock { runs: [MdRun { text: text.clone() }] }) }
+        else { s.documentation.blocks.push(MdBlock { kind: .Code, code: text.clone() }) }
+    }
+    s.documentation.measured = 0.0
+    if shown || !text.is_empty() { s.tooltip = s.documentation.plain.clone() }
+}

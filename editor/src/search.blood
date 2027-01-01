@@ -51,6 +51,47 @@ pub fn Query.collect(q: Query, hay: str, limit: u64, scope: Option<Selection> = 
     move hits
 }
 
+/// The last match inside a range.
+pub fn Query.last(q: Query, hay: str, lo: u64, hi: u64, skip: Option<Selection> = .None) -> Option<Selection> {
+    let hits = q.before(hay, lo, hi, skip)
+    for i in 0..hits.len() {
+        let hit = hits[hits.len() - 1 - i]
+        if skip != .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+/// A run of matches that ends with the last one in a range. Search backwards
+/// in growing steps.
+fn Query.before(q: Query, hay: str, lo: u64, hi: u64, skip: Option<Selection> = .None) -> Vec<Selection> {
+    let end = std.num.min(hi, hay.len())
+    let size = 65536u64
+    while lo <= end {
+        // Start at a line, so that a step does not begin inside a match.
+        let from = std.num.max(lo, end.saturating_sub(size))
+        while from > lo && hay.byte(from - 1) != 10 { from -= 1 }
+        let hits = q.collect(hay, end - from + 2, .Some(Selection { anchor: from, caret: end }))
+        if for hit in hits { if skip != .Some(hit) { break true } } else { false } { return move hits }
+        if from == lo { break }
+        size *= 8
+    }
+    []
+}
+
+/// The next or previous match from a selection, around the end of the scope.
+pub fn Query.step(q: Query, hay: str, from: Selection, forward: bool, scope: Option<Selection> = .None) -> Option<Selection> {
+    let area = scope ?? Selection { caret: hay.len() }
+    if !forward {
+        let hit = q.last(hay, area.lo(), std.num.min(from.lo(), area.hi()), .Some(from))
+        return if hit.is_some() { hit } else { q.last(hay, area.lo(), area.hi()) }
+    }
+    for start in [std.num.max(from.hi(), area.lo()), area.lo()] {
+        if start > area.hi() { continue }
+        for hit in q.collect(hay, 2, .Some(Selection { anchor: start, caret: area.hi() })) { if hit != from { return .Some(hit) } }
+    }
+    .None
+}
+
 pub fn Model.replace_all(mut m: Model, q: Query, replacement: str, scope: Option<Selection> = .None) -> u64 {
     let text = m.buffer.text()
     let hits = q.collect(text, 100001, scope)
@@ -82,4 +123,23 @@ test "literal find, case and whole word, multiline regex and empty advancement" 
     let .Some(q4) = Query.compile("yes", FindOptions { sensitive: true }) else { assert false; return }
     assert q4.collect(m.buffer.text(), 50).len() == 3
     assert Query.compile("[", FindOptions { regexp: true }).is_none()
+}
+
+test "a query steps in both directions around the scope and past long text" {
+    let .Some(q) = Query.compile("a+", FindOptions { regexp: true }) else { assert false; return }
+    let hay = "aa ${"b ".repeat(50000)}aaaa\n${"b ".repeat(50000)}"
+    let first = Selection { caret: 2 }
+    let last = Selection { anchor: 100003, caret: 100007 }
+    assert q.step(hay, first, true) == .Some(last) && q.step(hay, last, true) == .Some(first)
+    assert q.step(hay, first, false) == .Some(last) && q.step(hay, last, false) == .Some(first)
+    assert q.step(hay, Selection.at(hay.len()), false) == .Some(last)
+    let area = Selection { anchor: 1, caret: 90 }
+    assert q.step(hay, last, false, .Some(area)) == .Some(Selection { anchor: 1, caret: 2 })
+    assert q.step(hay, last, true, .Some(area)) == .Some(Selection { anchor: 1, caret: 2 })
+    // A step back does not begin inside a match.
+    let long = "b\n${"a".repeat(70000)}"
+    assert q.last(long, 0, long.len()) == .Some(Selection { anchor: 2, caret: 70002 })
+    let .Some(empty) = Query.compile("^", FindOptions { regexp: true }) else { assert false; return }
+    assert empty.step("x\ny\nz", Selection.at(2), true) == .Some(Selection.at(4))
+    assert empty.step("x\ny\nz", Selection.at(2), false) == .Some(Selection.at(0))
 }

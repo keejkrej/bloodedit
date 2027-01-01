@@ -1,0 +1,82 @@
+namespace bloodedit
+
+priv fn box_count(p: Surface, at: ui.Rect, ink: u32) -> u64 {
+    let n = 0u64
+    for layer in p.layers {
+        for box in layer.boxes {
+            if box.at.x == at.x && box.at.y == at.y && box.at.w == at.w && box.at.h == at.h && box.fill == ui.Color.from_rgb(ink, 1.0) { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn marked(kind: MarkKind, line: u64, last: u64) -> EditorMark { EditorMark { line, last, lo: 0, hi: 0, kind } }
+
+test "overview ruler marks use their lanes, the scroll extent, a minimum height and merge neighbors" {
+    let c = MarkPalette {}
+    let l = layout(Workbench {}, 1280.0, 800.0)
+    l.area = rect(0.0, 0.0, 515.0, 800.0)
+    l.content = rect(60.0, 100.0, 440.0, 380.0)
+    l.line_h = 19.0
+    // 81 rows and a page of 20 below the first one: one row is 3.8 pixels.
+    let p = Surface { t: theme(false), hover: .None }
+    let marks = [marked(.Error, 11, 11), marked(.Read, 11, 11), marked(.Read, 12, 12), marked(.Write, 41, 41), marked(.Modified, 21, 30), marked(.Deleted, 1, 1)]
+    paint_ruler(marks, l, RowProjection {}, 81, 41, mut p)
+    assert box_count(p, rect(500.0, 100.0, 1.0, 380.0), c.ruler_border) == 1
+    assert box_count(p, rect(510.0, 136.0, 4.0, 6.0), c.ruler_error) == 1
+    assert box_count(p, rect(505.0, 136.0, 5.0, 10.0), c.ruler_read) == 1
+    assert box_count(p, rect(505.0, 250.0, 5.0, 6.0), c.ruler_write) == 1
+    assert box_count(p, rect(501.0, 176.0, 4.0, 38.0), c.ruler_modified) == 1
+    assert box_count(p, rect(501.0, 100.0, 4.0, 6.0), c.ruler_deleted) == 1
+    assert box_count(p, rect(501.0, 251.0, 13.0, 2.0), c.ruler_cursor) == 1
+}
+
+test "a selection marks its other matches and a cursor marks the word unless a provider answers" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory, FileMoves } {
+        let s = Workbench {}
+        s.new_file()
+        s.on_text("Banana\nana\nx an y\nana banana")
+        s.focus_tree = false
+        s.tabs[0].model.select(editor.Selection { anchor: 1, caret: 3 })
+        assert s.refresh_copies() && !s.refresh_copies()
+        assert s.copies.words.len() == 1 && s.copies.copies.len() == 6
+        let marks = s.editor_marks(s.tabs[0], true, [])
+        assert marks.len() == 8 && marks[0].kind == .Selection && marks[6].kind == .Select && marks[6].line == 4
+        s.tabs[0].model.select(editor.Selection.at(8))
+        assert s.refresh_copies()
+        assert s.copies.words.len() == 2 && s.copies.words[1].lo() == 18 && s.copies.copies.is_empty()
+        assert s.editor_marks(s.tabs[0], true, []).len() == 2
+        s.tabs[0].model.select(editor.Selection { anchor: 3, caret: 10 })
+        let _ = s.refresh_copies()
+        assert s.copies.copies.is_empty()
+        s.tabs[0].path = "/p/a.ts"
+        s.tabs[0].model.select(editor.Selection.at(8))
+        s.tabs[0].lang = "ts"
+        s.ls = LanguageClient { root: "/p", running: true, ready: true, language: "typescript" }
+        s.ls.highlights.enabled = true
+        if s.provider_highlights(s.tabs[0]) {
+            let _ = s.refresh_copies()
+            assert s.copies.words.is_empty()
+        } else { assert false }
+    }
+}
+
+test "the minimap shows problems, selections, matches and changes at their rows" {
+    let s = Workbench {}
+    s.tabs.push(Tab { name: "a.txt", path: "a.txt", model: editor.Model.new("one\n\ttwo three\nfour") })
+    let tab = s.tabs[0]
+    let l = layout(s, 1280.0, 800.0)
+    l.content = rect(60.0, 100.0, 440.0, 380.0)
+    l.map_w = 98.0
+    let c = MarkPalette {}
+    let p = Surface { t: theme(false), hover: .None }
+    let at = editor.Selection { anchor: 5, caret: 8 }
+    paint_map_marks(tab, [tab.mark(editor.Selection { anchor: 0, caret: 8 }, .Selection), tab.mark(at, .Error), marked(.Added, 3, 3)],
+        l, RowProjection {}, MapRange { first: 1, last: 3 }, mut p)
+    assert box_count(p, rect(508.0, 100.0, 90.0, 2.0), c.map_selection) == 1
+    assert box_count(p, rect(512.0, 102.0, 3.0, 2.0), c.map_error) == 1
+    assert box_count(p, rect(503.0, 104.0, 2.0, 2.0), c.map_added) == 1
+    let bands = 0u64
+    for box in p.layers[0].boxes { if box.fill == ui.Color.from_rgb(c.map_error, 0.5) && box.at.w == 90.0 { bands += 1 } }
+    assert bands == 1
+}
